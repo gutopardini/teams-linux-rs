@@ -1533,6 +1533,39 @@ pub fn native_update_event_url(
     Ok(url.into())
 }
 
+/// MiddleTier V2 organizer cancel: `POST v2.0/me/calendars/events/{eventId}/cancel`.
+/// Same event id the edit and delete calls already use. Graph `event: cancel`
+/// is this action: only the organizer, attendees are notified, `202` on success.
+pub fn native_cancel_event_url(root: &str, event_id: &str) -> Result<String, String> {
+    let id = validate_native_event_id(event_id)?;
+    let mut url = native_base(root)?
+        .join("v2.0/me/calendars/events/")
+        .map_err(|_| tr("The calendar URL is invalid.").to_owned())?;
+    {
+        let mut segments = url
+            .path_segments_mut()
+            .map_err(|_| tr("The calendar URL is invalid.").to_owned())?;
+        segments.pop_if_empty();
+        segments.push(id);
+        segments.push("cancel");
+    }
+    Ok(url.into())
+}
+
+/// Comment sent with the organizer cancellation. Empty still notifies attendees.
+pub fn cancel_comment(comment: &str) -> String {
+    comment
+        .chars()
+        .filter(|c| *c == '\n' || *c == '\t' || !c.is_control())
+        .take(2000)
+        .collect()
+}
+
+/// Official cancel body. An empty comment still sends the cancellation notice.
+pub fn cancel_event_body(comment: &str) -> serde_json::Value {
+    serde_json::json!({ "Comment": cancel_comment(comment) })
+}
+
 /// MiddleTier V2 `DELETE v2.0/me/calendars/events/{eventId}`.
 pub fn native_delete_event_url(root: &str, event_id: &str) -> Result<String, String> {
     let id = validate_native_event_id(event_id)?;
@@ -2389,6 +2422,16 @@ mod tests {
         assert_eq!(
             put_url,
             "https://teams.microsoft.com/api/mt/amer/v2.0/me/calendars/events/AAMkAGI2TG93AAA=?isOnlineMeeting=true"
+        );
+        let cancel_url = native_cancel_event_url(ROOT, "AAMkAGI2TG93AAA=").unwrap();
+        assert_eq!(
+            cancel_url,
+            "https://teams.microsoft.com/api/mt/amer/v2.0/me/calendars/events/AAMkAGI2TG93AAA=/cancel"
+        );
+        assert_eq!(cancel_event_body(""), serde_json::json!({ "Comment": "" }));
+        assert_eq!(
+            cancel_event_body("Remarcada\u{0007}"),
+            serde_json::json!({ "Comment": "Remarcada" })
         );
         for bad in ["", "..", "a/b", "a?b=1", "a#frag", "a b"] {
             assert!(native_event_url(ROOT, bad).is_err());

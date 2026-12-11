@@ -698,6 +698,13 @@ enum AppMessage {
     CloseCalendarEvent,
     RemoveCalendarEvent(String),
     CalendarEventRemoved(u64, String, Result<TeamsSession, String>),
+    ToggleCalendarEventMenu,
+    SetCalendarEventMenu(CalendarEventMenu),
+    PickCancelScope { with_message: bool, series: bool },
+    CalendarCancelNoteChanged(String),
+    DismissCancelCalendarEvent,
+    ConfirmCancelCalendarEvent,
+    CalendarEventCancelled(u64, String, bool, Result<TeamsSession, String>),
     RefreshCalendar,
     LoadMoreCalendar,
     ToggleCalendarNewMenu,
@@ -2082,6 +2089,21 @@ struct MeetNowState {
     error: Option<String>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CalendarEventMenu {
+    Actions,
+    Edit,
+    Cancel,
+    Scope { with_message: bool },
+}
+
+#[derive(Clone, Debug)]
+struct CalendarCancelPrompt {
+    event_id: String,
+    series: bool,
+    comment: String,
+}
+
 #[derive(Clone, Debug)]
 struct ScheduleEditState {
     local_event_id: String,
@@ -2256,6 +2278,10 @@ struct TeamsApp {
     selected_calendar_event: Option<String>,
     calendar_removing_event_id: Option<String>,
     calendar_remove_error: Option<String>,
+    calendar_cancel_prompt: Option<CalendarCancelPrompt>,
+    calendar_cancelling: Option<CalendarCancelPrompt>,
+    calendar_event_menu: Option<CalendarEventMenu>,
+    calendar_cancel_note: Option<String>,
     calendar_events: Vec<calendar::CalendarEvent>,
     calendar_next_link: Option<String>,
     calendar_loaded: bool,
@@ -5650,6 +5676,10 @@ impl TeamsApp {
             selected_calendar_event: None,
             calendar_removing_event_id: None,
             calendar_remove_error: None,
+            calendar_cancel_prompt: None,
+            calendar_cancelling: None,
+            calendar_event_menu: None,
+            calendar_cancel_note: None,
             calendar_events: Vec::new(),
             calendar_next_link: None,
             calendar_loaded: false,
@@ -5859,6 +5889,11 @@ impl TeamsApp {
         if std::env::args().any(|arg| arg == "--calendar-agenda-demo") { self.calendar_mode = calendar::CalendarView::Agenda; }
         if std::env::args().any(|arg| arg == "--calendar-day-demo") { self.calendar_mode = calendar::CalendarView::Day; }
         if std::env::args().any(|arg| arg == "--calendar-details-demo") { self.selected_calendar_event = self.calendar_events.first().map(|event| event.id.clone()); }
+        if std::env::args().any(|arg| arg == "--calendar-cancel-menu-demo") {
+            self.section = Section::Calendar;
+            self.selected_calendar_event = self.calendar_events.first().map(|event| event.id.clone());
+            self.calendar_event_menu = Some(CalendarEventMenu::Scope { with_message: false });
+        }
         if std::env::args().any(|arg| arg == "--calendar-meet-now-demo") {
             self.meet_now.open = true;
             self.meet_now.subject = meet_now_default_subject(&self.user_name);
@@ -11921,6 +11956,104 @@ fn selected_visible_text(state: &TeamsApp) -> Option<String> {
     (!text.is_empty()).then_some(text)
 }
 
+fn forget_cancelled_event(state: &mut TeamsApp, local_id: &str, series: bool) {
+    let master = series.then(|| {
+        state
+            .calendar_events
+            .iter()
+            .find(|event| event.id == local_id)
+            .and_then(|event| event.editable_series_id().map(str::to_owned))
+    }).flatten();
+    state.calendar_events.retain(|event| {
+        if event.id == local_id {
+            return false;
+        }
+        if let Some(master) = &master {
+            if event.id == *master || event.series_master_id.as_deref() == Some(master.as_str()) {
+                return false;
+            }
+        }
+        true
+    });
+    if state
+        .selected_calendar_event
+        .as_ref()
+        .is_some_and(|id| !state.calendar_events.iter().any(|event| &event.id == id))
+    {
+        state.selected_calendar_event = None;
+        state.calendar_cancel_prompt = None;
+        state.calendar_event_menu = None;
+        state.calendar_cancel_note = None;
+    }
+}
+
+fn calendar_cancel_busy(state: &TeamsApp) -> bool {
+    state.calendar_cancelling.is_some() || state.calendar_removing_event_id.is_some()
+}
+
+fn selected_event_can_cancel(state: &TeamsApp) -> bool {
+    state
+        .selected_calendar_event
+        .as_ref()
+        .and_then(|id| state.calendar_events.iter().find(|event| &event.id == id))
+        .is_some_and(calendar::CalendarEvent::can_edit)
+}
+
+fn submit_calendar_cancel(state: &mut TeamsApp) -> Task<AppMessage> {
+    if calendar_cancel_busy(state) {
+        return Task::none();
+    }
+    let Some(prompt) = state.calendar_cancel_prompt.clone() else {
+        return Task::none();
+    };
+    let Some(event) = state
+        .calendar_events
+        .iter()
+        .find(|event| event.id == prompt.event_id && event.can_edit())
+        .cloned()
+    else {
+        state.calendar_cancel_prompt = None;
+        state.calendar_cancel_note = None;
+        return Task::none();
+    };
+    let remote_id = if prompt.series {
+        match event.editable_series_id() {
+            Some(id) => id.to_owned(),
+            None => {
+                state.calendar_cancel_prompt = None;
+                state.calendar_cancel_note = None;
+                return Task::none();
+            }
+        }
+    } else {
+        event.remote_event_id().to_owned()
+    };
+    state.calendar_remove_error = None;
+    state.calendar_event_menu = None;
+    state.calendar_cancel_note = None;
+    if state.demo_mode {
+        forget_cancelled_event(state, &prompt.event_id, prompt.series);
+        state.calendar_cancel_prompt = None;
+        return Task::none();
+    }
+    let Some(session) = state.session.clone() else {
+        state.calendar_remove_error = Some(
+            tr("Your Teams session expired. Sign in again to cancel the event.").into(),
+        );
+        return Task::none();
+    };
+    state.calendar_cancelling = Some(prompt.clone());
+    state.calendar_cancel_prompt = None;
+    let epoch = state.session_epoch;
+    let local_id = prompt.event_id.clone();
+    let series = prompt.series;
+    let comment = prompt.comment.clone();
+    Task::perform(
+        background::run(move || calendar_transport::cancel_event(session, remote_id, comment)),
+        move |result| AppMessage::CalendarEventCancelled(epoch, local_id, series, result),
+    )
+}
+
 fn update(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
     if !live_trace::enabled() { return update_impl(state, message); }
     let phase = live_trace::update_phase(&message);
@@ -16157,6 +16290,9 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
             if state.calendar_events.iter().any(|event| event.id == id) {
                 state.selected_calendar_event = Some(id);
                 state.calendar_remove_error = None;
+                state.calendar_cancel_prompt = None;
+                state.calendar_event_menu = None;
+                state.calendar_cancel_note = None;
             }
             Task::none()
         }
@@ -16171,6 +16307,9 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
         AppMessage::CloseCalendarEvent => {
             state.selected_calendar_event = None;
             state.calendar_remove_error = None;
+            state.calendar_cancel_prompt = None;
+            state.calendar_event_menu = None;
+            state.calendar_cancel_note = None;
             Task::none()
         }
         AppMessage::RemoveCalendarEvent(id) => {
@@ -16221,6 +16360,99 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
                     if state.selected_calendar_event.as_deref() == Some(id.as_str()) {
                         state.selected_calendar_event = None;
                     }
+                    load_calendar_page_task(state, false)
+                }
+                Err(error) => {
+                    state.calendar_remove_error = Some(error);
+                    Task::none()
+                }
+            }
+        }
+        AppMessage::ToggleCalendarEventMenu => {
+            if calendar_cancel_busy(state) {
+                return Task::none();
+            }
+            if !selected_event_can_cancel(state) {
+                return Task::none();
+            }
+            if state.calendar_event_menu.is_some() || state.calendar_cancel_note.is_some() {
+                state.calendar_event_menu = None;
+                state.calendar_cancel_note = None;
+                state.calendar_cancel_prompt = None;
+            } else {
+                state.calendar_remove_error = None;
+                state.calendar_event_menu = Some(CalendarEventMenu::Actions);
+            }
+            Task::none()
+        }
+        AppMessage::SetCalendarEventMenu(menu) => {
+            if calendar_cancel_busy(state) || state.calendar_event_menu.is_none() || !selected_event_can_cancel(state) {
+                return Task::none();
+            }
+            state.calendar_event_menu = Some(menu);
+            Task::none()
+        }
+        AppMessage::PickCancelScope { with_message, series } => {
+            if calendar_cancel_busy(state) || !selected_event_can_cancel(state) {
+                return Task::none();
+            }
+            if state.calendar_event_menu != Some(CalendarEventMenu::Scope { with_message }) {
+                return Task::none();
+            }
+            let event_id = state.selected_calendar_event.clone().unwrap_or_default();
+            let event = state.calendar_events.iter().find(|event| event.id == event_id);
+            if series && event.is_none_or(|event| event.editable_series_id().is_none()) {
+                return Task::none();
+            }
+            state.calendar_remove_error = None;
+            state.calendar_event_menu = None;
+            state.calendar_cancel_prompt = Some(CalendarCancelPrompt {
+                event_id,
+                series,
+                comment: String::new(),
+            });
+            if with_message {
+                state.calendar_cancel_note = Some(String::new());
+                Task::none()
+            } else {
+                state.calendar_cancel_note = None;
+                submit_calendar_cancel(state)
+            }
+        }
+        AppMessage::CalendarCancelNoteChanged(note) => {
+            if state.calendar_cancel_note.is_some() && !calendar_cancel_busy(state) {
+                state.calendar_cancel_note = Some(calendar::cancel_comment(&note));
+            }
+            Task::none()
+        }
+        AppMessage::DismissCancelCalendarEvent => {
+            if !calendar_cancel_busy(state) {
+                state.calendar_cancel_prompt = None;
+                state.calendar_cancel_note = None;
+                state.calendar_event_menu = None;
+            }
+            Task::none()
+        }
+        AppMessage::ConfirmCancelCalendarEvent => {
+            if let Some(note) = state.calendar_cancel_note.clone() {
+                if let Some(prompt) = state.calendar_cancel_prompt.as_mut() {
+                    prompt.comment = calendar::cancel_comment(&note);
+                }
+            }
+            submit_calendar_cancel(state)
+        }
+        AppMessage::CalendarEventCancelled(epoch, id, series, result) => {
+            if epoch != state.session_epoch {
+                return Task::none();
+            }
+            if state.calendar_cancelling.as_ref().is_some_and(|prompt| prompt.event_id == id) {
+                state.calendar_cancelling = None;
+            }
+            match result {
+                Ok(session) => {
+                    state.session = Some(session);
+                    state.calendar_remove_error = None;
+                    forget_cancelled_event(state, &id, series);
                     load_calendar_page_task(state, false)
                 }
                 Err(error) => {
@@ -25101,6 +25333,81 @@ mod tests {
         assert_eq!(updated.attendees.len(), 2);
         assert_eq!(updated.attendees[0].email, "lucas@contoso.com");
         assert_eq!(updated.attendees[1].email, "carla@contoso.com");
+    }
+
+    #[test]
+    fn organizer_cancel_menu_drops_owned_events_and_keeps_the_note_until_send() {
+        let mut state = TeamsApp::from_client_id(String::new());
+        state.demo_mode = true;
+        state.calendar_events = calendar::demo_events();
+        let mut series = state.calendar_events[0].clone();
+        series.id = "demo-calendar-series".into();
+        series.event_type = Some("Occurrence".into());
+        series.series_master_id = Some("demo-series-master".into());
+        let mut sibling = series.clone();
+        sibling.id = "demo-calendar-series-next".into();
+        state.calendar_events.push(series);
+        state.calendar_events.push(sibling);
+
+        let _ = update_inner(
+            &mut state,
+            AppMessage::PickCancelScope { with_message: false, series: false },
+        );
+        assert!(state.calendar_events.iter().any(|event| event.id == "demo-calendar-1"));
+
+        state.selected_calendar_event = Some("demo-calendar-2".into());
+        let _ = update_inner(&mut state, AppMessage::ToggleCalendarEventMenu);
+        assert!(state.calendar_event_menu.is_none());
+
+        state.selected_calendar_event = Some("demo-calendar-1".into());
+        let _ = update_inner(&mut state, AppMessage::ToggleCalendarEventMenu);
+        assert_eq!(state.calendar_event_menu, Some(CalendarEventMenu::Actions));
+        let _ = update_inner(&mut state, AppMessage::SetCalendarEventMenu(CalendarEventMenu::Cancel));
+        let _ = update_inner(
+            &mut state,
+            AppMessage::SetCalendarEventMenu(CalendarEventMenu::Scope { with_message: true }),
+        );
+        let _ = update_inner(
+            &mut state,
+            AppMessage::PickCancelScope { with_message: true, series: false },
+        );
+        assert!(state.calendar_cancel_note.is_some());
+        assert!(state.calendar_events.iter().any(|event| event.id == "demo-calendar-1"));
+        let _ = update_inner(&mut state, AppMessage::CalendarCancelNoteChanged("Remarcada".into()));
+        let _ = update_inner(&mut state, AppMessage::DismissCancelCalendarEvent);
+        assert!(state.calendar_cancel_note.is_none());
+        assert!(state.calendar_events.iter().any(|event| event.id == "demo-calendar-1"));
+
+        let _ = update_inner(&mut state, AppMessage::ToggleCalendarEventMenu);
+        let _ = update_inner(&mut state, AppMessage::SetCalendarEventMenu(CalendarEventMenu::Cancel));
+        let _ = update_inner(
+            &mut state,
+            AppMessage::SetCalendarEventMenu(CalendarEventMenu::Scope { with_message: false }),
+        );
+        let _ = update_inner(
+            &mut state,
+            AppMessage::PickCancelScope { with_message: false, series: false },
+        );
+        assert!(state.calendar_event_menu.is_none());
+        assert!(state.selected_calendar_event.is_none());
+        assert!(!state.calendar_events.iter().any(|event| event.id == "demo-calendar-1"));
+        assert!(state.calendar_events.iter().any(|event| event.id == "demo-calendar-series"));
+
+        state.selected_calendar_event = Some("demo-calendar-series".into());
+        let _ = update_inner(&mut state, AppMessage::ToggleCalendarEventMenu);
+        let _ = update_inner(&mut state, AppMessage::SetCalendarEventMenu(CalendarEventMenu::Cancel));
+        let _ = update_inner(
+            &mut state,
+            AppMessage::SetCalendarEventMenu(CalendarEventMenu::Scope { with_message: false }),
+        );
+        let _ = update_inner(
+            &mut state,
+            AppMessage::PickCancelScope { with_message: false, series: true },
+        );
+        assert!(!state
+            .calendar_events
+            .iter()
+            .any(|event| event.series_master_id.as_deref() == Some("demo-series-master")));
     }
 
     #[test]

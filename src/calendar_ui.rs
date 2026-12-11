@@ -45,6 +45,10 @@ struct Model {
     selected_calendar_event: Option<String>,
     calendar_removing_event_id: Option<String>,
     calendar_remove_error: Option<String>,
+    calendar_cancel_prompt: Option<(String, bool)>,
+    calendar_cancelling_event_id: Option<String>,
+    calendar_event_menu: Option<crate::CalendarEventMenu>,
+    calendar_cancel_note: Option<String>,
     calendar_next_link: Option<String>,
     calendar_new_menu_open: bool,
     meet_now: crate::MeetNowState,
@@ -87,6 +91,16 @@ pub fn view(state: &TeamsApp) -> Element<'static, AppMessage> {
         selected_calendar_event: state.selected_calendar_event.clone(),
         calendar_removing_event_id: state.calendar_removing_event_id.clone(),
         calendar_remove_error: state.calendar_remove_error.clone(),
+        calendar_cancel_prompt: state
+            .calendar_cancel_prompt
+            .as_ref()
+            .map(|prompt| (prompt.event_id.clone(), prompt.series)),
+        calendar_cancelling_event_id: state
+            .calendar_cancelling
+            .as_ref()
+            .map(|prompt| prompt.event_id.clone()),
+        calendar_event_menu: state.calendar_event_menu,
+        calendar_cancel_note: state.calendar_cancel_note.clone(),
         calendar_next_link: state.calendar_next_link.clone(),
         calendar_new_menu_open: state.calendar_new_menu_open,
         meet_now: state.meet_now.clone(),
@@ -314,15 +328,39 @@ pub fn view(state: &TeamsApp) -> Element<'static, AppMessage> {
             selected_event.map(|event|{
                 let card_width=470.0_f32.min((size.width-32.0).max(1.0));
                 let card_height=(size.height-112.0).clamp(160.0,580.0);
+                let menu_panels = match state.calendar_event_menu {
+                    Some(crate::CalendarEventMenu::Scope { .. }) => 3.0,
+                    Some(crate::CalendarEventMenu::Cancel | crate::CalendarEventMenu::Edit) => 2.0,
+                    Some(crate::CalendarEventMenu::Actions) => 1.0,
+                    None => 0.0,
+                };
+                let flyout = if menu_panels == 0.0 { 0.0 } else { menu_panels * 224.0 + 24.0 };
                 let day=event.date_key().and_then(|key|chrono::NaiveDate::parse_from_str(&key,"%Y-%m-%d").ok()).map(|date|(date-first).num_days());
                 let at=details_position(size,if show_sidebar{CALENDAR_PANE_WIDTH+1.0}else{0.0},if content_width>=760.0{day}else{None},state.calendar_mode.days(),iced::Size::new(card_width,card_height));
+                let menu_x = (at.x + card_width + 8.0).min((size.width - flyout - 28.0).max(8.0));
                 let can_chat=event.join_url.as_deref().and_then(calendar::join_thread_id).is_some_and(|thread|state.known_chats.contains(&thread));
                 let removing = state.calendar_removing_event_id.as_deref() == Some(event.id.as_str());
-                stack![
-                    mouse_area(container(space::horizontal()).width(Fill).height(Fill)).on_press(AppMessage::CloseCalendarEvent),
-                    container(iced::widget::opaque(details(event,state.now,can_chat,removing,state.calendar_remove_error.as_deref(),card_width,card_height)))
-                        .padding(iced::Padding{top:at.y,left:at.x,..Default::default()}).width(Fill).height(Fill),
-                ].width(Fill).height(Fill).into()
+                let cancelling = state.calendar_cancelling_event_id.as_deref() == Some(event.id.as_str());
+                let note = state.calendar_cancel_note.as_deref().filter(|_| {
+                    state.calendar_cancel_prompt.as_ref().is_some_and(|(id, _)| id == &event.id)
+                });
+                let mut layers = vec![
+                    mouse_area(container(space::horizontal()).width(Fill).height(Fill)).on_press(AppMessage::CloseCalendarEvent).into(),
+                    container(iced::widget::opaque(details(event,state.now,can_chat,removing,cancelling,note,state.calendar_remove_error.as_deref(),card_width,card_height)))
+                        .padding(iced::Padding{top:at.y,left:at.x,..Default::default()}).width(Fill).height(Fill).into(),
+                ];
+                if event.can_edit() && !cancelling && note.is_none() {
+                    if let Some(menu) = state.calendar_event_menu {
+                        layers.push(
+                            container(iced::widget::opaque(event_action_menus(event, menu)))
+                                .padding(iced::Padding { top: at.y + 92.0, left: menu_x, ..Default::default() })
+                                .width(Fill)
+                                .height(Fill)
+                                .into(),
+                        );
+                    }
+                }
+                stack(layers).width(Fill).height(Fill).into()
             }).unwrap_or_else(||space::vertical().into())
         };
         stack![base, overlay].width(Fill).height(Fill).into()
@@ -818,7 +856,159 @@ fn detail_when(event:&CalendarEvent)->String {
     });
     [date,event.time_range()].into_iter().flatten().collect::<Vec<_>>().join("  ")
 }
-fn details(event:&CalendarEvent,now:chrono::DateTime<Local>,can_chat:bool,removing:bool,remove_error:Option<&str>,width:f32,height:f32)->iced::widget::Container<'static,AppMessage> {
+fn menu_surface(items: iced::widget::Column<'static, AppMessage>) -> Element<'static, AppMessage> {
+    container(items)
+        .width(220)
+        .padding(4)
+        .style(ui_surface(Tone::Surface, true, 6.0))
+        .into()
+}
+
+fn menu_row_button(
+    icon: Option<Icon>,
+    label: &'static str,
+    chevron: bool,
+    message: AppMessage,
+) -> Element<'static, AppMessage> {
+    let mut line = row![].spacing(8).align_y(Alignment::Center).width(Fill);
+    if let Some(icon) = icon {
+        line = line.push(icon_tone(icon, Tone::Text, 16.));
+    }
+    line = line.push(text(tr(label)).size(14).width(Fill));
+    if chevron {
+        line = line.push(icon_tone(Icon::ChevronRight, Tone::Secondary, 12.));
+    }
+    button(line)
+        .padding([8, 10])
+        .width(Fill)
+        .on_press(message)
+        .style(ui_button(Tone::Transparent, Tone::Hover, Tone::Text, 4.0))
+        .into()
+}
+
+fn event_action_menus(event: &CalendarEvent, menu: crate::CalendarEventMenu) -> Element<'static, AppMessage> {
+    let mut panels = row![].spacing(4).align_y(Alignment::Start);
+    panels = panels.push(menu_surface(
+        column![
+            menu_row_button(
+                Some(Icon::Edit),
+                "Edit",
+                true,
+                AppMessage::SetCalendarEventMenu(crate::CalendarEventMenu::Edit),
+            ),
+            menu_row_button(
+                Some(Icon::Calendar),
+                "Cancel",
+                true,
+                AppMessage::SetCalendarEventMenu(crate::CalendarEventMenu::Cancel),
+            ),
+        ]
+        .spacing(2),
+    ));
+    if menu == crate::CalendarEventMenu::Edit {
+        let edit = if event.editable_series_id().is_some() {
+            column![
+                menu_row_button(
+                    None,
+                    "Edit occurrence",
+                    false,
+                    AppMessage::OpenEditCalendarEvent {
+                        event_id: event.id.clone(),
+                        series: false,
+                    },
+                ),
+                menu_row_button(
+                    None,
+                    "Edit series",
+                    false,
+                    AppMessage::OpenEditCalendarEvent {
+                        event_id: event.id.clone(),
+                        series: true,
+                    },
+                ),
+            ]
+        } else {
+            column![menu_row_button(
+                None,
+                "Edit",
+                false,
+                AppMessage::OpenEditCalendarEvent {
+                    event_id: event.id.clone(),
+                    series: false,
+                },
+            ),]
+        };
+        panels = panels.push(menu_surface(edit.spacing(2)));
+    }
+    if matches!(menu, crate::CalendarEventMenu::Cancel | crate::CalendarEventMenu::Scope { .. }) {
+        panels = panels.push(menu_surface(
+            column![
+                menu_row_button(
+                    None,
+                    "Cancel",
+                    true,
+                    AppMessage::SetCalendarEventMenu(crate::CalendarEventMenu::Scope { with_message: false }),
+                ),
+                menu_row_button(
+                    None,
+                    "Cancel with a message",
+                    true,
+                    AppMessage::SetCalendarEventMenu(crate::CalendarEventMenu::Scope { with_message: true }),
+                ),
+            ]
+            .spacing(2),
+        ));
+    }
+    if let crate::CalendarEventMenu::Scope { with_message } = menu {
+        let occurrence = if event.editable_series_id().is_some() {
+            "This occurrence"
+        } else {
+            "This event"
+        };
+        let mut scope = column![menu_row_button(
+            None,
+            occurrence,
+            false,
+            AppMessage::PickCancelScope { with_message, series: false },
+        )]
+        .spacing(2);
+        if event.editable_series_id().is_some() {
+            scope = scope.push(menu_row_button(
+                None,
+                "The whole series",
+                false,
+                AppMessage::PickCancelScope { with_message, series: true },
+            ));
+        }
+        panels = panels.push(menu_surface(scope));
+    }
+    panels.into()
+}
+
+fn cancel_note_editor(note: &str) -> Element<'static, AppMessage> {
+    column![
+        text(tr("Message to attendees")).size(13).style(ui_text(Tone::Secondary)),
+        text_input(tr("Message to attendees"), note)
+            .on_input(AppMessage::CalendarCancelNoteChanged)
+            .size(14)
+            .padding([8, 10]),
+        row![
+            button(text(tr("Keep event")).size(14).font(semibold()))
+                .padding([8, 12])
+                .on_press(AppMessage::DismissCancelCalendarEvent)
+                .style(ui_button(Tone::Transparent, Tone::Hover, Tone::Text, 4.0)),
+            button(text(tr("Send cancellation")).size(14).font(semibold()))
+                .padding([8, 12])
+                .on_press(AppMessage::ConfirmCancelCalendarEvent)
+                .style(ui_button(Tone::CalendarAccent, Tone::SelectedHover, Tone::CalendarButtonText, 4.0)),
+        ]
+        .spacing(8),
+    ]
+    .spacing(8)
+    .into()
+}
+
+fn details(event:&CalendarEvent,now:chrono::DateTime<Local>,can_chat:bool,removing:bool,cancelling:bool,cancel_note:Option<&str>,remove_error:Option<&str>,width:f32,height:f32)->Element<'static,AppMessage> {
     let when=detail_when(event);
     let mut heading=column![row![text(event.subject.clone()).size(24).font(semibold()).width(Fill),
         hint(button(icon_tone(Icon::Dismiss,Tone::Secondary,18.0)).padding(3).on_press(AppMessage::CloseCalendarEvent)
@@ -856,60 +1046,24 @@ fn details(event:&CalendarEvent,now:chrono::DateTime<Local>,can_chat:bool,removi
     if can_chat && !event.cancelled {
         actions=actions.push(button(row![icon_tone(Icon::Chat,Tone::Text,16.),text("Chat").size(14).font(semibold())].spacing(6).align_y(Alignment::Center)).padding([8,12]).on_press(AppMessage::OpenCalendarEventChat(event.id.clone())).style(secondary_outline));
     }
-    if event.can_edit() {
-        if event.editable_series_id().is_some() {
-            actions = actions.push(
-                button(
-                    row![
-                        icon_tone(Icon::Edit, Tone::Text, 16.),
-                        text(tr("Edit occurrence")).size(14).font(semibold())
-                    ]
-                    .spacing(6)
-                    .align_y(Alignment::Center),
-                )
-                .padding([8, 10])
-                .on_press(AppMessage::OpenEditCalendarEvent {
-                    event_id: event.id.clone(),
-                    series: false,
-                })
-                .style(secondary_outline),
-            );
-            actions = actions.push(
-                button(
-                    row![
-                        icon_tone(Icon::Edit, Tone::Text, 16.),
-                        text(tr("Edit series")).size(14).font(semibold())
-                    ]
-                    .spacing(6)
-                    .align_y(Alignment::Center),
-                )
-                .padding([8, 10])
-                .on_press(AppMessage::OpenEditCalendarEvent {
-                    event_id: event.id.clone(),
-                    series: true,
-                })
-                .style(secondary_outline),
-            );
-        } else {
-            actions = actions.push(
-                button(
-                    row![
-                        icon_tone(Icon::Edit, Tone::Text, 16.),
-                        text(tr("Edit")).size(14).font(semibold())
-                    ]
-                    .spacing(6)
-                    .align_y(Alignment::Center),
-                )
-                .padding([8, 12])
-                .on_press(AppMessage::OpenEditCalendarEvent {
-                    event_id: event.id.clone(),
-                    series: false,
-                })
-                .style(secondary_outline),
-            );
-        }
+    if cancelling {
+        actions = actions.push(text(tr("Canceling…")).size(14).style(ui_text(Tone::Secondary)));
     }
-    heading=heading.push(actions.wrap());
+    if event.can_edit() && !cancelling {
+        actions = actions.push(
+            hint(
+                button(icon_tone(Icon::More, Tone::Text, 16.))
+                    .padding([8, 10])
+                    .on_press(AppMessage::ToggleCalendarEventMenu)
+                    .style(secondary_outline),
+                tr("More options"),
+            ),
+        );
+    }
+    heading = heading.push(actions.wrap());
+    if let Some(note) = cancel_note {
+        heading = heading.push(cancel_note_editor(note));
+    }
     if let Some(error) = remove_error {
         heading = heading.push(text(error.to_owned()).size(13).style(ui_text(Tone::Danger)));
     }
@@ -956,7 +1110,7 @@ fn details(event:&CalendarEvent,now:chrono::DateTime<Local>,can_chat:bool,removi
     }
     container(column![container(space::horizontal()).height(4).width(Fill).style(ui_surface(Tone::Accent,false,2.0)),
         container(scrollable(container(body).padding(iced::Padding{right:10.,..Default::default()})).height(iced::Length::Shrink).style(ui_scroll).direction(crate::scroll_axis())).padding(20).width(Fill).max_height((height-4.).max(1.)),
-    ]).width(width).max_height(height).style(|theme|{let mut style=ui_surface(Tone::Surface,true,4.0)(theme);style.shadow=iced::Shadow{color:iced::Color::BLACK.scale_alpha(0.3),offset:iced::Vector::new(0.,4.),blur_radius:16.};style})
+    ]).width(width).max_height(height).style(|theme|{let mut style=ui_surface(Tone::Surface,true,4.0)(theme);style.shadow=iced::Shadow{color:iced::Color::BLACK.scale_alpha(0.3),offset:iced::Vector::new(0.,4.),blur_radius:16.};style}).into()
 }
 
 const MONTHS: [&str; 12] = [
