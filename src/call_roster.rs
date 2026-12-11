@@ -45,6 +45,9 @@ pub struct RosterFace {
     pub hand_rank: Option<u64>,
     pub hand_skin_tone: Option<u8>,
     pub meeting_role: MeetingRole,
+    /// Hidden, bot, or application endpoint. The official client does not put
+    /// these on the gallery or in the people list.
+    pub service: bool,
 }
 
 impl std::fmt::Debug for RosterFace {
@@ -62,6 +65,7 @@ impl std::fmt::Debug for RosterFace {
             .field("hand_rank", &self.hand_rank)
             .field("hand_skin_tone", &self.hand_skin_tone)
             .field("meeting_role", &self.meeting_role)
+            .field("service", &self.service)
             .finish()
     }
 }
@@ -91,6 +95,7 @@ struct Person {
     has_endpoints: bool,
     hand: HandState,
     meeting_role: MeetingRole,
+    service: bool,
 }
 
 pub struct Roster {
@@ -135,6 +140,7 @@ impl Roster {
                 hand_rank: person.hand.rank,
                 hand_skin_tone: person.hand.skin_tone,
                 meeting_role: person.meeting_role,
+                service: person.service,
             })
             .collect()
     }
@@ -392,6 +398,7 @@ fn parse_person(id: &str, value: &Value, self_mri: &str) -> Person {
             || value.get("call").is_some(),
         hand: parse_hand_state(value),
         meeting_role: parse_meeting_role(value),
+        service: service_participant(id, value),
     };
     let mut endpoints: Vec<&Value> = match value.get("endpoints") {
         Some(Value::Object(map)) => map.values().collect(),
@@ -487,6 +494,37 @@ fn merge(current: &mut Person, incoming: Person, value: &Value) {
     if incoming.meeting_role != MeetingRole::Unknown {
         current.meeting_role = incoming.meeting_role;
     }
+    if incoming.service {
+        current.service = true;
+    }
+}
+
+/// Recording, transcription, and Copilot show up in `rosterUpdate` without a
+/// person the gallery should draw. The Windows client skips `details.hidden`,
+/// application/bot types, and `28:` MRIs.
+fn service_participant(id: &str, value: &Value) -> bool {
+    if id.trim().starts_with("28:") {
+        return true;
+    }
+    if bool_field(value, "hidden") == Some(true) {
+        return true;
+    }
+    if value
+        .get("details")
+        .and_then(|details| bool_field(details, "hidden"))
+        == Some(true)
+    {
+        return true;
+    }
+    let kind = str_field(value, &["participantType"])
+        .or_else(|| {
+            value
+                .get("details")
+                .and_then(|details| str_field(details, &["participantType"]))
+        })
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    matches!(kind.as_str(), "application" | "bot" | "server")
 }
 
 fn has_published_states_field(value: &Value) -> bool {
@@ -814,6 +852,29 @@ mod tests {
         assert_eq!(faces.len(), 1);
         assert_eq!(faces[0].label, "Ann Baker");
         assert!(!faces[0].video_on);
+        assert!(!faces[0].service);
+    }
+
+    #[test]
+    fn hidden_bots_and_applications_are_service_participants() {
+        let mut roster = Roster::new("8:orgid:me".into());
+        assert!(roster.apply(&serde_json::json!({
+            "type": "Full",
+            "participants": {
+                "8:orgid:ann": {"details": {"displayName": "Ann Baker"}},
+                "8:orgid:recorder": {"details": {"displayName": "Recording", "hidden": true}},
+                "28:orgid:copilot": {"details": {"displayName": "Copilot"}},
+                "8:orgid:app": {"details": {"participantType": "application"}},
+                "8:orgid:guest": {"details": {"displayName": "", "participantType": "anonymous"}}
+            }
+        })));
+        let faces = roster.faces();
+        let service = |label: &str| faces.iter().find(|face| face.label == label).map(|face| face.service);
+        assert_eq!(service("Ann Baker"), Some(false));
+        assert_eq!(service("Recording"), Some(true));
+        assert_eq!(service("Copilot"), Some(true));
+        assert!(faces.iter().any(|face| face.participant_id == "8:orgid:app" && face.service && face.label.is_empty()));
+        assert!(faces.iter().any(|face| face.participant_id == "8:orgid:guest" && !face.service && face.label.is_empty()));
     }
     #[test]
     fn structural_lobby_survives_partial_updates_and_transitions_to_call() {
