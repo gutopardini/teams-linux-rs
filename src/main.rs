@@ -423,10 +423,20 @@ struct ActiveChatMeeting {
     started_at: chrono::DateTime<chrono::Utc>,
     participants: Vec<String>,
     participant_count: usize,
+    recording: bool,
 }
 
 const MAX_INCOMING_CALL_NOTICES: usize = 5;
 const MAX_RECENT_INCOMING_CALL_IDS: usize = 128;
+
+fn roster_recorder(person: &call_roster::RosterFace) -> bool {
+    if !person.service {
+        return false;
+    }
+    let label = person.label.trim().to_ascii_lowercase();
+    let id = person.participant_id.to_ascii_lowercase();
+    label == "recording" || label == "gravação" || label == "gravacao" || id.contains("record")
+}
 
 fn unread_chat_total(chats: &[ChatSummary]) -> usize {
     chats
@@ -722,6 +732,13 @@ enum AppMessage {
     CloseCalendarEvent,
     RemoveCalendarEvent(String),
     CalendarEventRemoved(u64, String, Result<TeamsSession, String>),
+    ToggleCalendarEventMenu,
+    SetCalendarEventMenu(CalendarEventMenu),
+    PickCancelScope { with_message: bool, series: bool },
+    CalendarCancelNoteChanged(String),
+    DismissCancelCalendarEvent,
+    ConfirmCancelCalendarEvent,
+    CalendarEventCancelled(u64, String, bool, Result<TeamsSession, String>),
     RefreshCalendar,
     LoadMoreCalendar,
     ToggleCalendarNewMenu,
@@ -2106,6 +2123,21 @@ struct MeetNowState {
     error: Option<String>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CalendarEventMenu {
+    Actions,
+    Edit,
+    Cancel,
+    Scope { with_message: bool },
+}
+
+#[derive(Clone, Debug)]
+struct CalendarCancelPrompt {
+    event_id: String,
+    series: bool,
+    comment: String,
+}
+
 #[derive(Clone, Debug)]
 struct ScheduleEditState {
     local_event_id: String,
@@ -2283,6 +2315,10 @@ struct TeamsApp {
     selected_calendar_event: Option<String>,
     calendar_removing_event_id: Option<String>,
     calendar_remove_error: Option<String>,
+    calendar_cancel_prompt: Option<CalendarCancelPrompt>,
+    calendar_cancelling: Option<CalendarCancelPrompt>,
+    calendar_event_menu: Option<CalendarEventMenu>,
+    calendar_cancel_note: Option<String>,
     calendar_events: Vec<calendar::CalendarEvent>,
     calendar_next_link: Option<String>,
     calendar_loaded: bool,
@@ -5679,6 +5715,10 @@ impl TeamsApp {
             selected_calendar_event: None,
             calendar_removing_event_id: None,
             calendar_remove_error: None,
+            calendar_cancel_prompt: None,
+            calendar_cancelling: None,
+            calendar_event_menu: None,
+            calendar_cancel_note: None,
             calendar_events: Vec::new(),
             calendar_next_link: None,
             calendar_loaded: false,
@@ -5888,6 +5928,11 @@ impl TeamsApp {
         if std::env::args().any(|arg| arg == "--calendar-agenda-demo") { self.calendar_mode = calendar::CalendarView::Agenda; }
         if std::env::args().any(|arg| arg == "--calendar-day-demo") { self.calendar_mode = calendar::CalendarView::Day; }
         if std::env::args().any(|arg| arg == "--calendar-details-demo") { self.selected_calendar_event = self.calendar_events.first().map(|event| event.id.clone()); }
+        if std::env::args().any(|arg| arg == "--calendar-cancel-menu-demo") {
+            self.section = Section::Calendar;
+            self.selected_calendar_event = self.calendar_events.first().map(|event| event.id.clone());
+            self.calendar_event_menu = Some(CalendarEventMenu::Scope { with_message: false });
+        }
         if std::env::args().any(|arg| arg == "--calendar-meet-now-demo") {
             self.meet_now.open = true;
             self.meet_now.subject = meet_now_default_subject(&self.user_name);
@@ -6395,8 +6440,14 @@ impl TeamsApp {
             self.selected_chat = Some("chat-projeto".into());
             self.active_chat_meetings.insert("chat-projeto".into(), ActiveChatMeeting {
                 started_at: chrono::Utc::now() - chrono::Duration::seconds(213),
-                participants: vec!["Marina Costa".into(), "Paulo Nunes".into()],
-                participant_count: 12,
+                participants: vec![
+                    "Marina Costa".into(),
+                    "Paulo Nunes".into(),
+                    "Ana Souza".into(),
+                    "Bruno Lima".into(),
+                ],
+                participant_count: 13,
+                recording: true,
             });
         }
         if self.demo_mode && std::env::args().any(|arg| arg == "--meeting-start-banner-demo") {
@@ -6559,13 +6610,13 @@ impl TeamsApp {
                     GraphMessage { id:"fixture-2".into(),author:"Alex Silva".into(),time:"10:31".into(),body:tr("Great, see you soon!").into(),is_mine:true,..Default::default() },
                 ];
             }
-            snapshot.roster.push(call_roster::RosterFace { participant_id:"8:orgid:fixture-self".into(), label:"Alex Silva".into(), video_on:false, screen_on:false, muted:Some(true), is_self:true, is_waiting:false, admission_known:true, has_endpoints:true, hand_raised:false, hand_rank:None, hand_skin_tone:None, meeting_role:call_roster::MeetingRole::Presenter });
+            snapshot.roster.push(call_roster::RosterFace { participant_id:"8:orgid:fixture-self".into(), label:"Alex Silva".into(), video_on:false, screen_on:false, muted:Some(true), is_self:true, is_waiting:false, admission_known:true, has_endpoints:true, hand_raised:false, hand_rank:None, hand_skin_tone:None, meeting_role:call_roster::MeetingRole::Presenter, service:false });
             if std::env::args().any(|arg| arg == "--call-reactions-demo") {
                 snapshot.hand_raised = true;
                 snapshot.roster[0].hand_raised = true;
                 snapshot.roster[0].hand_rank = Some(2);
-                snapshot.roster.push(call_roster::RosterFace { participant_id:"8:orgid:fixture-ana".into(), label:"Ana Paula".into(), video_on:false, screen_on:false, muted:Some(true), is_self:false, is_waiting:false, admission_known:true, has_endpoints:true, hand_raised:true, hand_rank:Some(1), hand_skin_tone:Some(2), meeting_role:call_roster::MeetingRole::Attendee });
-                snapshot.roster.push(call_roster::RosterFace { participant_id:"8:orgid:fixture-bruno".into(), label:"Bruno Costa".into(), video_on:false, screen_on:false, muted:Some(false), is_self:false, is_waiting:false, admission_known:true, has_endpoints:true, hand_raised:false, hand_rank:None, hand_skin_tone:None, meeting_role:call_roster::MeetingRole::Attendee });
+                snapshot.roster.push(call_roster::RosterFace { participant_id:"8:orgid:fixture-ana".into(), label:"Ana Paula".into(), video_on:false, screen_on:false, muted:Some(true), is_self:false, is_waiting:false, admission_known:true, has_endpoints:true, hand_raised:true, hand_rank:Some(1), hand_skin_tone:Some(2), meeting_role:call_roster::MeetingRole::Attendee, service:false });
+                snapshot.roster.push(call_roster::RosterFace { participant_id:"8:orgid:fixture-bruno".into(), label:"Bruno Costa".into(), video_on:false, screen_on:false, muted:Some(false), is_self:false, is_waiting:false, admission_known:true, has_endpoints:true, hand_raised:false, hand_rank:None, hand_skin_tone:None, meeting_role:call_roster::MeetingRole::Attendee, service:false });
                 let expires = Instant::now() + Duration::from_secs(60);
                 snapshot.live_reactions = vec![
                     call_reactions::LiveReaction { seq: 1, participant_id: "8:orgid:fixture-bruno".into(), sender_label: "Bruno Costa".into(), kind: call_reactions::MeetingReactionKind::Applause, skin_tone: Some(3), count: 1, expires_at: expires },
@@ -6594,12 +6645,13 @@ impl TeamsApp {
                         hand_rank: None,
                         hand_skin_tone: None,
                         meeting_role: call_roster::MeetingRole::Attendee,
+                        service: false,
                     });
                 }
             }
             if std::env::args().any(|arg| arg == "--call-people-panel-demo") {
-                snapshot.roster.push(call_roster::RosterFace {participant_id:"8:orgid:fixture-waiting".into(),label:"Ana Paula".into(),video_on:false,screen_on:false,muted:None,is_self:false,is_waiting:true,admission_known:true,has_endpoints:false,hand_raised:false,hand_rank:None,hand_skin_tone:None,meeting_role:call_roster::MeetingRole::Attendee});
-                snapshot.roster.push(call_roster::RosterFace {participant_id:"8:orgid:fixture-bruno".into(),label:"Bruno Costa".into(),video_on:false,screen_on:false,muted:Some(true),is_self:false,is_waiting:false,admission_known:true,has_endpoints:true,hand_raised:false,hand_rank:None,hand_skin_tone:None,meeting_role:call_roster::MeetingRole::Attendee});
+                snapshot.roster.push(call_roster::RosterFace {participant_id:"8:orgid:fixture-waiting".into(),label:"Ana Paula".into(),video_on:false,screen_on:false,muted:None,is_self:false,is_waiting:true,admission_known:true,has_endpoints:false,hand_raised:false,hand_rank:None,hand_skin_tone:None,meeting_role:call_roster::MeetingRole::Attendee, service:false});
+                snapshot.roster.push(call_roster::RosterFace {participant_id:"8:orgid:fixture-bruno".into(),label:"Bruno Costa".into(),video_on:false,screen_on:false,muted:Some(true),is_self:false,is_waiting:false,admission_known:true,has_endpoints:true,hand_raised:false,hand_rank:None,hand_skin_tone:None,meeting_role:call_roster::MeetingRole::Attendee, service:false});
             }
             if std::env::args().any(|arg| matches!(arg.as_str(), "--native-call-speaking-demo" | "--native-call-video-demo")) {
                 snapshot.muted=false; snapshot.requested_muted=false; snapshot.microphone_level=70;
@@ -8269,13 +8321,107 @@ impl TeamsApp {
             .filter(|subject| !subject.trim().is_empty())
             .unwrap_or_else(|| chat.title.clone());
         let join_url = scheduled.map(|meeting| meeting.join_url).unwrap_or_default();
+        let (participants, participant_count, recording) = self.live_header_people(chat, active);
         Some(calendar::LiveMeeting {
             subject,
             join_url,
             elapsed_secs: elapsed as u64,
-            participants: active.participants.clone(),
-            participant_count: active.participant_count,
+            participants,
+            participant_count,
+            recording,
         })
+    }
+
+    /// Names in the call, how many are in it, and whether it is being recorded.
+    /// The open call's roster wins over the chat partlist when this thread is that call.
+    fn live_header_people(&self, chat: &ChatSummary, active: &ActiveChatMeeting) -> (Vec<String>, usize, bool) {
+        let mut recording = active.recording;
+        if let Some(snapshot) = self.native_call_snapshot.as_ref().filter(|snapshot| {
+            snapshot.chat_target.as_ref().is_some_and(|target| target.as_str() == chat.id)
+        }) {
+            if snapshot.roster.iter().any(roster_recorder) {
+                recording = true;
+            }
+            let faces: Vec<&call_roster::RosterFace> = snapshot
+                .roster
+                .iter()
+                .filter(|person| !person.service && !person.is_waiting && !person.label.trim().is_empty())
+                .collect();
+            if !faces.is_empty() {
+                let participants = faces.iter().take(8).map(|person| person.label.clone()).collect();
+                return (participants, faces.len(), recording);
+            }
+        }
+        (active.participants.clone(), active.participant_count, recording)
+    }
+
+    fn live_call_status(&self, meeting: &calendar::LiveMeeting) -> Element<'_, AppMessage> {
+        const HEADER: Color = Color { r: 0.20, g: 0.20, b: 0.294, a: 1.0 };
+        let mut status = row![].spacing(8).align_y(Alignment::Center);
+        if meeting.recording {
+            status = status.push(hint(
+                container(space::horizontal())
+                    .width(10.0)
+                    .height(10.0)
+                    .style(|_| iced::widget::container::Style {
+                        background: Some(Background::Color(Color::from_rgb(0.90, 0.16, 0.22))),
+                        border: Border::default().rounded(5.0),
+                        ..Default::default()
+                    }),
+                tr("This meeting is being recorded"),
+            ));
+        }
+        status = status.push(
+            text(calendar::format_elapsed(meeting.elapsed_secs))
+                .size(13)
+                .color(Color::WHITE),
+        );
+        let shown: Vec<&str> = meeting
+            .participants
+            .iter()
+            .map(String::as_str)
+            .filter(|name| !name.trim().is_empty())
+            .take(3)
+            .collect();
+        let extra = meeting.participant_count.saturating_sub(shown.len());
+        if !shown.is_empty() || extra > 0 {
+            let mut pile = row![].spacing(-14.0).align_y(Alignment::Center);
+            for name in shown {
+                pile = pile.push(
+                    container(self.person_avatar(name, None, 28.0))
+                        .width(32.0)
+                        .height(32.0)
+                        .center_x(32.0)
+                        .center_y(32.0)
+                        .style(|_| iced::widget::container::Style {
+                            background: Some(Background::Color(HEADER)),
+                            border: Border::default().rounded(16.0),
+                            ..Default::default()
+                        }),
+                );
+            }
+            if extra > 0 {
+                let label = if extra > 99 {
+                    "+99".to_owned()
+                } else {
+                    format!("+{extra}")
+                };
+                pile = pile.push(
+                    container(text(label).size(12).font(semibold()).color(HEADER))
+                        .width(32.0)
+                        .height(32.0)
+                        .center_x(32.0)
+                        .center_y(32.0)
+                        .style(|_| iced::widget::container::Style {
+                            background: Some(Background::Color(Color::WHITE)),
+                            border: Border::default().rounded(16.0).width(2.0).color(HEADER),
+                            ..Default::default()
+                        }),
+                );
+            }
+            status = status.push(pile);
+        }
+        status.into()
     }
 
     fn live_call_header(
@@ -8316,14 +8462,7 @@ impl TeamsApp {
             )
             .push(chat_tab)
             .push(space::horizontal())
-            .push(
-                text(calendar::format_elapsed(meeting.elapsed_secs))
-                    .size(13)
-                    .color(Color::WHITE),
-            );
-        for name in meeting.participants.iter().take(2) {
-            bar = bar.push(self.person_avatar(name, None, 28.0));
-        }
+            .push(self.live_call_status(meeting));
         if self.native_call.is_none() {
             let join = if meeting.join_url.is_empty() {
                 AppMessage::OpenChatCall
@@ -8338,7 +8477,9 @@ impl TeamsApp {
                 tr("Join meeting"),
             ));
         }
-        if meeting.participant_count > 0 {
+        if group {
+            bar = bar.push(self.group_people_button(true));
+        } else if meeting.participant_count > 0 {
             bar = bar.push(
                 row![
                     icon_tone(Icon::GroupMembers, Tone::OnPrimary, 16.0),
@@ -8350,8 +8491,6 @@ impl TeamsApp {
                 .spacing(4)
                 .align_y(Alignment::Center),
             );
-        } else if group {
-            bar = bar.push(self.group_people_button(true));
         }
         bar = bar
             .push(hint(
@@ -11463,12 +11602,16 @@ fn note_active_chat_meeting(state: &mut TeamsApp, signal: &chat_state::MeetingSt
                 meeting.participants.clone_from(&signal.participants);
                 meeting.participant_count = signal.participant_count;
             }
+            if signal.recording {
+                entry.get_mut().recording = true;
+            }
         }
         std::collections::hash_map::Entry::Vacant(entry) => {
             entry.insert(ActiveChatMeeting {
                 started_at,
                 participants: signal.participants.clone(),
                 participant_count: signal.participant_count,
+                recording: signal.recording,
             });
         }
     }
@@ -11577,6 +11720,11 @@ fn apply_trouter_event(state: &mut TeamsApp, event: ost::event_hub::TrouterEvent
             for signal in chat_state::meeting_started_signals(&event.payload_json) {
                 note_active_chat_meeting(state, &signal, now);
                 queue_meeting_started(state, signal, now, Instant::now());
+            }
+            for signal in chat_state::meeting_recording_signals(&event.payload_json) {
+                if let Some(meeting) = state.active_chat_meetings.get_mut(&signal.conversation_id) {
+                    meeting.recording = signal.recording;
+                }
             }
             resolve_meeting_started(state, chrono::Local::now(), Instant::now());
             let typing_only = chat_state::chat_event_is_typing_only(&event.payload_json);
@@ -11961,6 +12109,104 @@ fn selected_visible_text(state: &TeamsApp) -> Option<String> {
     let blocks = visible_texts_for_selection(state, &selection.message_id)?;
     let text = message_selection::selected_text(&blocks, selection.anchor.clone(), selection.caret.clone());
     (!text.is_empty()).then_some(text)
+}
+
+fn forget_cancelled_event(state: &mut TeamsApp, local_id: &str, series: bool) {
+    let master = series.then(|| {
+        state
+            .calendar_events
+            .iter()
+            .find(|event| event.id == local_id)
+            .and_then(|event| event.editable_series_id().map(str::to_owned))
+    }).flatten();
+    state.calendar_events.retain(|event| {
+        if event.id == local_id {
+            return false;
+        }
+        if let Some(master) = &master {
+            if event.id == *master || event.series_master_id.as_deref() == Some(master.as_str()) {
+                return false;
+            }
+        }
+        true
+    });
+    if state
+        .selected_calendar_event
+        .as_ref()
+        .is_some_and(|id| !state.calendar_events.iter().any(|event| &event.id == id))
+    {
+        state.selected_calendar_event = None;
+        state.calendar_cancel_prompt = None;
+        state.calendar_event_menu = None;
+        state.calendar_cancel_note = None;
+    }
+}
+
+fn calendar_cancel_busy(state: &TeamsApp) -> bool {
+    state.calendar_cancelling.is_some() || state.calendar_removing_event_id.is_some()
+}
+
+fn selected_event_can_cancel(state: &TeamsApp) -> bool {
+    state
+        .selected_calendar_event
+        .as_ref()
+        .and_then(|id| state.calendar_events.iter().find(|event| &event.id == id))
+        .is_some_and(calendar::CalendarEvent::can_edit)
+}
+
+fn submit_calendar_cancel(state: &mut TeamsApp) -> Task<AppMessage> {
+    if calendar_cancel_busy(state) {
+        return Task::none();
+    }
+    let Some(prompt) = state.calendar_cancel_prompt.clone() else {
+        return Task::none();
+    };
+    let Some(event) = state
+        .calendar_events
+        .iter()
+        .find(|event| event.id == prompt.event_id && event.can_edit())
+        .cloned()
+    else {
+        state.calendar_cancel_prompt = None;
+        state.calendar_cancel_note = None;
+        return Task::none();
+    };
+    let remote_id = if prompt.series {
+        match event.editable_series_id() {
+            Some(id) => id.to_owned(),
+            None => {
+                state.calendar_cancel_prompt = None;
+                state.calendar_cancel_note = None;
+                return Task::none();
+            }
+        }
+    } else {
+        event.remote_event_id().to_owned()
+    };
+    state.calendar_remove_error = None;
+    state.calendar_event_menu = None;
+    state.calendar_cancel_note = None;
+    if state.demo_mode {
+        forget_cancelled_event(state, &prompt.event_id, prompt.series);
+        state.calendar_cancel_prompt = None;
+        return Task::none();
+    }
+    let Some(session) = state.session.clone() else {
+        state.calendar_remove_error = Some(
+            tr("Your Teams session expired. Sign in again to cancel the event.").into(),
+        );
+        return Task::none();
+    };
+    state.calendar_cancelling = Some(prompt.clone());
+    state.calendar_cancel_prompt = None;
+    let epoch = state.session_epoch;
+    let local_id = prompt.event_id.clone();
+    let series = prompt.series;
+    let comment = prompt.comment.clone();
+    Task::perform(
+        background::run(move || calendar_transport::cancel_event(session, remote_id, comment)),
+        move |result| AppMessage::CalendarEventCancelled(epoch, local_id, series, result),
+    )
 }
 
 fn update(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
@@ -16233,6 +16479,9 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
             if state.calendar_events.iter().any(|event| event.id == id) {
                 state.selected_calendar_event = Some(id);
                 state.calendar_remove_error = None;
+                state.calendar_cancel_prompt = None;
+                state.calendar_event_menu = None;
+                state.calendar_cancel_note = None;
             }
             Task::none()
         }
@@ -16247,6 +16496,9 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
         AppMessage::CloseCalendarEvent => {
             state.selected_calendar_event = None;
             state.calendar_remove_error = None;
+            state.calendar_cancel_prompt = None;
+            state.calendar_event_menu = None;
+            state.calendar_cancel_note = None;
             Task::none()
         }
         AppMessage::RemoveCalendarEvent(id) => {
@@ -16297,6 +16549,99 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
                     if state.selected_calendar_event.as_deref() == Some(id.as_str()) {
                         state.selected_calendar_event = None;
                     }
+                    load_calendar_page_task(state, false)
+                }
+                Err(error) => {
+                    state.calendar_remove_error = Some(error);
+                    Task::none()
+                }
+            }
+        }
+        AppMessage::ToggleCalendarEventMenu => {
+            if calendar_cancel_busy(state) {
+                return Task::none();
+            }
+            if !selected_event_can_cancel(state) {
+                return Task::none();
+            }
+            if state.calendar_event_menu.is_some() || state.calendar_cancel_note.is_some() {
+                state.calendar_event_menu = None;
+                state.calendar_cancel_note = None;
+                state.calendar_cancel_prompt = None;
+            } else {
+                state.calendar_remove_error = None;
+                state.calendar_event_menu = Some(CalendarEventMenu::Actions);
+            }
+            Task::none()
+        }
+        AppMessage::SetCalendarEventMenu(menu) => {
+            if calendar_cancel_busy(state) || state.calendar_event_menu.is_none() || !selected_event_can_cancel(state) {
+                return Task::none();
+            }
+            state.calendar_event_menu = Some(menu);
+            Task::none()
+        }
+        AppMessage::PickCancelScope { with_message, series } => {
+            if calendar_cancel_busy(state) || !selected_event_can_cancel(state) {
+                return Task::none();
+            }
+            if state.calendar_event_menu != Some(CalendarEventMenu::Scope { with_message }) {
+                return Task::none();
+            }
+            let event_id = state.selected_calendar_event.clone().unwrap_or_default();
+            let event = state.calendar_events.iter().find(|event| event.id == event_id);
+            if series && event.is_none_or(|event| event.editable_series_id().is_none()) {
+                return Task::none();
+            }
+            state.calendar_remove_error = None;
+            state.calendar_event_menu = None;
+            state.calendar_cancel_prompt = Some(CalendarCancelPrompt {
+                event_id,
+                series,
+                comment: String::new(),
+            });
+            if with_message {
+                state.calendar_cancel_note = Some(String::new());
+                Task::none()
+            } else {
+                state.calendar_cancel_note = None;
+                submit_calendar_cancel(state)
+            }
+        }
+        AppMessage::CalendarCancelNoteChanged(note) => {
+            if state.calendar_cancel_note.is_some() && !calendar_cancel_busy(state) {
+                state.calendar_cancel_note = Some(calendar::cancel_comment(&note));
+            }
+            Task::none()
+        }
+        AppMessage::DismissCancelCalendarEvent => {
+            if !calendar_cancel_busy(state) {
+                state.calendar_cancel_prompt = None;
+                state.calendar_cancel_note = None;
+                state.calendar_event_menu = None;
+            }
+            Task::none()
+        }
+        AppMessage::ConfirmCancelCalendarEvent => {
+            if let Some(note) = state.calendar_cancel_note.clone() {
+                if let Some(prompt) = state.calendar_cancel_prompt.as_mut() {
+                    prompt.comment = calendar::cancel_comment(&note);
+                }
+            }
+            submit_calendar_cancel(state)
+        }
+        AppMessage::CalendarEventCancelled(epoch, id, series, result) => {
+            if epoch != state.session_epoch {
+                return Task::none();
+            }
+            if state.calendar_cancelling.as_ref().is_some_and(|prompt| prompt.event_id == id) {
+                state.calendar_cancelling = None;
+            }
+            match result {
+                Ok(session) => {
+                    state.session = Some(session);
+                    state.calendar_remove_error = None;
+                    forget_cancelled_event(state, &id, series);
                     load_calendar_page_task(state, false)
                 }
                 Err(error) => {
@@ -25254,6 +25599,81 @@ mod tests {
     }
 
     #[test]
+    fn organizer_cancel_menu_drops_owned_events_and_keeps_the_note_until_send() {
+        let mut state = TeamsApp::from_client_id(String::new());
+        state.demo_mode = true;
+        state.calendar_events = calendar::demo_events();
+        let mut series = state.calendar_events[0].clone();
+        series.id = "demo-calendar-series".into();
+        series.event_type = Some("Occurrence".into());
+        series.series_master_id = Some("demo-series-master".into());
+        let mut sibling = series.clone();
+        sibling.id = "demo-calendar-series-next".into();
+        state.calendar_events.push(series);
+        state.calendar_events.push(sibling);
+
+        let _ = update_inner(
+            &mut state,
+            AppMessage::PickCancelScope { with_message: false, series: false },
+        );
+        assert!(state.calendar_events.iter().any(|event| event.id == "demo-calendar-1"));
+
+        state.selected_calendar_event = Some("demo-calendar-2".into());
+        let _ = update_inner(&mut state, AppMessage::ToggleCalendarEventMenu);
+        assert!(state.calendar_event_menu.is_none());
+
+        state.selected_calendar_event = Some("demo-calendar-1".into());
+        let _ = update_inner(&mut state, AppMessage::ToggleCalendarEventMenu);
+        assert_eq!(state.calendar_event_menu, Some(CalendarEventMenu::Actions));
+        let _ = update_inner(&mut state, AppMessage::SetCalendarEventMenu(CalendarEventMenu::Cancel));
+        let _ = update_inner(
+            &mut state,
+            AppMessage::SetCalendarEventMenu(CalendarEventMenu::Scope { with_message: true }),
+        );
+        let _ = update_inner(
+            &mut state,
+            AppMessage::PickCancelScope { with_message: true, series: false },
+        );
+        assert!(state.calendar_cancel_note.is_some());
+        assert!(state.calendar_events.iter().any(|event| event.id == "demo-calendar-1"));
+        let _ = update_inner(&mut state, AppMessage::CalendarCancelNoteChanged("Remarcada".into()));
+        let _ = update_inner(&mut state, AppMessage::DismissCancelCalendarEvent);
+        assert!(state.calendar_cancel_note.is_none());
+        assert!(state.calendar_events.iter().any(|event| event.id == "demo-calendar-1"));
+
+        let _ = update_inner(&mut state, AppMessage::ToggleCalendarEventMenu);
+        let _ = update_inner(&mut state, AppMessage::SetCalendarEventMenu(CalendarEventMenu::Cancel));
+        let _ = update_inner(
+            &mut state,
+            AppMessage::SetCalendarEventMenu(CalendarEventMenu::Scope { with_message: false }),
+        );
+        let _ = update_inner(
+            &mut state,
+            AppMessage::PickCancelScope { with_message: false, series: false },
+        );
+        assert!(state.calendar_event_menu.is_none());
+        assert!(state.selected_calendar_event.is_none());
+        assert!(!state.calendar_events.iter().any(|event| event.id == "demo-calendar-1"));
+        assert!(state.calendar_events.iter().any(|event| event.id == "demo-calendar-series"));
+
+        state.selected_calendar_event = Some("demo-calendar-series".into());
+        let _ = update_inner(&mut state, AppMessage::ToggleCalendarEventMenu);
+        let _ = update_inner(&mut state, AppMessage::SetCalendarEventMenu(CalendarEventMenu::Cancel));
+        let _ = update_inner(
+            &mut state,
+            AppMessage::SetCalendarEventMenu(CalendarEventMenu::Scope { with_message: false }),
+        );
+        let _ = update_inner(
+            &mut state,
+            AppMessage::PickCancelScope { with_message: false, series: true },
+        );
+        assert!(!state
+            .calendar_events
+            .iter()
+            .any(|event| event.series_master_id.as_deref() == Some("demo-series-master")));
+    }
+
+    #[test]
     fn edit_ignores_non_organizer_or_cancelled_events_and_stale_responses() {
         let mut state = TeamsApp::from_client_id(String::new());
         state.demo_mode = true;
@@ -25403,7 +25823,47 @@ mod tests {
         assert!(meeting.join_url.is_empty());
         assert_eq!(meeting.participants, ["Marina Costa", "Paulo Nunes"]);
         assert_eq!(meeting.participant_count, 2);
+        assert!(!meeting.recording);
         assert!(meeting.elapsed_secs < 5);
+        let record = serde_json::json!({"resourceType":"NewMessage","resource":{
+            "id":"record-warroom","threadid":thread,"messagetype":"Event/Call",
+            "content":"<partlist type='recordingStarted'/>"
+        }}).to_string();
+        apply_trouter_event(&mut state, ost::event_hub::TrouterEvent {
+            kind: ost::event_hub::TrouterEventKind::ChatService, payload_json: record,
+        });
+        let meeting = state.detected_live_meeting(&chat).expect("recording stays on the live bar");
+        assert!(meeting.recording);
+        assert_eq!(meeting.participants, ["Marina Costa", "Paulo Nunes"]);
+        assert_eq!(meeting.participant_count, 2);
+        let stop = serde_json::json!({"resourceType":"NewMessage","resource":{
+            "id":"stop-warroom","threadid":thread,"messagetype":"Event/Call",
+            "content":"<partlist type='recordingStopped'/>"
+        }}).to_string();
+        apply_trouter_event(&mut state, ost::event_hub::TrouterEvent {
+            kind: ost::event_hub::TrouterEventKind::ChatService, payload_json: stop,
+        });
+        assert!(!state.detected_live_meeting(&chat).expect("the call is still live").recording);
+        let face = |label: &str, service: bool| call_roster::RosterFace {
+            participant_id: format!("8:orgid:{label}"),
+            label: label.into(),
+            video_on: false, screen_on: false, muted: None, is_self: false, is_waiting: false,
+            admission_known: true, has_endpoints: true, hand_raised: false, hand_rank: None,
+            hand_skin_tone: None, meeting_role: call_roster::MeetingRole::Attendee, service,
+        };
+        state.native_call_snapshot = Some(native_call::Snapshot {
+            chat_target: meeting::ChatTarget::from_thread_id(thread),
+            roster: vec![face("Ana Paula", false), face("Copilot", true)],
+            ..Default::default()
+        });
+        let meeting = state.detected_live_meeting(&chat).expect("the open call replaces the partlist");
+        assert!(!meeting.recording, "a transcription bot is not the recording indicator");
+        assert_eq!(meeting.participants, ["Ana Paula"]);
+        assert_eq!(meeting.participant_count, 1);
+        state.native_call_snapshot.as_mut().unwrap().roster.push(face("Recording", true));
+        let meeting = state.detected_live_meeting(&chat).unwrap();
+        assert!(meeting.recording);
+        assert_eq!(meeting.participants, ["Ana Paula"]);
         let ended = serde_json::json!({"resourceType":"NewMessage","resource":{
             "id":"end-warroom","threadid":thread,"messagetype":"Event/Call","content":"<ended/>"
         }}).to_string();
@@ -25436,7 +25896,7 @@ mod tests {
         let now = chrono::Utc::now();
         let signal = |timestamp: Option<String>| chat_state::MeetingStartedSignal {
             conversation_id:"19:meeting_fixture@thread.v2".into(), message_id:"fixture".into(), timestamp,
-            participants: Vec::new(), participant_count: 0,
+            participants: Vec::new(), participant_count: 0, recording: false,
         };
         queue_meeting_started(&mut state, signal(Some((now - chrono::Duration::minutes(4)).to_rfc3339())), now, Instant::now());
         assert!(state.pending_meeting_started.is_empty());
