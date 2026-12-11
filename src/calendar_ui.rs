@@ -1258,7 +1258,7 @@ fn schedule_dialog(state: &Model) -> Element<'static, AppMessage> {
             )
             .text_size(13)
             .padding([4, 8])
-            .width(130)
+            .width(160)
             .style(crate::appearance::ui_pick_list()),
         );
     }
