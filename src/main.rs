@@ -6530,13 +6530,13 @@ impl TeamsApp {
                     GraphMessage { id:"fixture-2".into(),author:"Alex Silva".into(),time:"10:31".into(),body:tr("Great, see you soon!").into(),is_mine:true,..Default::default() },
                 ];
             }
-            snapshot.roster.push(call_roster::RosterFace { participant_id:"8:orgid:fixture-self".into(), label:"Alex Silva".into(), video_on:false, screen_on:false, muted:Some(true), is_self:true, is_waiting:false, admission_known:true, has_endpoints:true, hand_raised:false, hand_rank:None, hand_skin_tone:None, meeting_role:call_roster::MeetingRole::Presenter });
+            snapshot.roster.push(call_roster::RosterFace { participant_id:"8:orgid:fixture-self".into(), label:"Alex Silva".into(), video_on:false, screen_on:false, muted:Some(true), is_self:true, is_waiting:false, admission_known:true, has_endpoints:true, hand_raised:false, hand_rank:None, hand_skin_tone:None, meeting_role:call_roster::MeetingRole::Presenter, service:false });
             if std::env::args().any(|arg| arg == "--call-reactions-demo") {
                 snapshot.hand_raised = true;
                 snapshot.roster[0].hand_raised = true;
                 snapshot.roster[0].hand_rank = Some(2);
-                snapshot.roster.push(call_roster::RosterFace { participant_id:"8:orgid:fixture-ana".into(), label:"Ana Paula".into(), video_on:false, screen_on:false, muted:Some(true), is_self:false, is_waiting:false, admission_known:true, has_endpoints:true, hand_raised:true, hand_rank:Some(1), hand_skin_tone:Some(2), meeting_role:call_roster::MeetingRole::Attendee });
-                snapshot.roster.push(call_roster::RosterFace { participant_id:"8:orgid:fixture-bruno".into(), label:"Bruno Costa".into(), video_on:false, screen_on:false, muted:Some(false), is_self:false, is_waiting:false, admission_known:true, has_endpoints:true, hand_raised:false, hand_rank:None, hand_skin_tone:None, meeting_role:call_roster::MeetingRole::Attendee });
+                snapshot.roster.push(call_roster::RosterFace { participant_id:"8:orgid:fixture-ana".into(), label:"Ana Paula".into(), video_on:false, screen_on:false, muted:Some(true), is_self:false, is_waiting:false, admission_known:true, has_endpoints:true, hand_raised:true, hand_rank:Some(1), hand_skin_tone:Some(2), meeting_role:call_roster::MeetingRole::Attendee, service:false });
+                snapshot.roster.push(call_roster::RosterFace { participant_id:"8:orgid:fixture-bruno".into(), label:"Bruno Costa".into(), video_on:false, screen_on:false, muted:Some(false), is_self:false, is_waiting:false, admission_known:true, has_endpoints:true, hand_raised:false, hand_rank:None, hand_skin_tone:None, meeting_role:call_roster::MeetingRole::Attendee, service:false });
                 let expires = Instant::now() + Duration::from_secs(60);
                 snapshot.live_reactions = vec![
                     call_reactions::LiveReaction { seq: 1, participant_id: "8:orgid:fixture-bruno".into(), sender_label: "Bruno Costa".into(), kind: call_reactions::MeetingReactionKind::Applause, skin_tone: Some(3), count: 1, expires_at: expires },
@@ -6565,12 +6565,13 @@ impl TeamsApp {
                         hand_rank: None,
                         hand_skin_tone: None,
                         meeting_role: call_roster::MeetingRole::Attendee,
+                        service: false,
                     });
                 }
             }
             if std::env::args().any(|arg| arg == "--call-people-panel-demo") {
-                snapshot.roster.push(call_roster::RosterFace {participant_id:"8:orgid:fixture-waiting".into(),label:"Ana Paula".into(),video_on:false,screen_on:false,muted:None,is_self:false,is_waiting:true,admission_known:true,has_endpoints:false,hand_raised:false,hand_rank:None,hand_skin_tone:None,meeting_role:call_roster::MeetingRole::Attendee});
-                snapshot.roster.push(call_roster::RosterFace {participant_id:"8:orgid:fixture-bruno".into(),label:"Bruno Costa".into(),video_on:false,screen_on:false,muted:Some(true),is_self:false,is_waiting:false,admission_known:true,has_endpoints:true,hand_raised:false,hand_rank:None,hand_skin_tone:None,meeting_role:call_roster::MeetingRole::Attendee});
+                snapshot.roster.push(call_roster::RosterFace {participant_id:"8:orgid:fixture-waiting".into(),label:"Ana Paula".into(),video_on:false,screen_on:false,muted:None,is_self:false,is_waiting:true,admission_known:true,has_endpoints:false,hand_raised:false,hand_rank:None,hand_skin_tone:None,meeting_role:call_roster::MeetingRole::Attendee, service:false});
+                snapshot.roster.push(call_roster::RosterFace {participant_id:"8:orgid:fixture-bruno".into(),label:"Bruno Costa".into(),video_on:false,screen_on:false,muted:Some(true),is_self:false,is_waiting:false,admission_known:true,has_endpoints:true,hand_raised:false,hand_rank:None,hand_skin_tone:None,meeting_role:call_roster::MeetingRole::Attendee, service:false});
             }
             if std::env::args().any(|arg| matches!(arg.as_str(), "--native-call-speaking-demo" | "--native-call-video-demo")) {
                 snapshot.muted=false; snapshot.requested_muted=false; snapshot.microphone_level=70;
