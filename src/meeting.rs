@@ -969,6 +969,19 @@ fn stage_muted(person: &crate::call_roster::RosterFace, self_muted: bool) -> boo
     if person.is_self { self_muted } else { person.muted == Some(true) }
 }
 
+/// A tile the official gallery draws. Hidden bots and an in-call endpoint that
+/// never received a display name are not people: the stage used to label that
+/// gap "Participant" and paint a "P" avatar.
+fn gallery_face(person: &crate::call_roster::RosterFace) -> bool {
+    if person.service {
+        return false;
+    }
+    if person.is_self || person.is_waiting {
+        return true;
+    }
+    !person.label.trim().is_empty() || person.video_on || person.screen_on
+}
+
 /// People in the call come first, then you, then anyone still in the lobby.
 fn stage_order(roster: &[crate::call_roster::RosterFace]) -> Vec<usize> {
     let mut present = Vec::new();
@@ -1350,7 +1363,7 @@ fn content_rail(roster: &[crate::call_roster::RosterFace], requested_page: usize
     let mut others = Vec::new();
     let mut self_index = None;
     for (index, person) in roster.iter().enumerate() {
-        if person.is_waiting {
+        if person.is_waiting || !gallery_face(person) {
             continue;
         }
         if person.is_self {
@@ -1380,7 +1393,7 @@ fn stage_is_sharing(join: &Prejoin, snapshot: &crate::native_call::Snapshot) -> 
 }
 
 fn in_call_count(roster: &[crate::call_roster::RosterFace]) -> usize {
-    roster.iter().filter(|person| !person.is_waiting).count()
+    roster.iter().filter(|person| gallery_face(person) && !person.is_waiting).count()
 }
 
 /// A crowded call without shared content pages a 4-column grid instead of
@@ -1625,7 +1638,10 @@ fn crowded_gallery<'a>(
     stage_h: f32,
 ) -> Element<'a, AppMessage> {
     let order = stage_order(&snapshot.roster);
-    let present: Vec<usize> = order.into_iter().filter(|index| !snapshot.roster[*index].is_waiting).collect();
+    let present: Vec<usize> = order.into_iter().filter(|index| {
+        let person = &snapshot.roster[*index];
+        gallery_face(person) && !person.is_waiting
+    }).collect();
     let (cols, rows, page, pages) = crowded_gallery_plan(present.len(), join.gallery_page, stage_h);
     let start = page * cols * rows;
     let shown: Vec<usize> = present.into_iter().skip(start).take(cols * rows).collect();
@@ -1666,7 +1682,7 @@ fn people_gallery<'a>(
     usable_height: f32,
 ) -> Element<'a, AppMessage> {
     let order = stage_order(&snapshot.roster);
-    let shown: Vec<usize> = order.into_iter().take(12).collect();
+    let shown: Vec<usize> = order.into_iter().filter(|index| gallery_face(&snapshot.roster[*index])).take(12).collect();
     let (cols, rows) = gallery_grid(shown.len(), usable_width, usable_height);
     let gap = 6.0;
     let pad = 6.0;
@@ -2066,15 +2082,15 @@ fn participants_panel<'a>(state: &'a TeamsApp, join: &'a Prejoin, snapshot: &'a 
     let query = join.participant_search.trim().to_lowercase();
     let mut people = column![].spacing(8);
     let mut matches = 0;
-    let waiting_count = snapshot.roster.iter().filter(|person| person.is_waiting && !person.is_self).count();
+    let waiting_count = snapshot.roster.iter().filter(|person| gallery_face(person) && person.is_waiting && !person.is_self).count();
     let unknown_admission_count = snapshot.roster.iter()
-        .filter(|person| !person.is_self && !person.admission_known && !person.has_endpoints).count();
-    let raised_count = snapshot.roster.iter().filter(|person| (person.hand_raised || (person.is_self && snapshot.hand_raised)) && !person.is_waiting).count();
+        .filter(|person| gallery_face(person) && !person.is_self && !person.admission_known && !person.has_endpoints).count();
+    let raised_count = snapshot.roster.iter().filter(|person| gallery_face(person) && (person.hand_raised || (person.is_self && snapshot.hand_raised)) && !person.is_waiting).count();
     let mut ordered: Vec<(usize, &crate::call_roster::RosterFace)> = snapshot
         .roster
         .iter()
         .enumerate()
-        .filter(|(_, person)| participant_matches(person, &query, &state.user_name))
+        .filter(|(_, person)| gallery_face(person) && participant_matches(person, &query, &state.user_name))
         .collect();
     ordered.sort_by_key(|(idx, person)| {
         let raised = (person.hand_raised || (person.is_self && snapshot.hand_raised)) && !person.is_waiting;
@@ -2167,7 +2183,7 @@ fn participants_panel<'a>(state: &'a TeamsApp, join: &'a Prejoin, snapshot: &'a 
                 style.border = iced::Border::default().rounded(4).width(1).color(crate::appearance::tone(theme,Tone::Border));
                 style
             }),
-        text(format!("In this meeting ({})", snapshot.roster.len())).size(12).style(ui_text(Tone::Secondary)),
+        text(format!("In this meeting ({})", snapshot.roster.iter().filter(|person| gallery_face(person)).count())).size(12).style(ui_text(Tone::Secondary)),
     ]
     .spacing(14)
     .height(Fill);
@@ -2809,6 +2825,7 @@ mod signaling_feedback_tests {
             label: "Ana Paula".into(), video_on: false, screen_on: false,
             muted: Some(true), is_self: false, is_waiting: false, admission_known: true, has_endpoints: true,
             hand_raised: false, hand_rank: None, hand_skin_tone: None, meeting_role: crate::call_roster::MeetingRole::Unknown,
+            service: false,
         };
         assert!(participant_matches(&person, "ana", "Alex"));
         assert!(!participant_matches(&person, "bruno", "Alex"));
@@ -2833,7 +2850,32 @@ mod signaling_feedback_tests {
             hand_rank: None,
             hand_skin_tone: None,
             meeting_role: crate::call_roster::MeetingRole::Unknown,
+            service: false,
         }
+    }
+
+    #[test]
+    fn nameless_in_call_endpoint_is_not_a_gallery_tile() {
+        let roster = vec![
+            face("Lucas Henrique", false, false, Some(true)),
+            face("", false, false, Some(true)),
+            face("Ana Paula", false, true, None),
+            face("Alex Silva", true, false, Some(true)),
+        ];
+        let mut hidden = face("Recording", false, false, Some(true));
+        hidden.service = true;
+        let mut roster = roster;
+        roster.push(hidden);
+        let shown: Vec<_> = stage_order(&roster)
+            .into_iter()
+            .filter(|index| gallery_face(&roster[*index]))
+            .map(|index| stage_label(&roster[index], "Alex Silva"))
+            .collect();
+        assert_eq!(
+            shown,
+            vec!["Lucas Henrique".to_owned(), "Alex Silva (you)".to_owned(), "Ana Paula".to_owned()]
+        );
+        assert_eq!(in_call_count(&roster), 2);
     }
 
     #[test]

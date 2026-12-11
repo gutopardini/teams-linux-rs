@@ -696,6 +696,7 @@ pub struct LiveMeeting {
     pub elapsed_secs: u64,
     pub participants: Vec<String>,
     pub participant_count: usize,
+    pub recording: bool,
 }
 
 pub fn format_elapsed(secs: u64) -> String {
@@ -809,6 +810,7 @@ pub fn live_meeting(
                     elapsed_secs: elapsed,
                     participants: Vec::new(),
                     participant_count: 0,
+                    recording: false,
                 },
             ));
         }
@@ -911,7 +913,7 @@ impl ScheduleRepeat {
 impl std::fmt::Display for ScheduleRepeat {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
-            Self::Once => tr("Series"),
+            Self::Once => tr("Does not repeat"),
             Self::Daily => tr("Daily"),
             Self::Weekly => tr("Weekly"),
             Self::Weekdays => tr("Weekdays"),
@@ -1531,6 +1533,38 @@ pub fn native_update_event_url(
         if is_online { "true" } else { "false" },
     );
     Ok(url.into())
+}
+
+/// Graph organizer cancel: `POST /me/events/{id}/cancel`.
+/// The middle-tier item route answers 405 for this action. The series master
+/// id cancels the whole series; an occurrence id cancels that instance.
+pub fn graph_cancel_event_url(event_id: &str) -> Result<String, String> {
+    let id = validate_native_event_id(event_id)?;
+    let mut url = Url::parse("https://graph.microsoft.com/v1.0/me/events/")
+        .map_err(|_| tr("The calendar URL is invalid.").to_owned())?;
+    {
+        let mut segments = url
+            .path_segments_mut()
+            .map_err(|_| tr("The calendar URL is invalid.").to_owned())?;
+        segments.pop_if_empty();
+        segments.push(id);
+        segments.push("cancel");
+    }
+    Ok(url.into())
+}
+
+/// Comment sent with the organizer cancellation. Empty still notifies attendees.
+pub fn cancel_comment(comment: &str) -> String {
+    comment
+        .chars()
+        .filter(|c| *c == '\n' || *c == '\t' || !c.is_control())
+        .take(2000)
+        .collect()
+}
+
+/// Official cancel body. An empty comment still sends the cancellation notice.
+pub fn cancel_event_body(comment: &str) -> serde_json::Value {
+    serde_json::json!({ "Comment": cancel_comment(comment) })
 }
 
 /// MiddleTier V2 `DELETE v2.0/me/calendars/events/{eventId}`.
@@ -2390,6 +2424,17 @@ mod tests {
             put_url,
             "https://teams.microsoft.com/api/mt/amer/v2.0/me/calendars/events/AAMkAGI2TG93AAA=?isOnlineMeeting=true"
         );
+        let cancel_url = graph_cancel_event_url("AAMkAGI2TG93AAA=").unwrap();
+        assert_eq!(
+            cancel_url,
+            "https://graph.microsoft.com/v1.0/me/events/AAMkAGI2TG93AAA=/cancel"
+        );
+        assert!(graph_cancel_event_url("a/b").is_err());
+        assert_eq!(cancel_event_body(""), serde_json::json!({ "Comment": "" }));
+        assert_eq!(
+            cancel_event_body("Remarcada\u{0007}"),
+            serde_json::json!({ "Comment": "Remarcada" })
+        );
         for bad in ["", "..", "a/b", "a?b=1", "a#frag", "a b"] {
             assert!(native_event_url(ROOT, bad).is_err());
             assert!(native_update_event_url(ROOT, bad, false).is_err());
@@ -2523,6 +2568,15 @@ mod tests {
         let all_day = prepare_all_day_schedule("Feriado", date, false).unwrap();
         assert_eq!(all_day.start, "2026-11-06T00:00:00");
         assert_eq!(all_day.end, "2026-11-07T00:00:00");
+    }
+
+    #[test]
+    fn a_single_event_does_not_repeat_and_sends_no_recurrence() {
+        assert_eq!(ScheduleRepeat::Once.to_string(), tr("Does not repeat"));
+        let date = NaiveDate::from_ymd_opt(2026, 12, 15).unwrap();
+        let request = prepare_schedule("Fluxo", date, "10:00", "11:00", true).unwrap();
+        assert_eq!(request.repeat, ScheduleRepeat::Once);
+        assert!(graph_event_body(&request).get("recurrence").is_none());
     }
 
 }

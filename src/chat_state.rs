@@ -34,6 +34,14 @@ pub struct MeetingStartedSignal {
     pub timestamp: Option<String>,
     pub participants: Vec<String>,
     pub participant_count: usize,
+    pub recording: bool,
+}
+
+/// A typed call event that turns the meeting recording indicator on or off.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MeetingRecordingSignal {
+    pub conversation_id: String,
+    pub recording: bool,
 }
 
 fn call_content_ended(content: &str) -> bool {
@@ -41,6 +49,44 @@ fn call_content_ended(content: &str) -> bool {
     lower.starts_with("<ended")
         || lower.contains("type='ended'")
         || lower.contains("type=\"ended\"")
+}
+
+/// `None` when this call XML does not mention recording. Stop is checked
+/// first because its marker also contains the word "recording".
+fn recording_flag(content: &str) -> Option<bool> {
+    let lower = content.to_ascii_lowercase();
+    let stopped = lower.contains("recordingstopped")
+        || lower.contains("recording status=\"stopped\"")
+        || lower.contains("recording status='stopped'")
+        || lower.contains("recording status=\"off\"")
+        || lower.contains("recording status='off'");
+    if stopped {
+        return Some(false);
+    }
+    let started = lower.contains("recordingstarted")
+        || lower.contains("<recording")
+        || lower.contains("recordingstatus=\"recording\"")
+        || lower.contains("recordingstatus='recording'")
+        || lower.contains("<name>recording</name>")
+        || lower.contains("<name>gravação</name>")
+        || lower.contains("<name>gravacao</name>");
+    started.then_some(true)
+}
+
+fn call_content_opens_meeting(content: &str) -> bool {
+    let lower = content.trim_start().to_ascii_lowercase();
+    if !lower.starts_with("<partlist") || call_content_ended(content) {
+        return false;
+    }
+    match recording_flag(content) {
+        Some(false) => false,
+        Some(true) => {
+            lower.contains("<name>recording</name>")
+                || lower.contains("<name>gravação</name>")
+                || lower.contains("<name>gravacao</name>")
+        }
+        None => true,
+    }
 }
 
 fn part_tag_count(content: &str) -> usize {
@@ -127,7 +173,7 @@ fn visit_meeting_started(value: &serde_json::Value, depth: usize, visited: &mut 
                 if let Some(message) = owned_message_resource(value) {
                     let content = object_string(&message, "content");
                     let is_start = object_string(&message, "messagetype") == Some("Event/Call")
-                        && content.is_some_and(|content| content.starts_with("<partlist") && !call_content_ended(content));
+                        && content.is_some_and(call_content_opens_meeting);
                     if is_start {
                         if let (Some(conversation_id), Some(message_id)) = (
                             typing_conversation_id(&message),
@@ -138,8 +184,9 @@ fn visit_meeting_started(value: &serde_json::Value, depth: usize, visited: &mut 
                                 .filter(|value| value.len() <= 128).map(str::to_owned);
                             let participants = content.map(partlist_names).unwrap_or_default();
                             let participant_count = participants.len().max(content.map(part_tag_count).unwrap_or(0));
+                            let recording = content.is_some_and(|content| recording_flag(content) == Some(true));
                             let signal = MeetingStartedSignal {
-                                conversation_id, message_id: message_id.to_owned(), timestamp, participants, participant_count,
+                                conversation_id, message_id: message_id.to_owned(), timestamp, participants, participant_count, recording,
                             };
                             if !signals.contains(&signal) { signals.push(signal); }
                         }
@@ -152,6 +199,48 @@ fn visit_meeting_started(value: &serde_json::Value, depth: usize, visited: &mut 
         serde_json::Value::String(encoded) => {
             if let Ok(decoded) = serde_json::from_str::<serde_json::Value>(encoded) {
                 visit_meeting_started(&decoded, depth + 1, visited, signals);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Recording starts and stops are call events, not a second meeting start.
+pub fn meeting_recording_signals(payload_json: &str) -> Vec<MeetingRecordingSignal> {
+    if payload_json.len() > 1024 * 1024 { return Vec::new(); }
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(payload_json) else { return Vec::new(); };
+    let mut signals = Vec::new();
+    let mut visited = 0;
+    visit_meeting_recording(&value, 0, &mut visited, &mut signals);
+    signals
+}
+
+fn visit_meeting_recording(value: &serde_json::Value, depth: usize, visited: &mut usize, signals: &mut Vec<MeetingRecordingSignal>) {
+    if depth > MAX_CHAT_EVENT_DEPTH || *visited >= MAX_CHAT_EVENT_VISITED_NODES
+        || signals.len() >= MAX_CHAT_EVENT_CONVERSATIONS { return; }
+    *visited += 1;
+    match value {
+        serde_json::Value::Object(object) => {
+            if event_type(object).is_some_and(|kind| kind.eq_ignore_ascii_case("NewMessage")) {
+                if let Some(message) = owned_message_resource(value) {
+                    let recording = object_string(&message, "messagetype")
+                        .filter(|kind| *kind == "Event/Call")
+                        .and_then(|_| object_string(&message, "content"))
+                        .and_then(recording_flag);
+                    if let Some(recording) = recording {
+                        if let Some(conversation_id) = typing_conversation_id(&message) {
+                            let signal = MeetingRecordingSignal { conversation_id, recording };
+                            if !signals.contains(&signal) { signals.push(signal); }
+                        }
+                    }
+                }
+            }
+            for child in object.values() { visit_meeting_recording(child, depth + 1, visited, signals); }
+        }
+        serde_json::Value::Array(items) => for child in items { visit_meeting_recording(child, depth + 1, visited, signals); },
+        serde_json::Value::String(encoded) => {
+            if let Ok(decoded) = serde_json::from_str::<serde_json::Value>(encoded) {
+                visit_meeting_recording(&decoded, depth + 1, visited, signals);
             }
         }
         _ => {}
@@ -1671,6 +1760,34 @@ mod tests {
         let named = meeting_started_signals(&named.to_string());
         assert_eq!(named[0].participants, ["Marina Costa", "Paulo Nunes"]);
         assert_eq!(named[0].participant_count, 2);
+        assert!(!named[0].recording);
+        let recorded = serde_json::json!({"resourceType":"NewMessage","resource":{
+            "id":"recorded","threadid":"19:meeting_fixture@thread.v2","messagetype":"Event/Call",
+            "content":"<partlist type='recordingStarted'/>"
+        }}).to_string();
+        assert!(meeting_started_signals(&recorded).is_empty());
+        assert_eq!(meeting_recording_signals(&recorded), vec![MeetingRecordingSignal {
+            conversation_id: "19:meeting_fixture@thread.v2".into(), recording: true,
+        }]);
+        let stopped = serde_json::json!({"resourceType":"NewMessage","resource":{
+            "id":"stopped","threadid":"19:meeting_fixture@thread.v2","messagetype":"Event/Call",
+            "content":"<partlist type='recordingStopped'/>"
+        }}).to_string();
+        assert_eq!(meeting_recording_signals(&stopped), vec![MeetingRecordingSignal {
+            conversation_id: "19:meeting_fixture@thread.v2".into(), recording: false,
+        }]);
+        assert!(meeting_started_signals(&stopped).is_empty());
+        let studio = serde_json::json!({"resourceType":"NewMessage","resource":{
+            "id":"studio","threadid":"19:meeting_fixture@thread.v2","messagetype":"Event/Call",
+            "content":"<partlist><part identity='8:orgid:c'><name>Recording Studio</name></part></partlist>"
+        }}).to_string();
+        let studio = meeting_started_signals(&studio);
+        assert_eq!(studio[0].participants, ["Recording Studio"]);
+        assert!(!studio[0].recording);
+        assert!(meeting_recording_signals(&serde_json::json!({"resourceType":"NewMessage","resource":{
+            "id":"studio","threadid":"19:meeting_fixture@thread.v2","messagetype":"Event/Call",
+            "content":"<partlist><part identity='8:orgid:c'><name>Recording Studio</name></part></partlist>"
+        }}).to_string()).is_empty());
         let ended = serde_json::json!({"resourceType":"NewMessage","resource":{
             "id":"end","threadid":"19:meeting_fixture@thread.v2","messagetype":"Event/Call",
             "content":"<partlist type='ended'/>"
