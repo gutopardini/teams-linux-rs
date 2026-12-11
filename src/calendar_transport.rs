@@ -462,22 +462,54 @@ fn delete_event_with_credentials(
     crate::graph::runtime()?.block_on(delete_event_http(target, credentials))
 }
 
-async fn cancel_event_http(
+fn cancel_failure(status: u16) -> String {
+    match status {
+        401 => tr("Your Teams session expired. Sign in again to cancel the event."),
+        400 | 403 => tr("Only the organizer can cancel this event."),
+        404 => tr("This event was not found on the server. Refresh the calendar and try again."),
+        429 => tr("The calendar received too many requests. Wait a moment and try again."),
+        300..=399 => tr("Teams returned an unexpected redirect while canceling the event."),
+        _ => tr("Could not cancel the event. Try again in a moment."),
+    }
+    .to_owned()
+}
+
+enum GraphCancel {
+    Accepted,
+    NotFound,
+    Failed(String),
+}
+
+fn interpret_cancel(status: reqwest::StatusCode) -> GraphCancel {
+    if status.is_success() {
+        return GraphCancel::Accepted;
+    }
+    if status.as_u16() == 404 {
+        return GraphCancel::NotFound;
+    }
+    GraphCancel::Failed(cancel_failure(status.as_u16()))
+}
+
+async fn post_cancel(
     target: &str,
-    credentials: &CalendarCredentials,
+    token: &str,
     comment: &str,
-) -> Result<(), String> {
+    immutable_id: bool,
+) -> Result<reqwest::StatusCode, String> {
     let started = std::time::Instant::now();
-    let response = client()?
+    let mut request = client()?
         .post(target)
         .timeout(Duration::from_secs(30))
-        .bearer_auth(&credentials.aad)
-        .header("X-Skypetoken", &credentials.skype)
+        .bearer_auth(token)
         .header("x-ms-client-type", "desktop")
         .header("x-ms-client-version", env!("CARGO_PKG_VERSION"))
         .header("X-Client-UI-Language", "pt-BR")
         .header("Origin", "https://teams.microsoft.com")
-        .header("Accept", "application/json")
+        .header("Accept", "application/json");
+    if immutable_id {
+        request = request.header("Prefer", "IdType=\"ImmutableId\"");
+    }
+    let response = request
         .json(&calendar::cancel_event_body(comment))
         .send()
         .await
@@ -489,40 +521,42 @@ async fn cancel_event_http(
         "calendar_cancel",
         started.elapsed().as_micros() as u64,
         usize::from(status.as_u16()),
-        0,
+        usize::from(immutable_id),
     );
-    if !status.is_success() {
-        return Err(match status.as_u16() {
-            401 => tr("Your Teams session expired. Sign in again to cancel the event."),
-            400 | 403 => tr("Only the organizer can cancel this event."),
-            404 => tr("This event was not found on the server. Refresh the calendar and try again."),
-            429 => tr("The calendar received too many requests. Wait a moment and try again."),
-            300..=399 => tr("Teams returned an unexpected redirect while canceling the event."),
-            _ => tr("Could not cancel the event. Try again in a moment."),
-        }
-        .to_owned());
+    Ok(status)
+}
+
+/// Teams calendar ids are Exchange ids. Graph accepts them either as an
+/// immutable id or as a plain event id, and those two readings are not the same.
+fn cancel_with_graph(token: &str, target: &str, comment: &str) -> Result<GraphCancel, String> {
+    let runtime = crate::graph::runtime()?;
+    let first = runtime.block_on(post_cancel(target, token, comment, true))?;
+    if first.is_success() {
+        return Ok(GraphCancel::Accepted);
     }
-    Ok(())
+    if !matches!(first.as_u16(), 400 | 404) {
+        return Ok(interpret_cancel(first));
+    }
+    let second = runtime.block_on(post_cancel(target, token, comment, false))?;
+    Ok(interpret_cancel(second))
 }
 
-fn cancel_event_with_credentials(
-    credentials: &CalendarCredentials,
-    target: &str,
-    comment: &str,
-) -> Result<(), String> {
-    crate::graph::runtime()?.block_on(cancel_event_http(target, credentials, comment))
-}
-
-/// Organizer cancel via MiddleTier V2 `POST .../events/{eventId}/cancel`.
+/// Organizer cancel via Graph `POST /me/events/{id}/cancel`.
+/// A series uses the series master id, so every occurrence is cancelled and
+/// attendees are notified. When Graph does not know that id, the middle-tier
+/// delete removes the same event.
 pub fn cancel_event(
     session: TeamsSession,
     event_id: String,
     comment: String,
 ) -> Result<TeamsSession, String> {
-    let credentials = session.calendar_credentials()?;
-    let target = calendar::native_cancel_event_url(&credentials.root, &event_id)?;
-    cancel_event_with_credentials(&credentials, &target, &comment)?;
-    Ok(session)
+    let token = session.graph_bearer()?;
+    let target = calendar::graph_cancel_event_url(&event_id)?;
+    match cancel_with_graph(&token, &target, &comment)? {
+        GraphCancel::Accepted => Ok(session),
+        GraphCancel::Failed(message) => Err(message),
+        GraphCancel::NotFound => delete_event(session, event_id),
+    }
 }
 
 /// Remove a calendar event via MiddleTier V2 `DELETE v2.0/me/calendars/events/{eventId}`.
@@ -573,17 +607,13 @@ mod tests {
         let worker = std::thread::spawn(move || {
             let mut request = server.recv().unwrap();
             assert_eq!(request.method(), &tiny_http::Method::Post);
-            assert_eq!(
-                request.url(),
-                "/api/mt/amer/v2.0/me/calendars/events/evt-owned-1/cancel"
-            );
+            assert_eq!(request.url(), "/me/events/evt-owned-1/cancel");
             assert!(request.headers().iter().any(|h| {
-                h.field.equiv("Authorization") && h.value.as_str() == "Bearer fixture-aad"
+                h.field.equiv("Authorization") && h.value.as_str() == "Bearer fixture-graph"
             }));
-            assert!(request
-                .headers()
-                .iter()
-                .any(|h| h.field.equiv("X-Skypetoken") && h.value.as_str() == "fixture-skype"));
+            assert!(request.headers().iter().any(|h| {
+                h.field.equiv("Prefer") && h.value.as_str() == "IdType=\"ImmutableId\""
+            }));
             let mut data = String::new();
             request.as_reader().read_to_string(&mut data).unwrap();
             assert_eq!(
@@ -591,10 +621,33 @@ mod tests {
                 serde_json::json!({ "Comment": "Reunião remarcada" })
             );
             request.respond(tiny_http::Response::empty(202)).unwrap();
+            assert!(server.recv_timeout(Duration::from_millis(200)).unwrap().is_none());
         });
-        let target =
-            format!("http://{address}/api/mt/amer/v2.0/me/calendars/events/evt-owned-1/cancel");
-        cancel_event_with_credentials(&credentials(), &target, "Reunião remarcada").unwrap();
+        let target = format!("http://{address}/me/events/evt-owned-1/cancel");
+        match cancel_with_graph("fixture-graph", &target, "Reunião remarcada").unwrap() {
+            GraphCancel::Accepted => {}
+            GraphCancel::NotFound | GraphCancel::Failed(_) => panic!("cancel should be accepted"),
+        }
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn cancel_event_retries_without_immutable_id_when_graph_does_not_know_that_reading() {
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let address = server.server_addr().to_string();
+        let worker = std::thread::spawn(move || {
+            let first = server.recv().unwrap();
+            assert!(first.headers().iter().any(|h| h.field.equiv("Prefer")));
+            first.respond(tiny_http::Response::empty(404)).unwrap();
+            let second = server.recv().unwrap();
+            assert!(!second.headers().iter().any(|h| h.field.equiv("Prefer")));
+            second.respond(tiny_http::Response::empty(202)).unwrap();
+        });
+        let target = format!("http://{address}/me/events/series-master/cancel");
+        match cancel_with_graph("fixture-graph", &target, "").unwrap() {
+            GraphCancel::Accepted => {}
+            GraphCancel::NotFound | GraphCancel::Failed(_) => panic!("the plain id should cancel"),
+        }
         worker.join().unwrap();
     }
 

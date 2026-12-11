@@ -402,10 +402,20 @@ struct ActiveChatMeeting {
     started_at: chrono::DateTime<chrono::Utc>,
     participants: Vec<String>,
     participant_count: usize,
+    recording: bool,
 }
 
 const MAX_INCOMING_CALL_NOTICES: usize = 5;
 const MAX_RECENT_INCOMING_CALL_IDS: usize = 128;
+
+fn roster_recorder(person: &call_roster::RosterFace) -> bool {
+    if !person.service {
+        return false;
+    }
+    let label = person.label.trim().to_ascii_lowercase();
+    let id = person.participant_id.to_ascii_lowercase();
+    label == "recording" || label == "gravação" || label == "gravacao" || id.contains("record")
+}
 
 fn unread_chat_total(chats: &[ChatSummary]) -> usize {
     chats
@@ -6401,8 +6411,14 @@ impl TeamsApp {
             self.selected_chat = Some("chat-projeto".into());
             self.active_chat_meetings.insert("chat-projeto".into(), ActiveChatMeeting {
                 started_at: chrono::Utc::now() - chrono::Duration::seconds(213),
-                participants: vec!["Marina Costa".into(), "Paulo Nunes".into()],
-                participant_count: 12,
+                participants: vec![
+                    "Marina Costa".into(),
+                    "Paulo Nunes".into(),
+                    "Ana Souza".into(),
+                    "Bruno Lima".into(),
+                ],
+                participant_count: 13,
+                recording: true,
             });
         }
         if self.demo_mode && std::env::args().any(|arg| arg == "--meeting-start-banner-demo") {
@@ -8276,13 +8292,107 @@ impl TeamsApp {
             .filter(|subject| !subject.trim().is_empty())
             .unwrap_or_else(|| chat.title.clone());
         let join_url = scheduled.map(|meeting| meeting.join_url).unwrap_or_default();
+        let (participants, participant_count, recording) = self.live_header_people(chat, active);
         Some(calendar::LiveMeeting {
             subject,
             join_url,
             elapsed_secs: elapsed as u64,
-            participants: active.participants.clone(),
-            participant_count: active.participant_count,
+            participants,
+            participant_count,
+            recording,
         })
+    }
+
+    /// Names in the call, how many are in it, and whether it is being recorded.
+    /// The open call's roster wins over the chat partlist when this thread is that call.
+    fn live_header_people(&self, chat: &ChatSummary, active: &ActiveChatMeeting) -> (Vec<String>, usize, bool) {
+        let mut recording = active.recording;
+        if let Some(snapshot) = self.native_call_snapshot.as_ref().filter(|snapshot| {
+            snapshot.chat_target.as_ref().is_some_and(|target| target.as_str() == chat.id)
+        }) {
+            if snapshot.roster.iter().any(roster_recorder) {
+                recording = true;
+            }
+            let faces: Vec<&call_roster::RosterFace> = snapshot
+                .roster
+                .iter()
+                .filter(|person| !person.service && !person.is_waiting && !person.label.trim().is_empty())
+                .collect();
+            if !faces.is_empty() {
+                let participants = faces.iter().take(8).map(|person| person.label.clone()).collect();
+                return (participants, faces.len(), recording);
+            }
+        }
+        (active.participants.clone(), active.participant_count, recording)
+    }
+
+    fn live_call_status(&self, meeting: &calendar::LiveMeeting) -> Element<'_, AppMessage> {
+        const HEADER: Color = Color { r: 0.20, g: 0.20, b: 0.294, a: 1.0 };
+        let mut status = row![].spacing(8).align_y(Alignment::Center);
+        if meeting.recording {
+            status = status.push(hint(
+                container(space::horizontal())
+                    .width(10.0)
+                    .height(10.0)
+                    .style(|_| iced::widget::container::Style {
+                        background: Some(Background::Color(Color::from_rgb(0.90, 0.16, 0.22))),
+                        border: Border::default().rounded(5.0),
+                        ..Default::default()
+                    }),
+                tr("This meeting is being recorded"),
+            ));
+        }
+        status = status.push(
+            text(calendar::format_elapsed(meeting.elapsed_secs))
+                .size(13)
+                .color(Color::WHITE),
+        );
+        let shown: Vec<&str> = meeting
+            .participants
+            .iter()
+            .map(String::as_str)
+            .filter(|name| !name.trim().is_empty())
+            .take(3)
+            .collect();
+        let extra = meeting.participant_count.saturating_sub(shown.len());
+        if !shown.is_empty() || extra > 0 {
+            let mut pile = row![].spacing(-14.0).align_y(Alignment::Center);
+            for name in shown {
+                pile = pile.push(
+                    container(self.person_avatar(name, None, 28.0))
+                        .width(32.0)
+                        .height(32.0)
+                        .center_x(32.0)
+                        .center_y(32.0)
+                        .style(|_| iced::widget::container::Style {
+                            background: Some(Background::Color(HEADER)),
+                            border: Border::default().rounded(16.0),
+                            ..Default::default()
+                        }),
+                );
+            }
+            if extra > 0 {
+                let label = if extra > 99 {
+                    "+99".to_owned()
+                } else {
+                    format!("+{extra}")
+                };
+                pile = pile.push(
+                    container(text(label).size(12).font(semibold()).color(HEADER))
+                        .width(32.0)
+                        .height(32.0)
+                        .center_x(32.0)
+                        .center_y(32.0)
+                        .style(|_| iced::widget::container::Style {
+                            background: Some(Background::Color(Color::WHITE)),
+                            border: Border::default().rounded(16.0).width(2.0).color(HEADER),
+                            ..Default::default()
+                        }),
+                );
+            }
+            status = status.push(pile);
+        }
+        status.into()
     }
 
     fn live_call_header(
@@ -8323,14 +8433,7 @@ impl TeamsApp {
             )
             .push(chat_tab)
             .push(space::horizontal())
-            .push(
-                text(calendar::format_elapsed(meeting.elapsed_secs))
-                    .size(13)
-                    .color(Color::WHITE),
-            );
-        for name in meeting.participants.iter().take(2) {
-            bar = bar.push(self.person_avatar(name, None, 28.0));
-        }
+            .push(self.live_call_status(meeting));
         if self.native_call.is_none() {
             let join = if meeting.join_url.is_empty() {
                 AppMessage::OpenChatCall
@@ -8345,7 +8448,9 @@ impl TeamsApp {
                 tr("Join meeting"),
             ));
         }
-        if meeting.participant_count > 0 {
+        if group {
+            bar = bar.push(self.group_people_button(true));
+        } else if meeting.participant_count > 0 {
             bar = bar.push(
                 row![
                     icon_tone(Icon::GroupMembers, Tone::OnPrimary, 16.0),
@@ -8357,8 +8462,6 @@ impl TeamsApp {
                 .spacing(4)
                 .align_y(Alignment::Center),
             );
-        } else if group {
-            bar = bar.push(self.group_people_button(true));
         }
         bar = bar
             .push(hint(
@@ -11456,12 +11559,16 @@ fn note_active_chat_meeting(state: &mut TeamsApp, signal: &chat_state::MeetingSt
                 meeting.participants.clone_from(&signal.participants);
                 meeting.participant_count = signal.participant_count;
             }
+            if signal.recording {
+                entry.get_mut().recording = true;
+            }
         }
         std::collections::hash_map::Entry::Vacant(entry) => {
             entry.insert(ActiveChatMeeting {
                 started_at,
                 participants: signal.participants.clone(),
                 participant_count: signal.participant_count,
+                recording: signal.recording,
             });
         }
     }
@@ -11570,6 +11677,11 @@ fn apply_trouter_event(state: &mut TeamsApp, event: ost::event_hub::TrouterEvent
             for signal in chat_state::meeting_started_signals(&event.payload_json) {
                 note_active_chat_meeting(state, &signal, now);
                 queue_meeting_started(state, signal, now, Instant::now());
+            }
+            for signal in chat_state::meeting_recording_signals(&event.payload_json) {
+                if let Some(meeting) = state.active_chat_meetings.get_mut(&signal.conversation_id) {
+                    meeting.recording = signal.recording;
+                }
             }
             resolve_meeting_started(state, chrono::Local::now(), Instant::now());
             let typing_only = chat_state::chat_event_is_typing_only(&event.payload_json);
@@ -25560,7 +25672,47 @@ mod tests {
         assert!(meeting.join_url.is_empty());
         assert_eq!(meeting.participants, ["Marina Costa", "Paulo Nunes"]);
         assert_eq!(meeting.participant_count, 2);
+        assert!(!meeting.recording);
         assert!(meeting.elapsed_secs < 5);
+        let record = serde_json::json!({"resourceType":"NewMessage","resource":{
+            "id":"record-warroom","threadid":thread,"messagetype":"Event/Call",
+            "content":"<partlist type='recordingStarted'/>"
+        }}).to_string();
+        apply_trouter_event(&mut state, ost::event_hub::TrouterEvent {
+            kind: ost::event_hub::TrouterEventKind::ChatService, payload_json: record,
+        });
+        let meeting = state.detected_live_meeting(&chat).expect("recording stays on the live bar");
+        assert!(meeting.recording);
+        assert_eq!(meeting.participants, ["Marina Costa", "Paulo Nunes"]);
+        assert_eq!(meeting.participant_count, 2);
+        let stop = serde_json::json!({"resourceType":"NewMessage","resource":{
+            "id":"stop-warroom","threadid":thread,"messagetype":"Event/Call",
+            "content":"<partlist type='recordingStopped'/>"
+        }}).to_string();
+        apply_trouter_event(&mut state, ost::event_hub::TrouterEvent {
+            kind: ost::event_hub::TrouterEventKind::ChatService, payload_json: stop,
+        });
+        assert!(!state.detected_live_meeting(&chat).expect("the call is still live").recording);
+        let face = |label: &str, service: bool| call_roster::RosterFace {
+            participant_id: format!("8:orgid:{label}"),
+            label: label.into(),
+            video_on: false, screen_on: false, muted: None, is_self: false, is_waiting: false,
+            admission_known: true, has_endpoints: true, hand_raised: false, hand_rank: None,
+            hand_skin_tone: None, meeting_role: call_roster::MeetingRole::Attendee, service,
+        };
+        state.native_call_snapshot = Some(native_call::Snapshot {
+            chat_target: meeting::ChatTarget::from_thread_id(thread),
+            roster: vec![face("Ana Paula", false), face("Copilot", true)],
+            ..Default::default()
+        });
+        let meeting = state.detected_live_meeting(&chat).expect("the open call replaces the partlist");
+        assert!(!meeting.recording, "a transcription bot is not the recording indicator");
+        assert_eq!(meeting.participants, ["Ana Paula"]);
+        assert_eq!(meeting.participant_count, 1);
+        state.native_call_snapshot.as_mut().unwrap().roster.push(face("Recording", true));
+        let meeting = state.detected_live_meeting(&chat).unwrap();
+        assert!(meeting.recording);
+        assert_eq!(meeting.participants, ["Ana Paula"]);
         let ended = serde_json::json!({"resourceType":"NewMessage","resource":{
             "id":"end-warroom","threadid":thread,"messagetype":"Event/Call","content":"<ended/>"
         }}).to_string();
@@ -25593,7 +25745,7 @@ mod tests {
         let now = chrono::Utc::now();
         let signal = |timestamp: Option<String>| chat_state::MeetingStartedSignal {
             conversation_id:"19:meeting_fixture@thread.v2".into(), message_id:"fixture".into(), timestamp,
-            participants: Vec::new(), participant_count: 0,
+            participants: Vec::new(), participant_count: 0, recording: false,
         };
         queue_meeting_started(&mut state, signal(Some((now - chrono::Duration::minutes(4)).to_rfc3339())), now, Instant::now());
         assert!(state.pending_meeting_started.is_empty());
