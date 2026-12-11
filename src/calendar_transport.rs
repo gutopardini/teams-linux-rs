@@ -462,6 +462,69 @@ fn delete_event_with_credentials(
     crate::graph::runtime()?.block_on(delete_event_http(target, credentials))
 }
 
+async fn cancel_event_http(
+    target: &str,
+    credentials: &CalendarCredentials,
+    comment: &str,
+) -> Result<(), String> {
+    let started = std::time::Instant::now();
+    let response = client()?
+        .post(target)
+        .timeout(Duration::from_secs(30))
+        .bearer_auth(&credentials.aad)
+        .header("X-Skypetoken", &credentials.skype)
+        .header("x-ms-client-type", "desktop")
+        .header("x-ms-client-version", env!("CARGO_PKG_VERSION"))
+        .header("X-Client-UI-Language", "pt-BR")
+        .header("Origin", "https://teams.microsoft.com")
+        .header("Accept", "application/json")
+        .json(&calendar::cancel_event_body(comment))
+        .send()
+        .await
+        .map_err(|_| {
+            tr("Could not cancel the event. Check your connection and try again.").to_owned()
+        })?;
+    let status = response.status();
+    crate::live_trace::record(
+        "calendar_cancel",
+        started.elapsed().as_micros() as u64,
+        usize::from(status.as_u16()),
+        0,
+    );
+    if !status.is_success() {
+        return Err(match status.as_u16() {
+            401 => tr("Your Teams session expired. Sign in again to cancel the event."),
+            400 | 403 => tr("Only the organizer can cancel this event."),
+            404 => tr("This event was not found on the server. Refresh the calendar and try again."),
+            429 => tr("The calendar received too many requests. Wait a moment and try again."),
+            300..=399 => tr("Teams returned an unexpected redirect while canceling the event."),
+            _ => tr("Could not cancel the event. Try again in a moment."),
+        }
+        .to_owned());
+    }
+    Ok(())
+}
+
+fn cancel_event_with_credentials(
+    credentials: &CalendarCredentials,
+    target: &str,
+    comment: &str,
+) -> Result<(), String> {
+    crate::graph::runtime()?.block_on(cancel_event_http(target, credentials, comment))
+}
+
+/// Organizer cancel via MiddleTier V2 `POST .../events/{eventId}/cancel`.
+pub fn cancel_event(
+    session: TeamsSession,
+    event_id: String,
+    comment: String,
+) -> Result<TeamsSession, String> {
+    let credentials = session.calendar_credentials()?;
+    let target = calendar::native_cancel_event_url(&credentials.root, &event_id)?;
+    cancel_event_with_credentials(&credentials, &target, &comment)?;
+    Ok(session)
+}
+
 /// Remove a calendar event via MiddleTier V2 `DELETE v2.0/me/calendars/events/{eventId}`.
 pub fn delete_event(session: TeamsSession, event_id: String) -> Result<TeamsSession, String> {
     let credentials = session.calendar_credentials()?;
@@ -500,6 +563,38 @@ mod tests {
         });
         let target = format!("http://{address}/api/mt/amer/v2.0/me/calendars/events/evt-cancelled-1");
         delete_event_with_credentials(&credentials(), &target).unwrap();
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn cancel_event_posts_organizer_cancel_and_accepts_accepted() {
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let address = server.server_addr().to_string();
+        let worker = std::thread::spawn(move || {
+            let mut request = server.recv().unwrap();
+            assert_eq!(request.method(), &tiny_http::Method::Post);
+            assert_eq!(
+                request.url(),
+                "/api/mt/amer/v2.0/me/calendars/events/evt-owned-1/cancel"
+            );
+            assert!(request.headers().iter().any(|h| {
+                h.field.equiv("Authorization") && h.value.as_str() == "Bearer fixture-aad"
+            }));
+            assert!(request
+                .headers()
+                .iter()
+                .any(|h| h.field.equiv("X-Skypetoken") && h.value.as_str() == "fixture-skype"));
+            let mut data = String::new();
+            request.as_reader().read_to_string(&mut data).unwrap();
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(&data).unwrap(),
+                serde_json::json!({ "Comment": "Reunião remarcada" })
+            );
+            request.respond(tiny_http::Response::empty(202)).unwrap();
+        });
+        let target =
+            format!("http://{address}/api/mt/amer/v2.0/me/calendars/events/evt-owned-1/cancel");
+        cancel_event_with_credentials(&credentials(), &target, "Reunião remarcada").unwrap();
         worker.join().unwrap();
     }
 
