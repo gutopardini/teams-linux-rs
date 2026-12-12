@@ -272,6 +272,7 @@ pub struct RefreshTicket {
 
 #[derive(Default)]
 pub struct Store {
+    demo_mode: bool,
     own: Option<ObservedPresence>,
     own_checked_at: Option<Instant>,
     own_revision: u64,
@@ -289,10 +290,17 @@ pub struct Store {
 }
 
 impl Store {
+    pub fn demo() -> Self {
+        Self {
+            demo_mode: true,
+            ..Self::default()
+        }
+    }
+
     pub fn own(&self, now: Instant) -> Option<ObservedPresence> {
         self.own
             .as_ref()
-            .filter(|presence| is_fresh(presence.observed_at, now))
+            .filter(|presence| self.demo_mode || is_fresh(presence.observed_at, now))
             .cloned()
     }
 
@@ -359,8 +367,8 @@ impl Store {
         let person_id = avatars::person_id(person_id)?;
         self.contacts
             .get(&person_id)
+            .filter(|presence| self.demo_mode || is_fresh(presence.observed_at, now))
             .cloned()
-            .filter(|presence| is_fresh(presence.observed_at, now))
     }
 
     pub fn own_error(&self) -> Option<&str> {
@@ -1244,6 +1252,21 @@ mod tests {
         );
         assert!(state.contact(ANA, now).is_some());
         assert!(state.contact(ANA, now + Duration::from_secs(91)).is_none());
+    }
+
+    #[test]
+    fn demo_presence_remains_visible_after_the_live_cache_expires() {
+        let mut state = Store::demo();
+        state.set_demo_status(Availability::Available, OWNER);
+        state.set_demo_contact(ANA, Availability::Away);
+        state.set_demo_status_note("Em foco".into());
+        let later = Instant::now() + Duration::from_secs(120);
+
+        let own = state.own_for_display(later).unwrap();
+        assert_eq!(own.availability, Availability::Available);
+        assert_eq!(own.status_note.unwrap().message, "Em foco");
+        assert_eq!(state.selected_own(later), Some(Availability::Available));
+        assert_eq!(state.contact(ANA, later).unwrap().value.availability, Availability::Away);
     }
 
     #[test]
