@@ -15047,10 +15047,13 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
             availability,
             result,
         } => {
-            if epoch == state.session_epoch {
-                state
-                    .presence
-                    .complete_publish(sequence, availability, result);
+            let published = result.is_ok();
+            if epoch == state.session_epoch
+                && state.presence.complete_publish(sequence, availability, result)
+                && published
+                && !state.closing_window
+            {
+                return state.presence_refresh_task(true);
             }
             Task::none()
         }
@@ -22256,8 +22259,6 @@ fn profile_menu_view(state: &TeamsApp, size: iced::Size) -> Element<'_, AppMessa
     .width(Fill);
     let presence_feedback = if let Some(error) = state.presence.own_error() {
         Some(error)
-    } else if state.automatic_presence.error.is_some() {
-        Some(tr("Could not update your presence automatically."))
     } else if state.presence.pending_status().is_some() {
         Some(tr("Updating your status…"))
     } else if state.presence.published_status().is_some() {
@@ -22267,6 +22268,13 @@ fn profile_menu_view(state: &TeamsApp, size: iced::Size) -> Element<'_, AppMessa
     };
     if let Some(feedback) = presence_feedback {
         contents = contents.push(text(feedback).size(12).style(ui_text(Tone::Secondary)));
+    }
+    if let Some(error) = state.automatic_presence.error.as_deref() {
+        contents = contents.push(
+            text(format!("{}\n{error}", tr("Could not update your presence automatically.")))
+                .size(12)
+                .style(ui_text(Tone::Secondary)),
+        );
     }
     if let Some(error) = state.avatars.photo_error(&state.user_id) {
         contents = contents.push(hint(
