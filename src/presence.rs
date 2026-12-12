@@ -586,6 +586,7 @@ impl Store {
         self.own_pending = None;
         match result {
             Ok(()) => {
+                self.own_revision = self.own_revision.wrapping_add(1);
                 self.own_published = Some(availability);
                 self.own_checked_at = None;
                 self.own_error = None;
@@ -1279,12 +1280,28 @@ mod tests {
         state.set_demo_status(Availability::Available, "demo-user");
         assert_eq!(state.selected_own(now), Some(Availability::Available));
 
+        let stale_ticket = state.begin_refresh(OWNER, &[], now, true).unwrap();
         let (sequence, _) = state.begin_publish(Availability::Busy).unwrap();
         assert_eq!(state.selected_own(now), Some(Availability::Busy));
         assert_eq!(state.pending_status(), Some(Availability::Busy));
         state.complete_publish(sequence, Availability::Busy, Ok(()));
         assert_eq!(state.pending_status(), None);
         assert_eq!(state.published_status(), Some(Availability::Busy));
+
+        state.complete_refresh(
+            stale_ticket,
+            PresenceSnapshot {
+                own: Ok(PersonPresence {
+                    availability: Availability::Available,
+                    activity: Activity::Available,
+                    status_note: None,
+                }),
+                contacts: Ok(Vec::new()),
+            },
+            now,
+        );
+        assert_eq!(state.published_status(), Some(Availability::Busy));
+        assert_eq!(state.own_error(), None);
 
         let ticket = state.begin_refresh(OWNER, &[], now, true).unwrap();
         state.complete_refresh(
