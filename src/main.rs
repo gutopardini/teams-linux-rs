@@ -3692,6 +3692,20 @@ impl TeamsApp {
         person: Option<&str>,
         size: f32,
     ) -> Element<'static, AppMessage> {
+        let (avatar, description) = self.person_avatar_parts(label, person, size);
+        if let Some(description) = description {
+            hint(avatar, description)
+        } else {
+            avatar
+        }
+    }
+
+    fn person_avatar_parts(
+        &self,
+        label: &str,
+        person: Option<&str>,
+        size: f32,
+    ) -> (Element<'static, AppMessage>, Option<String>) {
         let mut avatar = self.photo_avatar(label, person, size);
         let photo_error = person
             .and_then(|id| self.avatars.photo_error(id))
@@ -3746,11 +3760,7 @@ impl TeamsApp {
             (None, Some(photo)) => Some(format!("Foto: {photo}")),
             (None, None) => None,
         };
-        if let Some(description) = description {
-            hint(avatar, description)
-        } else {
-            avatar
-        }
+        (avatar, description)
     }
 
     fn presence_contact_ids(&self) -> Vec<String> {
@@ -6793,8 +6803,15 @@ impl TeamsApp {
                 )),
             tr("Settings and more"),
         );
+        let (profile_avatar, presence_description) =
+            self.person_avatar_parts(&self.user_name, Some(&self.user_id), 34.0);
+        let mut profile_hint = tr("Your account and status").to_owned();
+        if let Some(description) = presence_description {
+            profile_hint.push('\n');
+            profile_hint.push_str(&description);
+        }
         let profile_button = hint(
-            button(container(self.person_avatar(&self.user_name, Some(&self.user_id), 34.0)).center(Fill))
+            button(container(profile_avatar).center(Fill))
                 .width(PROFILE_WIDTH)
                 .height(PROFILE_WIDTH)
                 .padding(0)
@@ -6803,7 +6820,7 @@ impl TeamsApp {
                     if self.profile_menu_open { Tone::Selected } else { Tone::Transparent },
                     Tone::Hover, Tone::Text, 22.0,
                 )),
-            tr("Your account and status"),
+            profile_hint,
         );
         window_chrome::title_bar(
             items.push(settings_button)
