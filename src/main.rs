@@ -5592,7 +5592,7 @@ impl TeamsApp {
             clipboard_paste_target: None,
             clipboard_paste_selection: None,
             avatars: AvatarCache::default(),
-            presence: presence::Store::default(),
+            presence: if demo_mode { presence::Store::demo() } else { presence::Store::default() },
             profile_menu_open: demo_mode && std::env::args().any(|arg| {
                 arg == "--profile-demo" || arg == "--presence-menu-demo"
             }),
