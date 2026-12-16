@@ -143,6 +143,24 @@ impl TeamsSession {
         Ok((route, transport))
     }
 
+    pub(crate) fn calling_transport_for_url(
+        &self,
+        url: &str,
+    ) -> Result<crate::call_session::CallTransport, String> {
+        let token = self
+            .calling_token(CallingTokenRequest {
+                source: CallingTokenSource::TrouterCallingWeb,
+                supported_types: &[CallingTokenType::Skype],
+                challenge: None,
+                force_renew: false,
+            })
+            .map_err(|e| e.to_string())?;
+        let origin = crate::call_session::ServiceOrigin::from_calling_url(url)
+            .map_err(|_| "Rota de chamada inválida.")?;
+        crate::call_session::CallTransport::new(origin, token)
+            .map_err(|_| "Credencial de chamada indisponível.".to_owned())
+    }
+
     /// Resolve a call token using the ordered types negotiated by the source.
     /// Graph and IC3 credentials are intentionally outside this provider.
     #[allow(dead_code)] // Wired into the Linux call transport in CALL-02.

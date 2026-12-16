@@ -26,6 +26,13 @@ pub struct ChatEventImpact {
     pub message_updates: Vec<(String, String)>,
 }
 
+/// A participant entry parsed from an `Event/Call` `<partlist>` XML payload.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PartlistParticipant {
+    pub mri: Option<String>,
+    pub name: String,
+}
+
 /// A typed ChatService start signal, before matching it to a calendar event.
 #[derive(Clone, PartialEq, Eq)]
 pub struct MeetingStartedSignal {
@@ -33,8 +40,18 @@ pub struct MeetingStartedSignal {
     pub message_id: String,
     pub timestamp: Option<String>,
     pub participants: Vec<String>,
+    pub participant_details: Vec<PartlistParticipant>,
     pub participant_count: usize,
     pub recording: bool,
+}
+
+/// A typed Trouter liveness update (`awareness_conversationLiveState` in
+/// `ThreadUpdate` / `ConversationUpdate` / `ConversationFullUpdate`).
+/// `active_call: None` means the service explicitly cleared or expired the call.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ChatLivenessSignal {
+    pub conversation_id: String,
+    pub active_call: Option<ost::api::ActiveCallInfo>,
 }
 
 /// A typed call event that turns the meeting recording indicator on or off.
@@ -112,6 +129,62 @@ fn partlist_names(content: &str) -> Vec<String> {
     names
 }
 
+fn partlist_participants(content: &str) -> Vec<PartlistParticipant> {
+    let mut out = Vec::new();
+    let lower = content.to_ascii_lowercase();
+    let mut search_from = 0;
+    while out.len() < 32 {
+        let Some(rel) = lower[search_from..].find("<part") else { break };
+        let tag_start = search_from + rel;
+        let next_char = lower.as_bytes().get(tag_start + 5).copied();
+        if !matches!(next_char, Some(b' ' | b'>' | b'/' | b'\t' | b'\n' | b'\r')) {
+            search_from = tag_start + 5;
+            continue;
+        }
+        let Some(tag_end_rel) = lower[tag_start..].find('>') else { break };
+        let tag_end = tag_start + tag_end_rel;
+        let open_tag = content.get(tag_start..=tag_end).unwrap_or("");
+        let mri = extract_xml_attr(open_tag, "identity")
+            .filter(|id| !id.trim().is_empty() && id.len() <= 256 && !id.chars().any(char::is_control))
+            .map(|id| id.trim().to_owned());
+        let self_closing = open_tag.ends_with("/>");
+        let (name, next_pos) = if self_closing {
+            (String::new(), tag_end + 1)
+        } else if let Some(close_rel) = lower[tag_end + 1..].find("</part>") {
+            let body = content.get(tag_end + 1..tag_end + 1 + close_rel).unwrap_or("");
+            let name = partlist_names(body).into_iter().next().unwrap_or_default();
+            (name, tag_end + 1 + close_rel + "</part>".len())
+        } else {
+            (String::new(), tag_end + 1)
+        };
+        if mri.is_some() || !name.is_empty() {
+            let duplicate = out.iter().any(|existing: &PartlistParticipant| {
+                (mri.is_some() && existing.mri == mri)
+                    || (!name.is_empty() && existing.name == name)
+            });
+            if !duplicate {
+                out.push(PartlistParticipant { mri, name });
+            }
+        }
+        search_from = next_pos;
+    }
+    out
+}
+
+fn extract_xml_attr<'a>(tag: &'a str, attr: &str) -> Option<&'a str> {
+    let lower = tag.to_ascii_lowercase();
+    let needle = format!("{attr}=");
+    let pos = lower.find(&needle)? + needle.len();
+    let rest = tag.get(pos..)?;
+    let quote = rest.as_bytes().first().copied()?;
+    if quote != b'"' && quote != b'\'' {
+        return None;
+    }
+    let inner = rest.get(1..)?;
+    let end = inner.find(quote as char)?;
+    inner.get(..end)
+}
+
 /// A typed call-end marker on the same conversation. A partlist that is still
 /// open is not an end.
 pub fn meeting_ended_threads(payload_json: &str) -> Vec<String> {
@@ -183,10 +256,20 @@ fn visit_meeting_started(value: &serde_json::Value, depth: usize, visited: &mut 
                                 .or_else(|| object_string(&message, "originalarrivaltime"))
                                 .filter(|value| value.len() <= 128).map(str::to_owned);
                             let participants = content.map(partlist_names).unwrap_or_default();
-                            let participant_count = participants.len().max(content.map(part_tag_count).unwrap_or(0));
+                            let participant_details = content.map(partlist_participants).unwrap_or_default();
+                            let participant_count = participants
+                                .len()
+                                .max(participant_details.len())
+                                .max(content.map(part_tag_count).unwrap_or(0));
                             let recording = content.is_some_and(|content| recording_flag(content) == Some(true));
                             let signal = MeetingStartedSignal {
-                                conversation_id, message_id: message_id.to_owned(), timestamp, participants, participant_count, recording,
+                                conversation_id,
+                                message_id: message_id.to_owned(),
+                                timestamp,
+                                participants,
+                                participant_details,
+                                participant_count,
+                                recording,
                             };
                             if !signals.contains(&signal) { signals.push(signal); }
                         }
@@ -199,6 +282,161 @@ fn visit_meeting_started(value: &serde_json::Value, depth: usize, visited: &mut 
         serde_json::Value::String(encoded) => {
             if let Ok(decoded) = serde_json::from_str::<serde_json::Value>(encoded) {
                 visit_meeting_started(&decoded, depth + 1, visited, signals);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Extract `awareness_conversationLiveState` updates from Trouter `ThreadUpdate`,
+/// `ConversationUpdate`, and `ConversationFullUpdate` events.
+pub fn chat_liveness_signals(payload_json: &str, now_unix_secs: i64) -> Vec<ChatLivenessSignal> {
+    if payload_json.len() > 1024 * 1024 {
+        return Vec::new();
+    }
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(payload_json) else {
+        return Vec::new();
+    };
+    let mut signals = Vec::new();
+    let mut visited = 0;
+    visit_chat_liveness(&value, 0, &mut visited, now_unix_secs, &mut signals);
+    signals
+}
+
+fn is_liveness_event_type(kind: &str) -> bool {
+    matches!(
+        kind.to_ascii_lowercase().as_str(),
+        "threadupdate" | "conversationupdate" | "conversationfullupdate"
+    )
+}
+
+fn extract_liveness_from_props(
+    props: &serde_json::Map<String, serde_json::Value>,
+    now_unix_secs: i64,
+) -> Option<Option<ost::api::ActiveCallInfo>> {
+    let mut saw_key = false;
+    let mut best: Option<ost::api::ActiveCallInfo> = None;
+    for (key, value) in props {
+        if key == ost::api::LIVENESS_PROPERTY_PREFIX
+            || key.starts_with("awareness_conversationLiveState:")
+        {
+            saw_key = true;
+            if let Some(info) = ost::api::parse_active_call_info(value, now_unix_secs) {
+                if best
+                    .as_ref()
+                    .is_none_or(|have| info.expiration_unix_secs > have.expiration_unix_secs)
+                {
+                    best = Some(info);
+                }
+            }
+        }
+    }
+    saw_key.then_some(best)
+}
+
+fn liveness_from_resource(
+    resource: &serde_json::Value,
+    now_unix_secs: i64,
+    depth: usize,
+) -> Option<Option<ost::api::ActiveCallInfo>> {
+    if depth > 4 {
+        return None;
+    }
+    if let Some(encoded) = resource.as_str() {
+        let decoded = serde_json::from_str::<serde_json::Value>(encoded).ok()?;
+        return liveness_from_resource(&decoded, now_unix_secs, depth + 1);
+    }
+    let object = resource.as_object()?;
+    for key in ["threadProperties", "properties"] {
+        if let Some(props) = object
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(key))
+            .and_then(|(_, v)| v.as_object())
+        {
+            if let Some(found) = extract_liveness_from_props(props, now_unix_secs) {
+                return Some(found);
+            }
+        }
+    }
+    if let Some(meetup) = object
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("activeMeetup"))
+        .map(|(_, v)| v)
+    {
+        return Some(ost::api::parse_active_call_info(meetup, now_unix_secs));
+    }
+    if let Some(conversation) = object
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("conversation"))
+        .map(|(_, v)| v)
+    {
+        return liveness_from_resource(conversation, now_unix_secs, depth + 1);
+    }
+    None
+}
+
+fn liveness_event_conversation_id(event: &serde_json::Value) -> Option<String> {
+    if let Some(id) = group_roster_event_conversation_id(event) {
+        return Some(id);
+    }
+    let object = event.as_object()?;
+    let resource = object
+        .iter()
+        .find(|(key, _)| key.eq_ignore_ascii_case("resource"))
+        .map(|(_, value)| value)
+        .unwrap_or(event);
+    object_string(resource, "id")
+        .filter(|id| id.starts_with("19:") && valid_conversation_id(id))
+        .map(str::to_owned)
+}
+
+fn visit_chat_liveness(
+    value: &serde_json::Value,
+    depth: usize,
+    visited: &mut usize,
+    now_unix_secs: i64,
+    signals: &mut Vec<ChatLivenessSignal>,
+) {
+    if depth > MAX_CHAT_EVENT_DEPTH
+        || *visited >= MAX_CHAT_EVENT_VISITED_NODES
+        || signals.len() >= MAX_CHAT_EVENT_CONVERSATIONS
+    {
+        return;
+    }
+    *visited += 1;
+    match value {
+        serde_json::Value::Object(object) => {
+            if event_type(object).is_some_and(is_liveness_event_type) {
+                if let Some(conversation_id) = liveness_event_conversation_id(value) {
+                    if let Some(resource) = object
+                        .iter()
+                        .find(|(k, _)| k.eq_ignore_ascii_case("resource"))
+                        .map(|(_, v)| v)
+                    {
+                        if let Some(active_call) = liveness_from_resource(resource, now_unix_secs, 0) {
+                            let signal = ChatLivenessSignal {
+                                conversation_id,
+                                active_call,
+                            };
+                            if !signals.contains(&signal) {
+                                signals.push(signal);
+                            }
+                        }
+                    }
+                }
+            }
+            for child in object.values() {
+                visit_chat_liveness(child, depth + 1, visited, now_unix_secs, signals);
+            }
+        }
+        serde_json::Value::Array(items) => {
+            for child in items {
+                visit_chat_liveness(child, depth + 1, visited, now_unix_secs, signals);
+            }
+        }
+        serde_json::Value::String(encoded) => {
+            if let Ok(decoded) = serde_json::from_str::<serde_json::Value>(encoded) {
+                visit_chat_liveness(&decoded, depth + 1, visited, now_unix_secs, signals);
             }
         }
         _ => {}
@@ -1803,5 +2041,64 @@ mod tests {
             assert!(meeting_started_signals(&invalid.to_string()).is_empty());
         }
         assert!(meeting_started_signals("not-json").is_empty());
+    }
+
+    #[test]
+    fn chat_liveness_signals_parse_started_and_cleared_thread_updates() {
+        let now = 1_797_000_000;
+        let liveness = serde_json::json!({
+            "conversationId": "call-group-7",
+            "conversationUrl": "https://amer.ngc.msg.skype.com/v1/conv/call-group-7",
+            "expiration": now + 900,
+            "status": "Active",
+            "groupCallInitiator": "8:orgid:11111111-1111-4111-8111-111111111111",
+            "conversationType": "huddleGroupCall"
+        });
+        let started = serde_json::json!({
+            "resourceType": "ThreadUpdate",
+            "resource": {
+                "id": "19:squad@thread.v2",
+                "properties": {
+                    "awareness_conversationLiveState": liveness.to_string()
+                }
+            }
+        });
+        let signals = chat_liveness_signals(&started.to_string(), now);
+        assert_eq!(signals.len(), 1);
+        assert_eq!(signals[0].conversation_id, "19:squad@thread.v2");
+        let active = signals[0].active_call.as_ref().expect("active call extracted");
+        assert_eq!(active.call_id, "call-group-7");
+        assert_eq!(active.conversation_type.as_deref(), Some("huddleGroupCall"));
+
+        let cleared = serde_json::json!({
+            "resourceType": "ConversationUpdate",
+            "resource": {
+                "id": "19:squad@thread.v2",
+                "threadProperties": {
+                    "awareness_conversationLiveState": null
+                }
+            }
+        });
+        let cleared_signals = chat_liveness_signals(&cleared.to_string(), now);
+        assert_eq!(cleared_signals.len(), 1);
+        assert_eq!(cleared_signals[0].conversation_id, "19:squad@thread.v2");
+        assert!(cleared_signals[0].active_call.is_none());
+
+        let partlist_mri_only = serde_json::json!({
+            "resourceType": "NewMessage",
+            "resource": {
+                "id": "m1",
+                "threadid": "19:squad@thread.v2",
+                "messagetype": "Event/Call",
+                "content": "<partlist type='started'><part identity='8:orgid:11111111-1111-4111-8111-111111111111'/></partlist>"
+            }
+        });
+        let parsed = meeting_started_signals(&partlist_mri_only.to_string());
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].participant_details.len(), 1);
+        assert_eq!(
+            parsed[0].participant_details[0].mri.as_deref(),
+            Some("8:orgid:11111111-1111-4111-8111-111111111111")
+        );
     }
 }

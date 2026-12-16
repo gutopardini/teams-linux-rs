@@ -102,6 +102,10 @@ pub struct Roster {
     self_mri: String,
     people: Vec<Person>,
     endpoints: BTreeMap<(String, String), Endpoint>,
+    /// `(participant id, state id)` pairs already lowered. The calling service
+    /// often echoes the same `raiseHands` state once more after `removeState`.
+    /// That echo must not put the hand back in the queue. A new state id does.
+    dismissed_hands: Vec<(String, String)>,
 }
 
 impl Roster {
@@ -110,7 +114,69 @@ impl Roster {
             self_mri,
             people: Vec::new(),
             endpoints: BTreeMap::new(),
+            dismissed_hands: Vec::new(),
         }
+    }
+
+    /// Local raise succeeded. Show the hand at the back of the queue until the
+    /// server rank arrives, and forget any earlier lower of this participant.
+    pub(crate) fn note_own_hand_raised(&mut self, state_id: Option<String>) {
+        let Some(person) = self.people.iter_mut().find(|person| person.is_self) else {
+            return;
+        };
+        let id = person.id.clone();
+        self.dismissed_hands.retain(|(participant, _)| !participant.eq_ignore_ascii_case(&id));
+        person.hand.raised = true;
+        person.hand.rank = None;
+        if state_id.is_some() {
+            person.hand.state_id = state_id;
+        }
+    }
+
+    pub(crate) fn note_self_hand_lowered(&mut self) {
+        let Some(id) = self.people.iter().find(|person| person.is_self).map(|person| person.id.clone()) else {
+            return;
+        };
+        self.note_hand_lowered(Some(&id));
+    }
+
+    pub(crate) fn note_hand_lowered(&mut self, participant_id: Option<&str>) {
+        let dismissed: Vec<(String, String)> = self
+            .people
+            .iter()
+            .filter(|person| match participant_id {
+                Some(id) => person.id.eq_ignore_ascii_case(id),
+                None => true,
+            })
+            .filter(|person| person.hand.raised)
+            .filter_map(|person| person.hand.state_id.clone().map(|state_id| (person.id.clone(), state_id)))
+            .collect();
+        for pair in dismissed {
+            self.remember_dismissed(pair);
+        }
+        for person in &mut self.people {
+            let matches = match participant_id {
+                Some(id) => person.id.eq_ignore_ascii_case(id),
+                None => true,
+            };
+            if matches {
+                person.hand = HandState::default();
+            }
+        }
+    }
+
+    fn remember_dismissed(&mut self, pair: (String, String)) {
+        self.dismissed_hands.retain(|existing| existing != &pair);
+        self.dismissed_hands.push(pair);
+        if self.dismissed_hands.len() > 64 {
+            self.dismissed_hands.drain(0..self.dismissed_hands.len() - 64);
+        }
+    }
+
+    fn hand_is_dismissed(&self, participant_id: &str, state_id: &str) -> bool {
+        self.dismissed_hands.iter().any(|(participant, dismissed)| {
+            participant.eq_ignore_ascii_case(participant_id) && dismissed == state_id
+        })
     }
 
     pub fn apply(&mut self, body: &Value) -> bool {
@@ -346,9 +412,24 @@ fn apply_root(roster: &mut Roster, root: &Value) {
         seen.push(id.clone());
         let parsed = parse_person(&id, value, &roster.self_mri);
         if let Some(current) = roster.people.iter_mut().find(|person| person.id == id) {
-            merge(current, parsed, value);
+            merge(current, parsed, value, full);
         } else if roster.people.len() < CAP {
             roster.people.push(parsed);
+        }
+        let raised_state = roster
+            .people
+            .iter()
+            .find(|person| person.id == id)
+            .filter(|person| person.hand.raised)
+            .and_then(|person| person.hand.state_id.clone());
+        if let Some(state_id) = raised_state {
+            if roster.hand_is_dismissed(&id, &state_id) {
+                if let Some(person) = roster.people.iter_mut().find(|person| person.id == id) {
+                    person.hand = HandState::default();
+                }
+            } else {
+                roster.dismissed_hands.retain(|(participant, _)| !participant.eq_ignore_ascii_case(&id));
+            }
         }
     }
     if full {
@@ -468,7 +549,7 @@ fn parse_person(id: &str, value: &Value, self_mri: &str) -> Person {
     person
 }
 
-fn merge(current: &mut Person, incoming: Person, value: &Value) {
+fn merge(current: &mut Person, incoming: Person, value: &Value, full: bool) {
     if !incoming.label.is_empty() {
         current.label = incoming.label;
     }
@@ -490,6 +571,11 @@ fn merge(current: &mut Person, incoming: Person, value: &Value) {
     }
     if has_published_states_field(value) {
         current.hand = incoming.hand;
+    } else if full {
+        // A full roster is the whole participant, not a media patch. An omitted
+        // `publishedStates` there means the hand is down. Deltas omit the field
+        // on mute and video updates and must keep the previous hand.
+        current.hand = HandState::default();
     }
     if incoming.meeting_role != MeetingRole::Unknown {
         current.meeting_role = incoming.meeting_role;
@@ -555,36 +641,109 @@ fn parse_hand_state(value: &Value) -> HandState {
     HandState::default()
 }
 
+fn is_raise_hand_type(value: &str) -> bool {
+    matches!(
+        value.trim().to_ascii_lowercase().as_str(),
+        "raisehands" | "raisehand" | "raisedhand"
+    )
+}
+
+fn valid_state_id(value: &str) -> Option<String> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() || trimmed.len() > 256 || trimmed.chars().any(char::is_control) {
+        None
+    } else {
+        Some(trimmed.to_owned())
+    }
+}
+
+/// Queue order is `typeRank` (the official roster sorts by that number).
+/// The service sends it as a JSON number or as a decimal string.
+fn parse_rank(value: &Value) -> Option<u64> {
+    if let Some(rank) = value.as_u64() {
+        return Some(rank);
+    }
+    if let Some(rank) = value.as_i64().filter(|rank| *rank >= 0) {
+        return Some(rank as u64);
+    }
+    if let Some(rank) = value.as_f64() {
+        if rank.is_finite() && rank >= 0.0 && rank <= u64::MAX as f64 {
+            return Some(rank.floor() as u64);
+        }
+    }
+    let text = value.as_str()?.trim();
+    if text.is_empty() || !text.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    text.parse().ok()
+}
+
+fn rank_of(entry: &Value) -> Option<u64> {
+    entry
+        .get("typeRank")
+        .and_then(parse_rank)
+        .or_else(|| entry.get("order").and_then(parse_rank))
+        .or_else(|| {
+            entry.get("content").and_then(|content| match content {
+                Value::Object(map) => map.get("typeRank").or_else(|| map.get("order")).and_then(parse_rank),
+                Value::String(raw) => serde_json::from_str::<Value>(raw).ok().as_ref().and_then(|parsed| {
+                    parsed.get("typeRank").or_else(|| parsed.get("order")).and_then(parse_rank)
+                }),
+                _ => None,
+            })
+        })
+}
+
+fn prefer_earlier_hand(current: Option<HandState>, candidate: HandState) -> HandState {
+    match current {
+        None => candidate,
+        Some(current) => match (current.rank, candidate.rank) {
+            (None, Some(_)) => candidate,
+            (Some(current_rank), Some(candidate_rank)) if candidate_rank < current_rank => candidate,
+            _ => current,
+        },
+    }
+}
+
 fn extract_raise_hand_state(published_states: &Value) -> Option<HandState> {
-    let entries: Vec<&Value> = match published_states {
-        Value::Array(list) => list.iter().collect(),
-        Value::Object(map) => map.values().collect(),
+    let entries: Vec<(Option<&str>, &Value)> = match published_states {
+        Value::Array(list) => list.iter().map(|entry| (None, entry)).collect(),
+        Value::Object(map) => map.iter().map(|(key, entry)| (Some(key.as_str()), entry)).collect(),
         _ => return None,
     };
-    for entry in entries.into_iter().take(64) {
+    let mut best = None;
+    for (key, entry) in entries.into_iter().take(64) {
+        if entry.is_null() {
+            continue;
+        }
         let state_type = entry
             .get("stateType")
             .or_else(|| entry.get("type"))
             .and_then(Value::as_str);
-        if !state_type.is_some_and(|t| t.eq_ignore_ascii_case("raiseHands")) {
+        if !state_type.is_some_and(is_raise_hand_type) {
             continue;
         }
         let state_id = entry
             .get("stateId")
             .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty() && s.len() <= 256 && !s.chars().any(char::is_control))
-            .map(str::to_owned);
-        let rank = entry.get("typeRank").and_then(Value::as_u64);
+            .and_then(valid_state_id)
+            .or_else(|| key.and_then(valid_state_id));
+        // The Windows client only counts a raise that has a state id.
+        if state_id.is_none() {
+            continue;
+        }
         let skin_tone = entry.get("content").and_then(parse_hand_content_skin_tone);
-        return Some(HandState {
-            raised: true,
-            rank,
-            state_id,
-            skin_tone,
-        });
+        best = Some(prefer_earlier_hand(
+            best,
+            HandState {
+                raised: true,
+                rank: rank_of(entry),
+                state_id,
+                skin_tone,
+            },
+        ));
     }
-    None
+    best
 }
 
 fn parse_hand_content_skin_tone(content: &Value) -> Option<u8> {
@@ -1033,5 +1192,118 @@ mod tests {
         assert!(!alice.hand_raised);
         assert_eq!(alice.hand_rank, None);
         assert!(roster.participant_hand_state_id("8:orgid:alice").is_none());
+    }
+
+    #[test]
+    fn string_type_rank_orders_the_queue_and_a_null_state_clears_it() {
+        let mut roster = Roster::new("8:orgid:self".into());
+        roster.apply(&serde_json::json!({
+            "type": "Full",
+            "participants": {
+                "8:orgid:self": {
+                    "details": {"displayName": "Self"},
+                    "endpoints": {"e0": {"publishedStates": {
+                        "st-self": {"stateType": "raiseHands", "typeRank": "10", "content": {"skinTone": 2}}
+                    }}}
+                },
+                "8:orgid:alice": {
+                    "details": {"displayName": "Alice"},
+                    "endpoints": {"e1": {"publishedStates": {
+                        "st-alice": {"type": "raiseHand", "typeRank": "2", "content": "{\"typeRank\":\"2\",\"skinTone\":1}"}
+                    }}}
+                }
+            }
+        }));
+        let faces = roster.faces();
+        let alice = faces.iter().find(|face| face.participant_id == "8:orgid:alice").unwrap();
+        let me = faces.iter().find(|face| face.is_self).unwrap();
+        assert_eq!(alice.hand_rank, Some(2));
+        assert_eq!(alice.hand_skin_tone, Some(1));
+        assert_eq!(me.hand_rank, Some(10));
+        assert!(alice.hand_rank.unwrap() < me.hand_rank.unwrap());
+        assert_eq!(roster.participant_hand_state_id("8:orgid:alice").as_deref(), Some("st-alice"));
+
+        roster.apply(&serde_json::json!({
+            "participants": {
+                "8:orgid:alice": {"endpoints": {"e1": {"publishedStates": {"st-alice": null}}}}
+            }
+        }));
+        let alice = roster.faces().into_iter().find(|face| face.participant_id == "8:orgid:alice").unwrap();
+        assert!(!alice.hand_raised);
+        assert!(roster.participant_hand_state_id("8:orgid:alice").is_none());
+    }
+
+    #[test]
+    fn full_roster_without_published_states_clears_a_lowered_hand_and_a_delta_does_not() {
+        let mut roster = Roster::new("8:orgid:self".into());
+        roster.apply(&serde_json::json!({
+            "participants": {
+                "8:orgid:alice": {
+                    "details": {"displayName": "Alice"},
+                    "publishedStates": [{"stateType": "raiseHands", "stateId": "st-alice", "typeRank": 1}],
+                    "endpoints": {"e1": {"call": {}}}
+                }
+            }
+        }));
+        roster.apply(&serde_json::json!({
+            "participants": {
+                "8:orgid:alice": {"endpoints": {"e1": {"call": {"mediaStreams": [{"type": "audio", "serverMuted": true}]}}}}
+            }
+        }));
+        assert!(roster.faces().iter().any(|face| face.participant_id == "8:orgid:alice" && face.hand_raised));
+
+        roster.apply(&serde_json::json!({
+            "type": "Full",
+            "participants": {
+                "8:orgid:alice": {
+                    "details": {"displayName": "Alice"},
+                    "endpoints": {"e1": {"call": {}}}
+                }
+            }
+        }));
+        let alice = roster.faces().into_iter().find(|face| face.participant_id == "8:orgid:alice").unwrap();
+        assert!(!alice.hand_raised);
+    }
+
+    #[test]
+    fn a_lowered_state_id_stays_down_when_the_same_id_is_echoed() {
+        let mut roster = Roster::new("8:orgid:self".into());
+        roster.apply(&serde_json::json!({
+            "participants": {
+                "8:orgid:alice": {
+                    "publishedStates": [{"stateType": "raiseHands", "stateId": "st-alice", "typeRank": 1}]
+                },
+                "8:orgid:self": {
+                    "details": {"displayName": "Self"},
+                    "publishedStates": [{"stateType": "raiseHands", "stateId": "st-self", "typeRank": 4}]
+                }
+            }
+        }));
+        roster.note_hand_lowered(Some("8:orgid:alice"));
+        roster.note_self_hand_lowered();
+        assert!(roster.faces().iter().all(|face| !face.hand_raised));
+
+        roster.apply(&serde_json::json!({
+            "participants": {
+                "8:orgid:alice": {
+                    "publishedStates": [{"stateType": "raiseHands", "stateId": "st-alice", "typeRank": 1}]
+                },
+                "8:orgid:self": {
+                    "publishedStates": [{"stateType": "raiseHands", "stateId": "st-self", "typeRank": 4}]
+                }
+            }
+        }));
+        assert!(roster.faces().iter().all(|face| !face.hand_raised));
+
+        roster.apply(&serde_json::json!({
+            "participants": {
+                "8:orgid:alice": {
+                    "publishedStates": [{"stateType": "raiseHands", "stateId": "st-alice-2", "typeRank": "1"}]
+                }
+            }
+        }));
+        let alice = roster.faces().into_iter().find(|face| face.participant_id == "8:orgid:alice").unwrap();
+        assert!(alice.hand_raised);
+        assert_eq!(alice.hand_rank, Some(1));
     }
 }

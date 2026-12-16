@@ -1210,41 +1210,128 @@ fn stage_image_bytes(bytes: Vec<u8>) -> Result<StagedImage, String> {
     }
 }
 
-/// Open the system file chooser for one arbitrary attachment. Images continue
-/// through the existing image pipeline after selection; other files are sent
-/// as OneDrive/SharePoint chat attachments.
-pub fn choose_attachment_path() -> Result<Option<std::path::PathBuf>, String> {
-    let portal: Result<Option<std::path::PathBuf>, String> =
+pub const PORTAL_FILE_TRANSFER_PREFIX: &str = "portal-filetransfer:";
+
+pub fn parse_portal_file_transfer_key(path: &std::path::Path) -> Option<String> {
+    let raw = path.to_str()?;
+    let key = raw.strip_prefix(PORTAL_FILE_TRANSFER_PREFIX)?.trim();
+    (!key.is_empty()).then(|| key.to_owned())
+}
+
+#[cfg(target_os = "linux")]
+async fn resolve_portal_parent(
+    parent: Option<crate::native_call::PortalParent>,
+) -> Option<ashpd::WindowIdentifier> {
+    match parent? {
+        crate::native_call::PortalParent::Wayland { surface, display } => {
+            if surface == 0 || display == 0 {
+                return None;
+            }
+            tokio::time::timeout(Duration::from_secs(2), async move {
+                unsafe {
+                    ashpd::WindowIdentifier::from_wayland_raw(
+                        surface as *mut std::ffi::c_void,
+                        display as *mut std::ffi::c_void,
+                    )
+                    .await
+                }
+            })
+            .await
+            .ok()
+            .flatten()
+        }
+        crate::native_call::PortalParent::X11(xid) => {
+            Some(ashpd::WindowIdentifier::from_xid(xid as std::os::raw::c_ulong))
+        }
+    }
+}
+
+/// Resolve file paths exported by the XDG FileTransfer portal during
+/// Wayland/Flatpak drag-and-drop (`application/vnd.portal.filetransfer`).
+#[cfg(target_os = "linux")]
+pub fn retrieve_portal_file_transfer(key: &str) -> Result<Vec<std::path::PathBuf>, String> {
+    let key = key.trim().to_owned();
+    if key.is_empty() {
+        return Ok(Vec::new());
+    }
+    crate::external_browser::portal_runtime()
+        .ok_or_else(|| "Não foi possível iniciar o portal de transferência de arquivos.".to_owned())?
+        .block_on(async move {
+            let transfer = ashpd::documents::FileTransfer::new()
+                .await
+                .map_err(|_| "O portal de transferência de arquivos não está disponível.".to_owned())?;
+            let files = transfer
+                .retrieve_files(&key)
+                .await
+                .map_err(|_| "Não foi possível recuperar os arquivos arrastados.".to_owned())?;
+            Ok(files
+                .into_iter()
+                .filter(|path| !path.is_empty())
+                .map(std::path::PathBuf::from)
+                .collect())
+        })
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn retrieve_portal_file_transfer(_key: &str) -> Result<Vec<std::path::PathBuf>, String> {
+    Ok(Vec::new())
+}
+
+/// Open the system file chooser for one or more attachments, attached to the
+/// parent window so the dialog stays paired with Teams across Alt+Tab.
+pub fn choose_attachment_paths(
+    parent: Option<crate::native_call::PortalParent>,
+) -> Result<Vec<std::path::PathBuf>, String> {
+    #[cfg(target_os = "linux")]
+    let portal: Result<Vec<std::path::PathBuf>, String> =
         crate::external_browser::portal_runtime()
             .ok_or_else(|| "Não foi possível iniciar o seletor de arquivos.".to_owned())?
-            .block_on(async {
+            .block_on(async move {
                 use ashpd::desktop::{ResponseError, file_chooser::SelectedFiles};
 
+                let identifier = resolve_portal_parent(parent).await;
                 let request = SelectedFiles::open_file()
-                    .title("Anexar arquivo")
+                    .identifier(identifier)
+                    .title("Anexar arquivos")
                     .accept_label("Anexar")
-                    .multiple(false)
+                    .multiple(true)
                     .modal(true)
                     .send()
                     .await
                     .map_err(|_| "O seletor do sistema não está disponível.".to_owned())?;
                 let selected = match request.response() {
                     Ok(selected) => selected,
-                    Err(ashpd::Error::Response(ResponseError::Cancelled)) => return Ok(None),
-                    Err(_) => return Err("Não foi possível concluir a seleção do arquivo.".into()),
+                    Err(ashpd::Error::Response(ResponseError::Cancelled)) => {
+                        return Ok(Vec::new());
+                    }
+                    Err(_) => {
+                        return Err("Não foi possível concluir a seleção dos arquivos.".into());
+                    }
                 };
-                let Some(uri) = selected.uris().first() else {
-                    return Ok(None);
-                };
-                let path = uri
-                    .to_file_path()
-                    .map_err(|_| "O seletor retornou um arquivo local inválido.".to_owned())?;
-                Ok(Some(path))
+                if selected.uris().is_empty() {
+                    return Ok(Vec::new());
+                }
+                let mut paths = Vec::with_capacity(selected.uris().len());
+                for uri in selected.uris() {
+                    if let Ok(path) = uri.to_file_path() {
+                        paths.push(path);
+                    }
+                }
+                if paths.is_empty() {
+                    return Err("O seletor retornou um arquivo local inválido.".into());
+                }
+                Ok(paths)
             });
+
+    #[cfg(not(target_os = "linux"))]
+    let portal: Result<Vec<std::path::PathBuf>, String> = {
+        let _ = parent;
+        Err("Portal indisponível.".into())
+    };
 
     match portal {
         Ok(selection) => Ok(selection),
-        Err(_) => choose_attachment_path_with_zenity(),
+        Err(_) => choose_attachment_paths_with_zenity(),
     }
 }
 
@@ -1259,27 +1346,47 @@ pub fn is_raster_attachment(path: &std::path::Path) -> bool {
         })
 }
 
-fn choose_attachment_path_with_zenity() -> Result<Option<std::path::PathBuf>, String> {
+fn parse_newline_separated_paths(stdout: &[u8]) -> Vec<std::path::PathBuf> {
+    String::from_utf8_lossy(stdout)
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(std::path::PathBuf::from)
+        .collect()
+}
+
+fn choose_attachment_paths_with_zenity() -> Result<Vec<std::path::PathBuf>, String> {
     match std::process::Command::new("zenity")
-        .args(["--file-selection", "--title=Anexar arquivo"])
+        .args([
+            "--file-selection",
+            "--multiple",
+            "--separator=\n",
+            "--title=Anexar arquivos",
+        ])
         .output()
     {
         Ok(output) if output.status.success() => {
-            let path = String::from_utf8_lossy(&output.stdout).trim().to_owned();
-            Ok((!path.is_empty()).then(|| path.into()))
+            Ok(parse_newline_separated_paths(&output.stdout))
         }
-        Ok(output) if output.status.code() == Some(1) => Ok(None),
+        Ok(output) if output.status.code() == Some(1) => Ok(Vec::new()),
         Ok(_) => Err("O seletor de arquivos do sistema falhou.".into()),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             match std::process::Command::new("kdialog")
-                .args(["--getopenfilename", "", "*", "--title", "Anexar arquivo"])
+                .args([
+                    "--getopenfilename",
+                    "",
+                    "*",
+                    "--multiple",
+                    "--separate-output",
+                    "--title",
+                    "Anexar arquivos",
+                ])
                 .output()
             {
                 Ok(output) if output.status.success() => {
-                    let path = String::from_utf8_lossy(&output.stdout).trim().to_owned();
-                    Ok((!path.is_empty()).then(|| path.into()))
+                    Ok(parse_newline_separated_paths(&output.stdout))
                 }
-                Ok(output) if output.status.code() == Some(1) => Ok(None),
+                Ok(output) if output.status.code() == Some(1) => Ok(Vec::new()),
                 Ok(_) => Err("O seletor de arquivos do sistema falhou.".into()),
                 Err(_) => Err("Instale um portal de arquivos, zenity ou kdialog.".into()),
             }
@@ -2931,5 +3038,28 @@ mod tests {
         assert_eq!(attempts, 2);
         assert_eq!(response.status().as_u16(), 201);
         worker.join().unwrap();
+    }
+
+    #[test]
+    fn parses_portal_file_transfer_keys_and_multiline_picker_output() {
+        assert_eq!(
+            parse_portal_file_transfer_key(std::path::Path::new("portal-filetransfer:987654")),
+            Some("987654".to_owned())
+        );
+        assert_eq!(
+            parse_portal_file_transfer_key(std::path::Path::new("portal-filetransfer:   ")),
+            None
+        );
+        assert_eq!(
+            parse_portal_file_transfer_key(std::path::Path::new("/tmp/regular-file.pdf")),
+            None
+        );
+        assert_eq!(
+            parse_newline_separated_paths(b"/tmp/first.pdf\n/tmp/second image.png\n\n"),
+            vec![
+                std::path::PathBuf::from("/tmp/first.pdf"),
+                std::path::PathBuf::from("/tmp/second image.png"),
+            ]
+        );
     }
 }

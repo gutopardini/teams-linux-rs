@@ -894,6 +894,13 @@ impl FileRecipient {
     }
 }
 
+/// One local file paired with the SHA-256 digest captured when attached.
+#[derive(Clone, Debug)]
+pub struct VerifiedLocalFile<'a> {
+    pub local_path: &'a str,
+    pub expected_sha256: &'a str,
+}
+
 /// Optional parameters for chat/channel file uploads.
 #[derive(Clone, Debug, Default)]
 pub struct UploadOptions<'a> {
@@ -924,6 +931,68 @@ pub async fn upload_file_data_idem_verified(
         UploadOptions::default(),
     )
     .await
+}
+
+/// Idempotent verified upload for one or more files published together in a
+/// single Teams message (all files appear in `properties.files`).
+pub async fn upload_files_data_idem_verified_with_options(
+    client: &TeamsClient,
+    chat_id: &str,
+    files: &[VerifiedLocalFile<'_>],
+    progress: Option<&UploadProgress<'_>>,
+    client_message_id: &str,
+    verify_first: bool,
+    options: UploadOptions<'_>,
+) -> Result<Vec<SharedFile>> {
+    if files.is_empty() {
+        bail!("No files provided for upload");
+    }
+    let mut prepared: Vec<(String, Vec<u8>)> = Vec::with_capacity(files.len());
+    for entry in files {
+        let bytes = tokio::fs::read(entry.local_path)
+            .await
+            .with_context(|| format!("Failed to read {}", entry.local_path))?;
+        verify_upload_digest(&bytes, entry.expected_sha256)?;
+        let filename = std::path::Path::new(entry.local_path)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
+            .context("Local path has no file name")?
+            .to_owned();
+        prepared.push((filename, bytes));
+    }
+    let total_bytes: u64 = prepared.iter().map(|(_, bytes)| bytes.len() as u64).sum();
+    let report_total = |sent: u64| {
+        if let Some(cb) = progress {
+            cb(sent.min(total_bytes), total_bytes);
+        }
+    };
+
+    if is_channel_id(chat_id) {
+        let team_id = find_team_for_channel(client, chat_id).await?;
+        upload_many_to_channel(
+            client,
+            &team_id,
+            chat_id,
+            prepared,
+            &report_total,
+            client_message_id,
+            verify_first,
+            options.caption_html,
+        )
+        .await
+    } else {
+        upload_many_to_chat(
+            client,
+            chat_id,
+            prepared,
+            &report_total,
+            client_message_id,
+            verify_first,
+            options,
+        )
+        .await
+    }
 }
 
 /// Idempotent verified upload with optional message caption HTML and chat
@@ -1111,6 +1180,34 @@ mod upload_digest_tests {
         );
         assert_eq!(files[0]["fileInfo"]["shareId"], "share-id-1");
         assert_eq!(files[0]["permissionScope"], "users");
+
+        let multi = chat_service_files_body_with_options(
+            &[
+                ChatServiceFileEntry {
+                    attach_id: "guid-1",
+                    object_url: "https://contoso.sharepoint.com/personal/u/Documents/Microsoft%20Teams%20Chat%20Files/a.pdf",
+                    filename: "a.pdf",
+                    share_url: Some("https://contoso.sharepoint.com/:b:/s/a"),
+                    share_id: Some("share-a"),
+                    permission_scope: "users",
+                },
+                ChatServiceFileEntry {
+                    attach_id: "guid-2",
+                    object_url: "https://contoso.sharepoint.com/personal/u/Documents/Microsoft%20Teams%20Chat%20Files/b.xlsx",
+                    filename: "b.xlsx",
+                    share_url: Some("https://contoso.sharepoint.com/:x:/s/b"),
+                    share_id: Some("share-b"),
+                    permission_scope: "users",
+                },
+            ],
+            None,
+        );
+        assert_eq!(multi["content"], "<p>a.pdf, b.xlsx</p>");
+        let multi_files: serde_json::Value =
+            serde_json::from_str(multi["properties"]["files"].as_str().unwrap()).unwrap();
+        assert_eq!(multi_files.as_array().unwrap().len(), 2);
+        assert_eq!(multi_files[0]["fileName"], "a.pdf");
+        assert_eq!(multi_files[1]["fileName"], "b.xlsx");
     }
 }
 
@@ -1211,6 +1308,144 @@ async fn grant_chat_file_permissions(
     }
 }
 
+async fn upload_many_to_chat(
+    client: &TeamsClient,
+    chat_id: &str,
+    files: Vec<(String, Vec<u8>)>,
+    report_total: &impl Fn(u64),
+    cmid: &str,
+    verify_first: bool,
+    options: UploadOptions<'_>,
+) -> Result<Vec<SharedFile>> {
+    let folder = encode_segment(CHAT_FILES_FOLDER);
+    let mut uploaded: Vec<(DriveItem, String, FileShareGrant)> = Vec::with_capacity(files.len());
+    let mut uploaded_before = 0_u64;
+    for (filename, bytes) in files {
+        let file_len = bytes.len() as u64;
+        let fname = encode_segment(&filename);
+        let item = if file_len > MAX_SIMPLE_UPLOAD {
+            let spath = format!("/me/drive/root:/{}/{}:/createUploadSession", folder, fname);
+            let file_report = |sent: u64, _total: u64| {
+                report_total(uploaded_before.saturating_add(sent));
+            };
+            upload_via_session(client, &spath, &filename, &bytes, &file_report).await?
+        } else {
+            let upath = format!("/me/drive/root:/{}/{}:/content", folder, fname);
+            let resp = client
+                .graph_put_bytes(&upath, bytes, "application/octet-stream")
+                .await?;
+            report_total(uploaded_before.saturating_add(file_len));
+            resp.json()
+                .await
+                .context("Failed to parse upload response")?
+        };
+        uploaded_before = uploaded_before.saturating_add(file_len);
+        let grant = if options.skip_sharing {
+            FileShareGrant {
+                share_url: None,
+                share_id: None,
+                permission_scope: "users",
+            }
+        } else {
+            grant_chat_file_permissions(client, &item, options.recipients).await
+        };
+        uploaded.push((item, filename, grant));
+    }
+    post_files_message_idem(
+        client,
+        chat_id,
+        &uploaded,
+        cmid,
+        verify_first,
+        &format!("/me/chats/{}/messages", chat_id),
+        options.caption_html,
+    )
+    .await?;
+    Ok(uploaded
+        .into_iter()
+        .map(|(item, _, grant)| {
+            let mut shared = shared_from_item(item, None);
+            shared.share_url = grant.share_url;
+            shared
+        })
+        .collect())
+}
+
+async fn upload_many_to_channel(
+    client: &TeamsClient,
+    team_id: &str,
+    channel_id: &str,
+    files: Vec<(String, Vec<u8>)>,
+    report_total: &impl Fn(u64),
+    cmid: &str,
+    verify_first: bool,
+    caption_html: Option<&str>,
+) -> Result<Vec<SharedFile>> {
+    let fpath = format!("/teams/{}/channels/{}/filesFolder", team_id, channel_id);
+    let resp = client.graph_get(&fpath).await?;
+    let folder: DriveItem = resp
+        .json()
+        .await
+        .context("Failed to parse filesFolder response")?;
+    let drive_id = folder
+        .parent
+        .as_ref()
+        .and_then(|p| p.drive_id.clone())
+        .context("filesFolder response missing parent driveId")?;
+    let mut uploaded: Vec<(DriveItem, String, FileShareGrant)> = Vec::with_capacity(files.len());
+    let mut uploaded_before = 0_u64;
+    for (filename, bytes) in files {
+        let file_len = bytes.len() as u64;
+        let fname = encode_segment(&filename);
+        let item = if file_len > MAX_SIMPLE_UPLOAD {
+            let spath = format!(
+                "/drives/{}/items/{}:/{}:/createUploadSession",
+                drive_id, folder.id, fname
+            );
+            let file_report = |sent: u64, _total: u64| {
+                report_total(uploaded_before.saturating_add(sent));
+            };
+            upload_via_session(client, &spath, &filename, &bytes, &file_report).await?
+        } else {
+            let upath = format!(
+                "/drives/{}/items/{}:/{}:/content",
+                drive_id, folder.id, fname
+            );
+            let resp = client
+                .graph_put_bytes(&upath, bytes, "application/octet-stream")
+                .await?;
+            report_total(uploaded_before.saturating_add(file_len));
+            resp.json()
+                .await
+                .context("Failed to parse upload response")?
+        };
+        uploaded_before = uploaded_before.saturating_add(file_len);
+        uploaded.push((
+            item,
+            filename,
+            FileShareGrant {
+                share_url: None,
+                share_id: None,
+                permission_scope: "users",
+            },
+        ));
+    }
+    post_files_message_idem(
+        client,
+        channel_id,
+        &uploaded,
+        cmid,
+        verify_first,
+        &format!("/teams/{}/channels/{}/messages", team_id, channel_id),
+        caption_html,
+    )
+    .await?;
+    Ok(uploaded
+        .into_iter()
+        .map(|(item, _, _)| shared_from_item(item, None))
+        .collect())
+}
+
 async fn upload_to_chat(
     client: &TeamsClient,
     chat_id: &str,
@@ -1303,6 +1538,67 @@ pub(crate) fn file_post_next(err: &str, landed: Option<bool>) -> FilePostNext {
 /// short wait when the failure is ambiguous, for indexing lag) before any
 /// Graph fallback; an ambiguous failure with no proof of absence is an error,
 /// never a second post. Used for chats and channels alike.
+async fn post_files_message_idem(
+    client: &TeamsClient,
+    chat_id: &str,
+    uploaded: &[(DriveItem, String, FileShareGrant)],
+    cmid: &str,
+    verify_first: bool,
+    graph_path: &str,
+    caption_html: Option<&str>,
+) -> Result<()> {
+    if verify_first {
+        if let Ok(Some(_)) = crate::api::find_message_by_client_id(client, chat_id, cmid).await {
+            return Ok(());
+        }
+    }
+    let svc = async {
+        let mut body = chat_service_files_body_for_with_options(uploaded, caption_html)?;
+        body["clientmessageid"] = serde_json::json!(cmid);
+        let url = format!(
+            "{}/v1/users/ME/conversations/{}/messages",
+            client.chat_service_url(),
+            chat_id
+        );
+        client.chat_post(&url, &body).await?;
+        Ok::<_, anyhow::Error>(())
+    }
+    .await;
+    let e = match svc {
+        Ok(()) => return Ok(()),
+        Err(e) => e,
+    };
+    let msg = format!("{:#}", e);
+    let tries = if is_definite_rejection(&msg) { 1 } else { 3 };
+    let mut landed = None;
+    for i in 0..tries {
+        if i > 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
+        }
+        landed = match crate::api::find_message_by_client_id(client, chat_id, cmid).await {
+            Ok(Some(_)) => Some(true),
+            Ok(None) => Some(false),
+            Err(_) => None,
+        };
+        if landed == Some(true) {
+            break;
+        }
+    }
+    match file_post_next(&msg, landed) {
+        FilePostNext::Landed => Ok(()),
+        FilePostNext::Graph => {
+            tracing::debug!("chat-service file post rejected, trying Graph: {}", msg);
+            post_reference_messages(client, graph_path, uploaded, caption_html)
+                .await
+                .map_err(|g| g.context(format!("chat-service file post also failed: {}", msg)))
+        }
+        FilePostNext::Unknown => bail!(
+            "file post state unknown ({}); not posted again, Retry checks first",
+            msg
+        ),
+    }
+}
+
 async fn post_file_message_idem(
     client: &TeamsClient,
     chat_id: &str,
@@ -1527,6 +1823,73 @@ pub fn chat_service_file_body(
     chat_service_file_body_with_options(attach_id, object_url, filename, None, None, None, "users")
 }
 
+pub struct ChatServiceFileEntry<'a> {
+    pub attach_id: &'a str,
+    pub object_url: &'a str,
+    pub filename: &'a str,
+    pub share_url: Option<&'a str>,
+    pub share_id: Option<&'a str>,
+    pub permission_scope: &'a str,
+}
+
+pub fn chat_service_files_body_with_options(
+    entries: &[ChatServiceFileEntry<'_>],
+    caption_html: Option<&str>,
+) -> serde_json::Value {
+    let fallback_names: Vec<String> = entries
+        .iter()
+        .map(|entry| html_escape_text(entry.filename))
+        .collect();
+    let content = caption_html
+        .map(str::trim)
+        .filter(|html| !html.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| format!("<p>{}</p>", fallback_names.join(", ")));
+    let files: Vec<serde_json::Value> = entries
+        .iter()
+        .map(|entry| {
+            let ext = entry
+                .filename
+                .rsplit_once('.')
+                .map(|(_, e)| e.to_lowercase())
+                .unwrap_or_default();
+            let base = file_base_url(entry.object_url);
+            serde_json::json!({
+                "@type": "http://schema.skype.com/File",
+                "version": 2,
+                "id": entry.attach_id,
+                "baseUrl": base,
+                "type": ext,
+                "title": entry.filename,
+                "state": "active",
+                "objectUrl": entry.object_url,
+                "providerData": "",
+                "itemid": entry.attach_id,
+                "fileName": entry.filename,
+                "fileType": ext,
+                "fileInfo": {
+                    "itemId": null,
+                    "fileUrl": entry.object_url,
+                    "siteUrl": base,
+                    "serverRelativeUrl": "",
+                    "shareUrl": entry.share_url,
+                    "shareId": entry.share_id
+                },
+                "botFileProperties": {},
+                "permissionScope": if entry.permission_scope.is_empty() { "users" } else { entry.permission_scope },
+                "filePreview": {},
+                "fileChicletState": {"serviceName": "p2p", "state": "active"}
+            })
+        })
+        .collect();
+    serde_json::json!({
+        "content": content,
+        "messagetype": "RichText/Html",
+        "contenttype": "text",
+        "properties": {"files": serde_json::Value::Array(files).to_string()}
+    })
+}
+
 pub fn chat_service_file_body_with_options(
     attach_id: &str,
     object_url: &str,
@@ -1536,48 +1899,17 @@ pub fn chat_service_file_body_with_options(
     share_id: Option<&str>,
     permission_scope: &str,
 ) -> serde_json::Value {
-    let ext = filename
-        .rsplit_once('.')
-        .map(|(_, e)| e.to_lowercase())
-        .unwrap_or_default();
-    let base = file_base_url(object_url);
-    let content = caption_html
-        .map(str::trim)
-        .filter(|html| !html.is_empty())
-        .map(str::to_owned)
-        .unwrap_or_else(|| format!("<p>{}</p>", html_escape_text(filename)));
-    let file = serde_json::json!({
-        "@type": "http://schema.skype.com/File",
-        "version": 2,
-        "id": attach_id,
-        "baseUrl": base,
-        "type": ext,
-        "title": filename,
-        "state": "active",
-        "objectUrl": object_url,
-        "providerData": "",
-        "itemid": attach_id,
-        "fileName": filename,
-        "fileType": ext,
-        "fileInfo": {
-            "itemId": null,
-            "fileUrl": object_url,
-            "siteUrl": base,
-            "serverRelativeUrl": "",
-            "shareUrl": share_url,
-            "shareId": share_id
-        },
-        "botFileProperties": {},
-        "permissionScope": if permission_scope.is_empty() { "users" } else { permission_scope },
-        "filePreview": {},
-        "fileChicletState": {"serviceName": "p2p", "state": "active"}
-    });
-    serde_json::json!({
-        "content": content,
-        "messagetype": "RichText/Html",
-        "contenttype": "text",
-        "properties": {"files": serde_json::Value::Array(vec![file]).to_string()}
-    })
+    chat_service_files_body_with_options(
+        &[ChatServiceFileEntry {
+            attach_id,
+            object_url,
+            filename,
+            share_url,
+            share_id,
+            permission_scope,
+        }],
+        caption_html,
+    )
 }
 
 fn html_escape_text(s: &str) -> String {
@@ -1585,6 +1917,32 @@ fn html_escape_text(s: &str) -> String {
         .replace('<', "&lt;")
         .replace('>', "&gt;")
         .replace('"', "&quot;")
+}
+
+fn chat_service_files_body_for_with_options(
+    uploaded: &[(DriveItem, String, FileShareGrant)],
+    caption_html: Option<&str>,
+) -> Result<serde_json::Value> {
+    let mut resolved: Vec<(String, String, &str, &FileShareGrant)> =
+        Vec::with_capacity(uploaded.len());
+    for (item, filename, grant) in uploaded {
+        let attachment = reference_attachment(item, filename)?;
+        let id = attachment["id"].as_str().unwrap_or("").to_owned();
+        let url = attachment["contentUrl"].as_str().unwrap_or("").to_owned();
+        resolved.push((id, url, filename.as_str(), grant));
+    }
+    let entries: Vec<ChatServiceFileEntry<'_>> = resolved
+        .iter()
+        .map(|(id, url, filename, grant)| ChatServiceFileEntry {
+            attach_id: id.as_str(),
+            object_url: url.as_str(),
+            filename,
+            share_url: grant.share_url.as_deref(),
+            share_id: grant.share_id.as_deref(),
+            permission_scope: grant.permission_scope,
+        })
+        .collect();
+    Ok(chat_service_files_body_with_options(&entries, caption_html))
 }
 
 fn chat_service_file_body_for_with_options(
@@ -1605,6 +1963,34 @@ fn chat_service_file_body_for_with_options(
         grant.share_id.as_deref(),
         grant.permission_scope,
     ))
+}
+
+async fn post_reference_messages(
+    client: &TeamsClient,
+    path: &str,
+    uploaded: &[(DriveItem, String, FileShareGrant)],
+    caption_html: Option<&str>,
+) -> Result<()> {
+    let mut attachments = Vec::with_capacity(uploaded.len());
+    let mut att_tags = String::new();
+    for (item, filename, _) in uploaded {
+        let attachment = reference_attachment(item, filename)?;
+        att_tags.push_str(&format!(
+            "<attachment id=\"{}\"></attachment>",
+            attachment["id"].as_str().unwrap_or("")
+        ));
+        attachments.push(attachment);
+    }
+    let content = match caption_html.map(str::trim).filter(|html| !html.is_empty()) {
+        Some(html) => format!("{html}{att_tags}"),
+        None => att_tags,
+    };
+    let body = serde_json::json!({
+        "body": { "contentType": "html", "content": content },
+        "attachments": attachments,
+    });
+    client.graph_post(path, &body).await?;
+    Ok(())
 }
 
 async fn post_reference_message(

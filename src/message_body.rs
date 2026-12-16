@@ -8,7 +8,7 @@ use crate::{
     typography,
 };
 use iced::widget::text::{Span, Wrapping};
-use iced::widget::{button, column, container, image, rich_text, row, space, stack, text, tooltip};
+use iced::widget::{button, column, container, image, rich_text, row, scrollable, space, stack, text, tooltip};
 use iced::{Background, Border, Element, Fill, Font, Theme, font};
 use scraper::{ElementRef, Html};
 use serde::{Deserialize, Serialize};
@@ -3629,8 +3629,10 @@ fn table_cell_width(element: ElementRef<'_>) -> Option<u32> {
     width
 }
 
+// Received reports can be wider than the tables created by the composer.
+const MAX_TABLE_COLUMNS: usize = 32;
+
 fn table_cell_column_span(element: ElementRef<'_>) -> u8 {
-    const MAX_TABLE_COLUMNS: usize = 12;
     element
         .value()
         .attr("colspan")
@@ -3651,7 +3653,6 @@ fn table_column_count(table: &Table) -> usize {
         })
         .max()
         .unwrap_or_default()
-        .min(12)
 }
 
 fn table_row_belongs_to_table(row: ElementRef<'_>, table: ElementRef<'_>) -> bool {
@@ -4105,7 +4106,6 @@ impl Builder<'_> {
 
     fn table(&mut self, element: ElementRef<'_>, style: &Style, depth: usize) {
         const MAX_ROWS: usize = 200;
-        const MAX_COLUMNS: usize = 12;
         const MAX_CELLS: usize = 1024;
         self.flush();
         let rows_selector = scraper::Selector::parse("tr").expect("static table row selector");
@@ -4125,19 +4125,11 @@ impl Builder<'_> {
                 return;
             }
             let mut table_row = TableRow::default();
-            let mut logical_columns = 0usize;
             for cell in row
                 .child_elements()
                 .filter(|cell| matches!(cell.value().name(), "td" | "th"))
             {
                 let column_span = table_cell_column_span(cell);
-                if table_row.cells.len() >= MAX_COLUMNS
-                    || logical_columns.saturating_add(usize::from(column_span)) > MAX_COLUMNS
-                {
-                    self.exhausted = true;
-                    return;
-                }
-                logical_columns += usize::from(column_span);
                 cells_seen = cells_seen.saturating_add(1);
                 if cells_seen > MAX_CELLS {
                     self.exhausted = true;
@@ -4174,7 +4166,14 @@ impl Builder<'_> {
                 table.rows.push(table_row);
             }
         }
-        if !table.rows.is_empty() {
+        if table_column_count(&table) > MAX_TABLE_COLUMNS {
+            // Only flatten this table. Keep the other blocks and their formatting.
+            self.current.runs.push(Run {
+                text: table_plain(&table),
+                style: style.clone(),
+            });
+            self.flush();
+        } else if !table.rows.is_empty() {
             self.document.blocks.push(Block {
                 table: Some(table),
                 quote: self.current.quote,
@@ -6360,7 +6359,11 @@ fn short_cell_line_width(block: &Block, bold: bool, prefs: &Preferences) -> Opti
         return None;
     }
     let characters = block.runs.iter().map(|run| run.text.chars().count()).sum::<usize>();
-    if characters == 0 || characters > SHORT_LINE_CHARS
+    // Keep compact identifiers and email addresses together even when they
+    // exceed the usual limit for labels. Longer prose can wrap within a cell.
+    if characters == 0 || characters > 40
+        || (characters > SHORT_LINE_CHARS
+            && block.runs.iter().any(|run| run.text.contains(char::is_whitespace)))
         || block.runs.iter().any(|run| run.text.contains('\n'))
     {
         return None;
@@ -6390,27 +6393,25 @@ fn short_cell_line_width(block: &Block, bold: bool, prefs: &Preferences) -> Opti
     Some(paragraph.min_width())
 }
 
-fn table_layout_portions(
+fn table_layout(
     table: &Table,
     columns: usize,
-    width: f32,
+    viewport_width: f32,
     prefs: &Preferences,
-) -> Vec<u16> {
+) -> (f32, Vec<u16>) {
     let preferred = resolved_table_column_widths(table, columns);
-    if table.rows.iter().flat_map(|row| &row.cells).any(|cell| cell.width.is_some()) {
-        return table_column_fill_portions(&preferred);
-    }
     let padding = 2.0 * TABLE_CELL_PADDING[1] + 2.0;
-    let mut minimums = vec![padding; columns];
+    let font_size = f32::from(prefs.message_size);
+    let mut minimums = vec![padding + 2.0 * font_size; columns];
     for row in &table.rows {
         let mut column = 0;
         for cell in &row.cells {
             let span = usize::from(cell.column_span.max(1));
             if span == 1 && let Some(minimum) = minimums.get_mut(column) {
                 for block in &cell.blocks {
-                    if let Some(line_width) = short_cell_line_width(block, cell.header, prefs) {
-                        *minimum = minimum.max(line_width + padding);
-                    }
+                    let line_width = short_cell_line_width(block, cell.header, prefs)
+                        .unwrap_or(8.0 * font_size);
+                    *minimum = minimum.max(line_width + padding);
                 }
             }
             column += span;
@@ -6418,7 +6419,9 @@ fn table_layout_portions(
     }
     // Reserve enough space for compact labels and amounts, then divide the
     // space left over according to the preferred widths of the prose columns.
-    let available = (width - minimums.iter().sum::<f32>()).max(0.0);
+    let minimum_width = minimums.iter().sum::<f32>();
+    let width = viewport_width.max(minimum_width.ceil());
+    let available = width - minimum_width;
     let total_weight = preferred.iter().sum::<u32>().max(1) as f32;
     let flex: Vec<_> = preferred.iter().zip(&minimums)
         .map(|(&weight, &minimum)| (width * weight as f32 / total_weight - minimum).max(0.0))
@@ -6427,7 +6430,7 @@ fn table_layout_portions(
     let widths: Vec<_> = minimums.into_iter().zip(flex)
         .map(|(minimum, flex)| ((minimum + available * flex / total_flex) * 100.0).round() as u32)
         .collect();
-    table_column_fill_portions(&widths)
+    (width, table_column_fill_portions(&widths))
 }
 
 fn table_cell_style(theme: &Theme, background: iced::Color) -> container::Style {
@@ -6449,7 +6452,7 @@ fn render_table(
     content_width: f32,
 ) -> Element<'static, AppMessage> {
     let columns = table_column_count(table);
-    let column_portions = table_layout_portions(table, columns, content_width, prefs);
+    let (table_width, column_portions) = table_layout(table, columns, content_width, prefs);
     let total_portions = column_portions
         .iter()
         .map(|width| u32::from(*width))
@@ -6470,7 +6473,7 @@ fn render_table(
                 .map(|portion| u32::from(*portion))
                 .sum::<u32>()
                 .min(u32::from(u16::MAX)) as u16;
-            let inner_width = (content_width * f32::from(column_portion) / total_portions as f32
+            let inner_width = (table_width * f32::from(column_portion) / total_portions as f32
                 - TABLE_CELL_PADDING[1] * 2.0).max(0.0);
             let mut cell_blocks = column![]
                 .spacing(TABLE_BLOCK_SPACING)
@@ -6529,14 +6532,24 @@ fn render_table(
         }
         rendered_rows = rendered_rows.push(table_row::view(cells, vertical_alignments));
     }
-    container(rendered_rows)
-        .width(content_width)
+    let grid = container(rendered_rows)
+        .width(table_width)
         .style(ui_surface(
             if mine { Tone::Outgoing } else { Tone::Incoming },
             true,
             4.0,
-        ))
-        .into()
+        ));
+    if table_width > content_width {
+        scrollable(grid)
+            .direction(scrollable::Direction::Horizontal(
+                scrollable::Scrollbar::new().width(8).scroller_width(6).spacing(3),
+            ))
+            .width(content_width)
+            .style(crate::appearance::ui_scroll)
+            .into()
+    } else {
+        grid.into()
+    }
 }
 
 fn card_line_visible(line: &str) -> String {
@@ -8863,6 +8876,23 @@ mod tests {
     }
 
     #[test]
+    fn tables_with_fifteen_columns_keep_the_whole_message_formatted() {
+        let doc = Document::from_html(include_str!("../tests/fixtures/wide-table-message.html"))
+            .expect("a wide table must not flatten the message");
+        let tables: Vec<_> = doc.blocks.iter().filter_map(|block| block.table.as_ref()).collect();
+        assert_eq!(tables.len(), 2);
+        assert_eq!(table_column_count(tables[0]), 3);
+        assert_eq!(table_column_count(tables[1]), 15);
+        assert!(tables[1].rows.iter().all(|row| row.cells.len() == 15));
+        assert!(doc.blocks[0].runs[0].style.bold);
+        assert!(doc.blocks.iter().any(|block| block.marker.is_some()));
+        let copied = doc.clipboard_payload();
+        assert_eq!(copied.html.matches("<table>").count(), 2);
+        assert!(copied.text.contains("405\tR$ 53,50"));
+        assert!(copied.html.contains("href=\"https://example.test/revisao\""));
+    }
+
+    #[test]
     fn tables_preserve_cell_alignment_vertical_alignment_and_colors() {
         let doc = Document::from_html(
             "<table><tr><td align='center' valign='middle' bgcolor='#ffeecc' style='color:#123456'><p>Central</p></td><td style='text-align:right;vertical-align:bottom;background-color:rgb(240,224,208);color:rgb(18,52,86)'><p>Direita</p></td></tr></table>",
@@ -8919,6 +8949,55 @@ mod tests {
         assert!(widths[0] > widths[1]);
         assert_eq!(widths[1], widths[3]);
         assert_eq!(widths[3], widths[4]);
+    }
+
+    #[test]
+    #[ignore = "requires a local GPU adapter; run explicitly for chat rendering"]
+    fn tables_scroll_to_the_last_column_inside_the_bubble() {
+        use crate::chat_render_tests::{capture, headless_renderer, save_snapshot};
+        use iced::advanced::{Layout, Shell, clipboard, layout::Limits, mouse, widget::Tree};
+        use iced::{Event, Rectangle, Size};
+
+        let mut renderer = headless_renderer();
+        let doc = Document::from_html(include_str!("../tests/fixtures/wide-table-message.html"))
+            .unwrap();
+        let table = doc.blocks.iter().filter_map(|block| block.table.as_ref()).last().unwrap();
+        let theme = crate::appearance::teams_theme(crate::Appearance::Dark);
+        let width = 780.0;
+        let mut widget = render_table(
+            table, &Preferences::default(), &theme, false, &MediaCache::default(), width,
+        );
+        let mut tree = Tree::new(widget.as_widget());
+        let limits = Limits::new(Size::ZERO, Size::new(width, f32::INFINITY));
+        let node = widget.as_widget_mut().layout(&mut tree, &renderer, &limits);
+        let viewport = Rectangle::with_size(node.size());
+        let grid = &node.children()[0];
+        assert_eq!(viewport.width, width);
+        assert!(grid.size().width > width);
+        let rows = grid.children()[0].children();
+        assert_eq!(rows.len(), table.rows.len());
+        for row in rows {
+            assert_eq!(row.children().len(), 15);
+            assert!(row.size().height < 50.0);
+        }
+        let size = Size::new(width as u32, viewport.height.ceil() as u32);
+        let start = capture(&mut renderer, &widget, &tree, &node, &theme, size, 1.0);
+        widget.as_widget_mut().update(
+            &mut tree,
+            &Event::Mouse(mouse::Event::WheelScrolled {
+                delta: mouse::ScrollDelta::Pixels { x: -grid.size().width, y: 0.0 },
+            }),
+            Layout::new(&node),
+            mouse::Cursor::Available(viewport.center()),
+            &renderer,
+            &mut clipboard::Null,
+            &mut Shell::new(&mut Vec::new()),
+            &viewport,
+        );
+        let end = capture(&mut renderer, &widget, &tree, &node, &theme, size, 1.0);
+        assert!(start != end);
+        save_snapshot("wide-table-start.png", size, &start);
+        save_snapshot("wide-table-end.png", size, &end);
     }
 
     #[test]
@@ -9010,8 +9089,8 @@ mod tests {
         let bounded =
             Document::from_html("<table><tr><td colspan='999'>wide</td></tr></table>").unwrap();
         let bounded_table = bounded.blocks[0].table.as_ref().unwrap();
-        assert_eq!(bounded_table.rows[0].cells[0].column_span, 12);
-        assert_eq!(table_column_count(bounded_table), 12);
+        assert_eq!(bounded_table.rows[0].cells[0].column_span, MAX_TABLE_COLUMNS as u8);
+        assert_eq!(table_column_count(bounded_table), MAX_TABLE_COLUMNS);
 
         let invalid =
             Document::from_html("<table><tr><td colspan='not-a-number'>ordinary</td></tr></table>")
@@ -9388,12 +9467,19 @@ mod tests {
         );
     }
     #[test]
-    fn tables_over_column_budget_use_the_plain_text_fallback() {
-        let cells = (0..13)
+    fn tables_over_column_budget_only_flatten_the_oversized_table() {
+        let cells = (0..=MAX_TABLE_COLUMNS)
             .map(|index| format!("<td>{index}</td>"))
             .collect::<String>();
-        let html = format!("<table><tr>{cells}</tr></table>");
-        assert!(Document::from_html(&html).is_none());
+        let html = format!(
+            "<p><strong>Before</strong></p><table><tr>{cells}</tr></table>\
+             <table><tr><td>After</td></tr></table>"
+        );
+        let doc = Document::from_html(&html).unwrap();
+        assert!(doc.blocks[0].runs[0].style.bold);
+        assert!(doc.blocks[1].table.is_none());
+        assert_eq!(doc.blocks[1].runs[0].text.split('\t').count(), MAX_TABLE_COLUMNS + 1);
+        assert!(doc.blocks[2].table.is_some());
     }
     #[test]
     fn unsupported_active_content_is_ignored_and_links_are_only_opened_on_click() {

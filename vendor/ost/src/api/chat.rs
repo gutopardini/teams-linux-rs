@@ -29,6 +29,8 @@ struct Conversation {
     show_red_dot: Option<Value>,
     #[serde(default)]
     properties: Option<Value>,
+    #[serde(rename = "activeMeetup")]
+    active_meetup: Option<Value>,
     #[serde(rename = "lastMessage")]
     last_message: Option<NativeMessage>,
 }
@@ -43,6 +45,8 @@ struct ThreadProperties {
     last_join_at: Option<String>,
     /// For 1:1 chats, contains member MRIs
     members: Option<String>,
+    #[serde(default, flatten)]
+    extra: HashMap<String, Value>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1621,6 +1625,149 @@ pub async fn read_receipts_data(client: &TeamsClient, thread_id: &str) -> Result
 // Data-returning API functions for TUI integration
 // ---------------------------------------------------------------------------
 
+/// Active call metadata from ChatService `threadProperties.awareness_conversationLiveState`
+/// or CSA `activeMeetup`. Validated against `expiration` just like Teams's ActiveCallsService.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActiveCallInfo {
+    pub call_id: String,
+    pub conversation_url: String,
+    pub expiration_unix_secs: i64,
+    pub status: String,
+    pub initiator_mri: Option<String>,
+    pub conversation_type: Option<String>,
+    pub tenant_id: Option<String>,
+    pub organizer_id: Option<String>,
+    pub reply_chain_message_id: Option<String>,
+}
+
+pub const LIVENESS_PROPERTY_PREFIX: &str = "awareness_conversationLiveState";
+
+fn bounded_call_field(value: Option<&Value>, max_len: usize) -> Option<String> {
+    let raw = value?.as_str()?.trim();
+    if raw.is_empty() || raw.len() > max_len || raw.chars().any(char::is_control) {
+        return None;
+    }
+    Some(raw.to_owned())
+}
+
+fn parse_expiration_unix_secs(value: &Value) -> Option<i64> {
+    let normalize = |n: i64| -> Option<i64> {
+        if n <= 0 {
+            return None;
+        }
+        if n > 10_000_000_000 {
+            Some(n / 1000)
+        } else {
+            Some(n)
+        }
+    };
+    if let Some(n) = value.as_i64() {
+        return normalize(n);
+    }
+    if let Some(n) = value.as_u64().and_then(|n| i64::try_from(n).ok()) {
+        return normalize(n);
+    }
+    if let Some(f) = value.as_f64().filter(|f| f.is_finite() && *f > 0.0) {
+        return normalize(f as i64);
+    }
+    if let Some(s) = value.as_str() {
+        let trimmed = s.trim();
+        if let Ok(n) = trimmed.parse::<i64>() {
+            return normalize(n);
+        }
+        if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(trimmed) {
+            return normalize(dt.timestamp());
+        }
+    }
+    None
+}
+
+/// Parse one `awareness_conversationLiveState` (JSON string or object) or CSA `activeMeetup`.
+/// Returns `None` when malformed, explicitly ended, or already expired at `now_unix_secs`.
+pub fn parse_active_call_info(value: &Value, now_unix_secs: i64) -> Option<ActiveCallInfo> {
+    let owned;
+    let obj = match value {
+        Value::Object(map) => map,
+        Value::String(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("null") || trimmed.len() > 16 * 1024 {
+                return None;
+            }
+            owned = serde_json::from_str::<Value>(trimmed).ok()?;
+            owned.as_object()?
+        }
+        _ => return None,
+    };
+    let call_id = bounded_call_field(obj.get("conversationId"), 256)?;
+    let conversation_url = bounded_call_field(obj.get("conversationUrl"), 2048)?;
+    if !conversation_url.starts_with("https://") {
+        return None;
+    }
+    let status = bounded_call_field(obj.get("status"), 64)?;
+    if status.eq_ignore_ascii_case("ended")
+        || status.eq_ignore_ascii_case("terminated")
+        || status.eq_ignore_ascii_case("inactive")
+    {
+        return None;
+    }
+    let expiration_unix_secs = obj.get("expiration").and_then(parse_expiration_unix_secs)?;
+    if expiration_unix_secs <= now_unix_secs {
+        return None;
+    }
+    let initiator_mri = bounded_call_field(obj.get("groupCallInitiator"), 256);
+    let conversation_type = bounded_call_field(obj.get("conversationType"), 64);
+    let meeting_info = obj.get("meetingInfo").and_then(Value::as_object);
+    let tenant_id = meeting_info
+        .and_then(|info| bounded_call_field(info.get("tenantId"), 128))
+        .or_else(|| bounded_call_field(obj.get("tenantId"), 128));
+    let organizer_id = meeting_info
+        .and_then(|info| bounded_call_field(info.get("organizerId"), 128))
+        .or_else(|| bounded_call_field(obj.get("organizerId"), 128));
+    let reply_chain_message_id = meeting_info
+        .and_then(|info| bounded_call_field(info.get("replyChainMessageId"), 128))
+        .or_else(|| bounded_call_field(obj.get("replyChainMessageId"), 128));
+    Some(ActiveCallInfo {
+        call_id,
+        conversation_url,
+        expiration_unix_secs,
+        status,
+        initiator_mri,
+        conversation_type,
+        tenant_id,
+        organizer_id,
+        reply_chain_message_id,
+    })
+}
+
+fn active_call_from_conversation(conv: &Conversation, now_unix_secs: i64) -> Option<ActiveCallInfo> {
+    if let Some(props) = conv.thread_properties.as_ref() {
+        if let Some(value) = props.extra.get(LIVENESS_PROPERTY_PREFIX) {
+            if let Some(info) = parse_active_call_info(value, now_unix_secs) {
+                return Some(info);
+            }
+        }
+        let mut best: Option<ActiveCallInfo> = None;
+        for (key, value) in &props.extra {
+            if key.starts_with("awareness_conversationLiveState:") {
+                if let Some(info) = parse_active_call_info(value, now_unix_secs) {
+                    if best
+                        .as_ref()
+                        .is_none_or(|have| info.expiration_unix_secs > have.expiration_unix_secs)
+                    {
+                        best = Some(info);
+                    }
+                }
+            }
+        }
+        if best.is_some() {
+            return best;
+        }
+    }
+    conv.active_meetup
+        .as_ref()
+        .and_then(|value| parse_active_call_info(value, now_unix_secs))
+}
+
 /// Chat metadata for TUI display.
 #[allow(dead_code)]
 pub struct ChatInfo {
@@ -1632,6 +1779,12 @@ pub struct ChatInfo {
     /// Shared thread picture, independent from per-user notification properties.
     pub picture: Option<String>,
     pub is_meeting: bool,
+    /// Active call metadata when `threadProperties.awareness_conversationLiveState`
+    /// or `activeMeetup` reports a non-expired ongoing call on this thread.
+    pub active_call: Option<ActiveCallInfo>,
+    /// True when the conversation payload carried `threadProperties` (so an
+    /// absent `active_call` means the service currently reports no live call).
+    pub has_thread_properties: bool,
     /// Per-user notification state when the service returned `properties.alerts`.
     pub muted: Option<bool>,
     /// Hidden state when the service returned the per-user `unpinnedTime` property.
@@ -2458,6 +2611,8 @@ pub fn parse_created_chat(value: &serde_json::Value) -> Result<ChatInfo> {
         is_group: false,
         picture: None,
         is_meeting: false,
+        active_call: None,
+        has_thread_properties: false,
         muted: None,
         hidden: None,
         unread: None,
@@ -2608,6 +2763,8 @@ pub async fn create_one_to_one_chat_data(client: &TeamsClient, user: &str) -> Re
         is_group: false,
         picture: None,
         is_meeting: false,
+        active_call: None,
+        has_thread_properties: false,
         muted: None,
         hidden: None,
         unread: None,
@@ -2737,6 +2894,8 @@ pub async fn create_group_chat_data(
         is_group: true,
         picture: None,
         is_meeting: false,
+        active_call: None,
+        has_thread_properties: false,
         muted: None,
         hidden: None,
         unread: None,
@@ -2992,7 +3151,11 @@ async fn list_chats_with_cache(
         bail!("Cannot resolve chat identities without an account id");
     }
     let conversations = fetch_chat_conversations(client, limit).await?;
-    let mut chats: Vec<_> = conversations.iter().filter_map(conversation_info).collect();
+    let now_unix_secs = i64::try_from(now).unwrap_or(i64::MAX);
+    let mut chats: Vec<_> = conversations
+        .iter()
+        .filter_map(|conv| conversation_info(conv, now_unix_secs))
+        .collect();
     let ids: Vec<_> = chats
         .iter()
         .filter(|chat| is_onetoone_id(&chat.id))
@@ -3014,7 +3177,7 @@ fn apply_peer_names(chats: &mut [ChatInfo], names: &HashMap<String, String>) {
     }
 }
 
-fn conversation_info(conv: &Conversation) -> Option<ChatInfo> {
+fn conversation_info(conv: &Conversation, now_unix_secs: i64) -> Option<ChatInfo> {
     let id = conv
         .id
         .as_deref()
@@ -3035,6 +3198,8 @@ fn conversation_info(conv: &Conversation) -> Option<ChatInfo> {
             .as_ref()
             .and_then(|props| props.thread_type.as_deref())
             .is_some_and(|kind| kind.eq_ignore_ascii_case("meeting")),
+        active_call: active_call_from_conversation(conv, now_unix_secs),
+        has_thread_properties: conv.thread_properties.is_some() || conv.active_meetup.is_some(),
         muted: conv.properties.as_ref().and_then(alerts_muted),
         hidden: conv.properties.as_ref().and_then(conversation_hidden),
         unread: conv.show_red_dot.as_ref().and_then(Value::as_bool),
@@ -4526,8 +4691,71 @@ mod tests {
             "id": "chat-1",
             "lastMessage": {"from": "https://example.test/v1/users/ME/contacts/8%3Aorgid%3A11111111-1111-1111-1111-111111111111"}
         })).unwrap();
-        assert_eq!(conversation_info(&conversation).unwrap().last_message_sender_mri.as_deref(),
+        assert_eq!(conversation_info(&conversation, 1_700_000_000).unwrap().last_message_sender_mri.as_deref(),
             Some("8:orgid:11111111-1111-1111-1111-111111111111"));
+    }
+
+    #[test]
+    fn conversation_parses_active_call_liveness_and_rejects_expired_or_invalid() {
+        let now = 1_797_000_000;
+        let payload = serde_json::json!({
+            "conversationId": "call-huddle-1",
+            "conversationUrl": "https://amer.ngc.msg.skype.com/v1/conv/call-huddle-1",
+            "expiration": now + 600,
+            "status": "Active",
+            "groupCallInitiator": "8:orgid:11111111-1111-4111-8111-111111111111",
+            "conversationType": "huddleGroupCall",
+            "meetingInfo": {
+                "tenantId": "22222222-2222-4222-8222-222222222222",
+                "organizerId": "33333333-3333-4333-8333-333333333333"
+            }
+        });
+        let conversation: Conversation = serde_json::from_value(serde_json::json!({
+            "id": "19:team-chat@thread.v2",
+            "threadProperties": {
+                "topic": "Squad",
+                "awareness_conversationLiveState": payload.to_string()
+            }
+        })).unwrap();
+        let info = conversation_info(&conversation, now).unwrap();
+        assert!(info.has_thread_properties);
+        let active = info.active_call.expect("active huddle call parsed");
+        assert_eq!(active.call_id, "call-huddle-1");
+        assert_eq!(active.conversation_type.as_deref(), Some("huddleGroupCall"));
+        assert_eq!(active.initiator_mri.as_deref(), Some("8:orgid:11111111-1111-4111-8111-111111111111"));
+        assert_eq!(active.tenant_id.as_deref(), Some("22222222-2222-4222-8222-222222222222"));
+
+        // Expired at now + 600
+        assert!(conversation_info(&conversation, now + 600).unwrap().active_call.is_none());
+
+        // CSA activeMeetup object format
+        let csa: Conversation = serde_json::from_value(serde_json::json!({
+            "id": "19:team-chat@thread.v2",
+            "activeMeetup": {
+                "conversationId": "call-csa-2",
+                "conversationUrl": "https://amer.ngc.msg.skype.com/v1/conv/call-csa-2",
+                "expiration": (now + 300) * 1000,
+                "status": "Active",
+                "conversationType": "groupCall"
+            }
+        })).unwrap();
+        let csa_active = conversation_info(&csa, now).unwrap().active_call.expect("csa activeMeetup parsed");
+        assert_eq!(csa_active.call_id, "call-csa-2");
+        assert_eq!(csa_active.expiration_unix_secs, now + 300);
+
+        // Non-HTTPS URL or ended status is rejected
+        assert!(parse_active_call_info(&serde_json::json!({
+            "conversationId": "c",
+            "conversationUrl": "http://insecure.invalid/conv",
+            "expiration": now + 300,
+            "status": "Active"
+        }), now).is_none());
+        assert!(parse_active_call_info(&serde_json::json!({
+            "conversationId": "c",
+            "conversationUrl": "https://amer.ngc.msg.skype.com/conv",
+            "expiration": now + 300,
+            "status": "Ended"
+        }), now).is_none());
     }
 
     #[test]
@@ -5088,7 +5316,7 @@ src="x">"#
             !(id.contains("thread") || id.contains("meeting")),
             "bot chat is not a group"
         );
-        let mut chats=vec![conversation_info(&c).unwrap()];
+        let mut chats=vec![conversation_info(&c, 1_700_000_000).unwrap()];
         assert_eq!(chats[0].name,"[Direct message]");
         apply_peer_names(&mut chats,&HashMap::from([(id.to_owned(),"Workflows".to_owned())]));
         assert_eq!(chats[0].name,"Workflows");assert!(chats[0].peer_name_verified);
@@ -5112,7 +5340,7 @@ src="x">"#
         // Resolved mate beats last sender (1:1 named after self otherwise).
         let c = conv(r#"{"id":"19:a@unq.gbl.spaces","lastMessage":{"imdisplayname":"Self, Pat"}}"#);
         assert_eq!(conversation_name(&c), "[Direct message]");
-        let mut chats=vec![conversation_info(&c).unwrap()];
+        let mut chats=vec![conversation_info(&c, 1_700_000_000).unwrap()];
         apply_peer_names(&mut chats,&HashMap::from([("19:a@unq.gbl.spaces".to_owned(),"Mate, Sam".to_owned())]));
         assert_eq!(chats[0].name,"Mate, Sam");
         // Blank topic/mate/sender fall through to the system label.
