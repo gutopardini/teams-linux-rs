@@ -31,6 +31,7 @@ pub mod call_join;
 pub mod call_roster;
 pub mod call_reactions;
 pub mod call_hub;
+pub mod call_observer;
 pub mod call_audio;
 mod call_aec;
 pub mod history_scroll;
@@ -136,6 +137,7 @@ const NAV_RAIL_WIDTH: f32 = appearance::metrics::NAV_RAIL;
 const MAX_PENDING_REACTIONS: usize = 4;
 const REACTION_CHIP_HEIGHT: f32 = 26.0;
 const MAX_DOCUMENT_BYTES: u64 = 128 * 1024 * 1024;
+const MAX_DOCUMENTS: usize = 10;
 
 fn reading_preferences(demo_mode: bool) -> Preferences {
     let args: Vec<String> = std::env::args().collect();
@@ -398,11 +400,37 @@ struct MeetingStartedNotice {
     desktop_dispatched: bool,
 }
 
+#[derive(Clone, PartialEq, Eq)]
+struct ActiveCallPerson {
+    mri: Option<String>,
+    person_id: Option<String>,
+    display_name: String,
+}
+
 struct ActiveChatMeeting {
     started_at: chrono::DateTime<chrono::Utc>,
-    participants: Vec<String>,
+    call_id: Option<String>,
+    conversation_url: Option<String>,
+    conversation_type: Option<String>,
+    expiration_unix_secs: Option<i64>,
+    tenant_id: Option<String>,
+    organizer_id: Option<String>,
+    reply_chain_message_id: Option<String>,
+    participants: Vec<ActiveCallPerson>,
     participant_count: usize,
     recording: bool,
+    from_liveness: bool,
+    roster_observed: bool,
+}
+
+impl ActiveChatMeeting {
+    fn is_live_at(&self, now: chrono::DateTime<chrono::Utc>) -> bool {
+        if let Some(exp) = self.expiration_unix_secs {
+            return now.timestamp() < exp;
+        }
+        let elapsed = now.signed_duration_since(self.started_at).num_seconds();
+        (0..8 * 3600).contains(&elapsed)
+    }
 }
 
 const MAX_INCOMING_CALL_NOTICES: usize = 5;
@@ -931,6 +959,9 @@ enum AppMessage {
     GroupChatCreated(u64, String, Result<(TeamsSession, ChatSummary), String>),
     OpenGroupPeople,
     CloseGroupPeople,
+    ToggleCallParticipants,
+    CloseCallParticipants,
+    CallObserverPulse(u64, u64),
     OpenGroupDetails,
     GroupMembersLoaded(u64, u64, String, Result<(TeamsSession, Vec<ChatMemberSummary>), String>),
     SaveGroupTitle,
@@ -972,11 +1003,13 @@ enum AppMessage {
     TextPasteFinished(u64, bool),
     RemoveImage(String),
     ChooseAttachmentFile,
-    AttachmentFileSelected(u64, String, Result<Option<std::path::PathBuf>, String>),
+    OpenAttachmentPickerWithParent(u64, String, Option<native_call::PortalParent>),
+    AttachmentFileSelected(u64, String, Result<Vec<std::path::PathBuf>, String>),
+    PortalFilesDropped(u64, String, Result<Vec<std::path::PathBuf>, String>),
     ImageFileDropped(iced::window::Id, std::path::PathBuf),
     ImageFileStaged(u64, String, Result<images::StagedImage, String>),
     DocumentFileFingerprinted(u64, String, Result<file_upload::Fingerprint, String>),
-    RemoveDocumentAttachment,
+    RemoveDocumentAttachment(u64),
     CancelDocumentUpload,
     DocumentUploadProgress(u64, u64, String, u64, u64),
     DocumentUploadFinished(u64, String, String, DocumentUploadOutcome),
@@ -1710,11 +1743,6 @@ fn history_message_scroll_offset(state: &TeamsApp, index: usize) -> Option<f32> 
         .unwrap_or((720.0, false));
     let heights = estimated_history_heights(messages, width, compact, &state.preferences);
     let message_top = (if compact { 12.0 } else { 20.0 })
-        + if state.shows_chat_conversation() && state.history_before.is_some() {
-            48.0
-        } else {
-            0.0
-        }
         + heights.get(..index)?.iter().sum::<f32>();
     Some((message_top - 28.0).max(0.0))
 }
@@ -1742,11 +1770,7 @@ fn history_message_scroll_task(state: &TeamsApp, index: usize) -> Task<AppMessag
         index,
         viewport,
         if viewport.compact { 12.0 } else { 20.0 },
-        if state.shows_chat_conversation() && state.history_before.is_some() {
-            48.0
-        } else {
-            0.0
-        },
+        0.0,
     );
     target.map_or_else(Task::none, |target| {
         iced::widget::operation::scroll_to::<AppMessage>(
@@ -1966,6 +1990,30 @@ fn history_anchor_target(anchor: &HistoryViewport, current: &HistoryViewport) ->
     Some((anchor.offset_y + added_height).max(0.0))
 }
 
+/// Distance from the top of the history at which the next older page starts.
+const HISTORY_TOP_LOAD_PX: f32 = 72.0;
+
+/// The opening snap sits at offset 0 before it jumps to the tail. Paging starts
+/// once the reader is away from that tail, including a single fling that lands
+/// on the top. A list that still fits in the viewport never pages by itself.
+fn history_should_load_older(
+    was_following_tail: bool,
+    previous_offset_y: Option<f32>,
+    viewport: &HistoryViewport,
+) -> bool {
+    let near_top = !viewport.at_bottom
+        && viewport.offset_y.is_finite()
+        && viewport.content_height.is_finite()
+        && viewport.viewport_height.is_finite()
+        && viewport.content_height > viewport.viewport_height + 1.0
+        && viewport.offset_y <= HISTORY_TOP_LOAD_PX;
+    if !near_top {
+        return false;
+    }
+    !was_following_tail
+        || previous_offset_y.is_some_and(|offset| offset.is_finite() && offset > HISTORY_TOP_LOAD_PX)
+}
+
 #[derive(Clone)]
 struct ImageAttempt {
     fingerprint: String,
@@ -1974,11 +2022,17 @@ struct ImageAttempt {
 }
 
 #[derive(Clone)]
-struct DocumentDraft {
+struct DocumentAttachment {
+    id: u64,
     path: std::path::PathBuf,
     name: String,
     size: u64,
     sha256: String,
+}
+
+#[derive(Clone)]
+struct DocumentDraft {
+    files: Vec<DocumentAttachment>,
     client_message_id: String,
     publication_attempted: bool,
 }
@@ -2137,6 +2191,8 @@ struct TeamsApp {
     image_drafts: HashMap<String, Vec<images::StagedImage>>,
     document_drafts: HashMap<String, DocumentDraft>,
     pending_document_stage: Option<PendingDocumentStage>,
+    document_stage_queue: VecDeque<PendingDocumentStage>,
+    document_attachment_sequence: u64,
     document_upload: Option<DocumentUploadProgress>,
     document_upload_sequence: u64,
     image_import_queue: VecDeque<PendingImageImport>,
@@ -2150,6 +2206,10 @@ struct TeamsApp {
     incoming_call_notices: VecDeque<IncomingCallNotice>,
     meeting_started_notices: VecDeque<MeetingStartedNotice>,
     active_chat_meetings: HashMap<String, ActiveChatMeeting>,
+    call_observer: Option<call_observer::Client>,
+    call_observer_generation: u64,
+    call_observer_failed: Option<(String, Option<String>, Instant)>,
+    call_participants_open: bool,
     desktop_meeting_notices: notifications::DesktopMeetingNotices,
     desktop_message_notices: desktop_notifications::DesktopMessages,
     desktop_call_notices: desktop_notifications::DesktopMessages,
@@ -3500,6 +3560,11 @@ impl TeamsApp {
         self.incoming_call_notices.clear();
         self.meeting_started_notices.clear();
         self.active_chat_meetings.clear();
+        if let Some(observer) = self.call_observer.take() {
+            observer.stop();
+        }
+        self.call_observer_failed = None;
+        self.call_participants_open = false;
         self.desktop_meeting_notices.cancel_all();
         self.desktop_message_notices.reset();
         self.desktop_call_notices.reset();
@@ -4156,6 +4221,23 @@ impl TeamsApp {
                     .map(AvatarTarget::Person),
             );
         }
+        if let Some(chat_id) = self.selected_chat.as_deref()
+            && let Some(active) = self.active_chat_meetings.get(chat_id)
+        {
+            wanted.extend(
+                active
+                    .participants
+                    .iter()
+                    .take(32)
+                    .filter_map(|person| {
+                        person
+                            .person_id
+                            .clone()
+                            .or_else(|| person.mri.as_deref().and_then(avatars::person_id))
+                    })
+                    .map(AvatarTarget::Person),
+            );
+        }
         let messages: &[GraphMessage] = if self.shows_chat_conversation() {
             &self.messages
         } else if self.section == Section::Teams {
@@ -4442,7 +4524,7 @@ impl TeamsApp {
     }
 
     fn add_draft_image(&mut self, key: String, image: images::StagedImage) -> Result<(), String> {
-        if self.document_drafts.contains_key(&key) {
+        if self.has_document_attachments(&key) {
             return Err(tr("Send images and files in separate messages.").into());
         }
         let total_bytes: usize = self.image_drafts.values().flatten().map(|image| image.png.len()).sum();
@@ -4455,6 +4537,36 @@ impl TeamsApp {
         Ok(())
     }
 
+    fn has_document_attachments(&self, draft_key: &str) -> bool {
+        self.document_drafts
+            .get(draft_key)
+            .is_some_and(|draft| !draft.files.is_empty())
+            || self
+                .pending_document_stage
+                .as_ref()
+                .is_some_and(|pending| pending.epoch == self.session_epoch && pending.draft_key == draft_key)
+            || self
+                .document_stage_queue
+                .iter()
+                .any(|pending| pending.epoch == self.session_epoch && pending.draft_key == draft_key)
+    }
+
+    fn attach_paths(
+        &mut self,
+        draft_key: String,
+        paths: Vec<std::path::PathBuf>,
+    ) -> Task<AppMessage> {
+        if paths.is_empty() {
+            return Task::none();
+        }
+        let all_raster = paths.iter().all(|path| images::is_raster_attachment(path));
+        if all_raster && !self.has_document_attachments(&draft_key) {
+            self.queue_image_files(draft_key, paths)
+        } else {
+            self.queue_document_files(draft_key, paths)
+        }
+    }
+
     fn queue_image_files(
         &mut self,
         draft_key: String,
@@ -4463,7 +4575,7 @@ impl TeamsApp {
         if paths.is_empty() {
             return Task::none();
         }
-        if self.document_drafts.contains_key(&draft_key) {
+        if self.has_document_attachments(&draft_key) {
             self.status = tr("Send images and files in separate messages.").into();
             return Task::none();
         }
@@ -4511,10 +4623,18 @@ impl TeamsApp {
         draft_key: String,
         path: std::path::PathBuf,
     ) -> Task<AppMessage> {
-        if self.sending_message
-            || self.image_file_picker_open
-            || self.pending_document_stage.is_some()
-        {
+        self.queue_document_files(draft_key, vec![path])
+    }
+
+    fn queue_document_files(
+        &mut self,
+        draft_key: String,
+        paths: Vec<std::path::PathBuf>,
+    ) -> Task<AppMessage> {
+        if paths.is_empty() {
+            return Task::none();
+        }
+        if self.sending_message || self.document_upload.is_some() {
             self.status = tr("Wait for the current send to finish before attaching another file.").into();
             return Task::none();
         }
@@ -4534,52 +4654,134 @@ impl TeamsApp {
             self.status = tr("Send images and files in separate messages.").into();
             return Task::none();
         }
-        if self.document_drafts.contains_key(&draft_key) {
-            self.status = tr("Remove the current file before attaching another.").into();
+
+        let staged_count = self
+            .document_drafts
+            .get(&draft_key)
+            .map_or(0, |draft| draft.files.len());
+        let active_count = self
+            .pending_document_stage
+            .as_ref()
+            .is_some_and(|pending| pending.epoch == self.session_epoch && pending.draft_key == draft_key)
+            as usize;
+        let queued_count = self
+            .document_stage_queue
+            .iter()
+            .filter(|pending| pending.epoch == self.session_epoch && pending.draft_key == draft_key)
+            .count();
+        let available = MAX_DOCUMENTS.saturating_sub(staged_count + active_count + queued_count);
+        if available == 0 {
+            self.status = i18n::format(
+                "You can attach up to {limit} files per message.",
+                &[("limit", &MAX_DOCUMENTS)],
+            );
             return Task::none();
         }
-        if path.to_str().is_none() {
-            self.status = tr("The current transport cannot represent the file path.").into();
-            return Task::none();
+
+        let mut known_paths: std::collections::HashSet<std::path::PathBuf> = self
+            .document_drafts
+            .get(&draft_key)
+            .into_iter()
+            .flat_map(|draft| draft.files.iter().map(|file| file.path.clone()))
+            .collect();
+        if let Some(pending) = self
+            .pending_document_stage
+            .as_ref()
+            .filter(|pending| pending.epoch == self.session_epoch && pending.draft_key == draft_key)
+        {
+            known_paths.insert(pending.path.clone());
         }
-        let metadata = match std::fs::metadata(&path) {
-            Ok(metadata) if metadata.is_file() => metadata,
-            Ok(_) => {
-                self.status = tr("Select a file instead of a folder.").into();
-                return Task::none();
-            }
-            Err(_) => {
-                self.status = tr("Could not access the selected file.").into();
-                return Task::none();
-            }
-        };
-        if metadata.len() > MAX_DOCUMENT_BYTES {
-            self.status = "O arquivo ultrapassa o limite local de 128 MB.".into();
-            return Task::none();
+        for pending in self
+            .document_stage_queue
+            .iter()
+            .filter(|pending| pending.epoch == self.session_epoch && pending.draft_key == draft_key)
+        {
+            known_paths.insert(pending.path.clone());
         }
-        let Some(name) = path
-            .file_name()
-            .and_then(std::ffi::OsStr::to_str)
-            .filter(|name| !name.trim().is_empty())
-            .map(str::to_owned)
-        else {
-            self.status = tr("The selected file has an invalid name.").into();
-            return Task::none();
-        };
-        let size = metadata.len();
+
         let epoch = self.session_epoch;
-        self.pending_document_stage = Some(PendingDocumentStage {
-            epoch,
-            draft_key: draft_key.clone(),
-            path: path.clone(),
-            name,
-            size,
-        });
-        self.status = tr("Preparing attachment…").into();
-        Task::perform(
-            file_upload::fingerprint_async(path, MAX_DOCUMENT_BYTES),
-            move |result| AppMessage::DocumentFileFingerprinted(epoch, draft_key, result),
-        )
+        let mut added = 0usize;
+        let mut hit_limit = false;
+        let mut last_error: Option<String> = None;
+
+        for path in paths {
+            if !known_paths.insert(path.clone()) {
+                continue;
+            }
+            if added >= available {
+                hit_limit = true;
+                continue;
+            }
+            if path.to_str().is_none() {
+                last_error = Some(tr("The current transport cannot represent the file path.").into());
+                continue;
+            }
+            let metadata = match std::fs::metadata(&path) {
+                Ok(metadata) if metadata.is_file() => metadata,
+                Ok(_) => {
+                    last_error = Some(tr("Select a file instead of a folder.").into());
+                    continue;
+                }
+                Err(_) => {
+                    last_error = Some(tr("Could not access the selected file.").into());
+                    continue;
+                }
+            };
+            if metadata.len() > MAX_DOCUMENT_BYTES {
+                last_error = Some("O arquivo ultrapassa o limite local de 128 MB.".into());
+                continue;
+            }
+            let Some(name) = path
+                .file_name()
+                .and_then(std::ffi::OsStr::to_str)
+                .filter(|name| !name.trim().is_empty())
+                .map(str::to_owned)
+            else {
+                last_error = Some(tr("The selected file has an invalid name.").into());
+                continue;
+            };
+            self.document_stage_queue.push_back(PendingDocumentStage {
+                epoch,
+                draft_key: draft_key.clone(),
+                path,
+                name,
+                size: metadata.len(),
+            });
+            added += 1;
+        }
+
+        if hit_limit {
+            self.status = i18n::format(
+                "You can attach up to {limit} files per message.",
+                &[("limit", &MAX_DOCUMENTS)],
+            );
+        } else if let Some(error) = last_error {
+            self.status = error;
+        } else if added > 0 {
+            self.status = tr("Preparing attachment…").into();
+        }
+
+        self.start_next_document_stage()
+    }
+
+    fn start_next_document_stage(&mut self) -> Task<AppMessage> {
+        if self.pending_document_stage.is_some() {
+            return Task::none();
+        }
+        while let Some(pending) = self.document_stage_queue.pop_front() {
+            if pending.epoch != self.session_epoch {
+                continue;
+            }
+            let epoch = pending.epoch;
+            let draft_key = pending.draft_key.clone();
+            let path = pending.path.clone();
+            self.pending_document_stage = Some(pending);
+            return Task::perform(
+                file_upload::fingerprint_async(path, MAX_DOCUMENT_BYTES),
+                move |result| AppMessage::DocumentFileFingerprinted(epoch, draft_key, result),
+            );
+        }
+        Task::none()
     }
 
     fn upload_document(&mut self) -> Task<AppMessage> {
@@ -4595,6 +4797,9 @@ impl TeamsApp {
         let Some(draft) = self.document_drafts.get(&key).cloned() else {
             return Task::none();
         };
+        if draft.files.is_empty() {
+            return Task::none();
+        }
         let caption = self.draft.trim().to_owned();
         let caption_html = if caption.is_empty() {
             None
@@ -4626,22 +4831,26 @@ impl TeamsApp {
             self.status = tr("Sign in to send files.").into();
             return Task::none();
         };
-        let metadata = match std::fs::metadata(&draft.path) {
-            Ok(metadata) if metadata.is_file() && metadata.len() == draft.size => metadata,
-            Ok(_) => {
-                self.status =
-                    tr("The file changed after it was attached. Remove it and attach it again.").into();
+        let mut total_size = 0_u64;
+        for file in &draft.files {
+            let metadata = match std::fs::metadata(&file.path) {
+                Ok(metadata) if metadata.is_file() && metadata.len() == file.size => metadata,
+                Ok(_) => {
+                    self.status =
+                        tr("The file changed after it was attached. Remove it and attach it again.").into();
+                    return Task::none();
+                }
+                Err(_) => {
+                    self.status =
+                        tr("The file is no longer available. Remove it and attach it again.").into();
+                    return Task::none();
+                }
+            };
+            if metadata.len() > MAX_DOCUMENT_BYTES {
+                self.status = "O arquivo ultrapassa o limite local de 128 MB.".into();
                 return Task::none();
             }
-            Err(_) => {
-                self.status =
-                    tr("The file is no longer available. Remove it and attach it again.").into();
-                return Task::none();
-            }
-        };
-        if metadata.len() > MAX_DOCUMENT_BYTES {
-            self.status = "O arquivo ultrapassa o limite local de 128 MB.".into();
-            return Task::none();
+            total_size = total_size.saturating_add(file.size);
         }
 
         let Some(draft_state) = self.document_drafts.get_mut(&key) else {
@@ -4662,7 +4871,7 @@ impl TeamsApp {
             client_message_id: client_message_id.clone(),
             caption: caption.clone(),
             sent: 0,
-            total: draft.size,
+            total: total_size,
             cancel,
             cancel_requested: false,
         });
@@ -4684,7 +4893,11 @@ impl TeamsApp {
                 )
             },
         );
-        let path = draft.path.to_string_lossy().into_owned();
+        let files_payload: Vec<(String, String)> = draft
+            .files
+            .iter()
+            .map(|file| (file.path.to_string_lossy().into_owned(), file.sha256.clone()))
+            .collect();
         let owner_id = self.user_id.clone();
         let completion_key = key.clone();
         let completion_id = client_message_id.clone();
@@ -4692,12 +4905,11 @@ impl TeamsApp {
             background::run_interactive_value(move || match graph::runtime() {
                 Ok(runtime) => runtime.block_on(async move {
                     let callback_sender = progress_tx.clone();
-                    let upload = graph::upload_file_with_progress(
+                    let upload = graph::upload_files_with_progress(
                         session,
                         target,
                         owner_id,
-                        path,
-                        draft.sha256.clone(),
+                        files_payload,
                         client_message_id,
                         verify_first,
                         caption,
@@ -5534,6 +5746,8 @@ impl TeamsApp {
             image_drafts: HashMap::new(),
             document_drafts: HashMap::new(),
             pending_document_stage: None,
+            document_stage_queue: VecDeque::new(),
+            document_attachment_sequence: 0,
             document_upload: None,
             document_upload_sequence: 0,
             image_import_queue: VecDeque::new(),
@@ -5547,6 +5761,10 @@ impl TeamsApp {
             incoming_call_notices: VecDeque::new(),
             meeting_started_notices: VecDeque::new(),
             active_chat_meetings: HashMap::new(),
+            call_observer: None,
+            call_observer_generation: 0,
+            call_observer_failed: None,
+            call_participants_open: false,
             desktop_meeting_notices: notifications::DesktopMeetingNotices::default(),
             desktop_message_notices: desktop_notifications::DesktopMessages::default(),
             desktop_call_notices: desktop_notifications::DesktopMessages::default(),
@@ -5947,6 +6165,10 @@ impl TeamsApp {
             ChatSummary {
                 id: "chat-reuniao".to_owned(),
                 is_group: true,
+                group_avatar: avatars::GroupHint {
+                    meeting: true,
+                    ..Default::default()
+                },
                 title: "Daily de Engenharia".to_owned(),
                 subtitle: tr("Meeting").to_owned(),
                 preview: tr("The recording is available.").to_owned(),
@@ -6106,10 +6328,13 @@ impl TeamsApp {
             self.composer_content = composer_decorations::Content::with_text(&self.draft);
             if let Some(key) = self.draft_key() {
                 self.document_drafts.insert(key, DocumentDraft {
-                    path: Default::default(),
-                    name: "example-results.csv".into(),
-                    size: 1024,
-                    sha256: String::new(),
+                    files: vec![DocumentAttachment {
+                        id: 1,
+                        path: Default::default(),
+                        name: "example-results.csv".into(),
+                        size: 1024,
+                        sha256: String::new(),
+                    }],
                     client_message_id: "demo-composer-file".into(),
                     publication_attempted: false,
                 });
@@ -6178,6 +6403,10 @@ impl TeamsApp {
                 (
                     "Alex Silva",
                     "<p>Combinado, <at>Ana Paula</at>! Vou conferir os <strong>links</strong> e a <u>formatação</u>.</p>",
+                ),
+                (
+                    "Ana Paula",
+                    include_str!("../tests/fixtures/wide-table-message.html"),
                 ),
             ];
             self.messages = examples
@@ -6408,18 +6637,54 @@ impl TeamsApp {
             }
         }
         if self.demo_mode && std::env::args().any(|arg| arg == "--meeting-live-demo") {
-            self.selected_chat = Some("chat-projeto".into());
-            self.active_chat_meetings.insert("chat-projeto".into(), ActiveChatMeeting {
+            self.selected_chat = Some("chat-reuniao".into());
+            self.active_chat_meetings.insert("chat-reuniao".into(), ActiveChatMeeting {
                 started_at: chrono::Utc::now() - chrono::Duration::seconds(213),
+                call_id: Some("demo-meeting-live".into()),
+                conversation_url: None,
+                conversation_type: Some("scheduledMeeting".into()),
+                expiration_unix_secs: None,
+                tenant_id: None,
+                organizer_id: None,
+                reply_chain_message_id: None,
                 participants: vec![
-                    "Marina Costa".into(),
-                    "Paulo Nunes".into(),
-                    "Ana Souza".into(),
-                    "Bruno Lima".into(),
+                    ActiveCallPerson { mri: None, person_id: Some("11111111-1111-1111-1111-111111111111".into()), display_name: "Marina Costa".into() },
+                    ActiveCallPerson { mri: None, person_id: Some("22222222-2222-2222-2222-222222222222".into()), display_name: "Paulo Nunes".into() },
+                    ActiveCallPerson { mri: None, person_id: None, display_name: "Ana Souza".into() },
+                    ActiveCallPerson { mri: None, person_id: None, display_name: "Bruno Lima".into() },
                 ],
                 participant_count: 13,
                 recording: true,
+                from_liveness: false,
+                roster_observed: true,
             });
+        }
+        if self.demo_mode && std::env::args().any(|arg| matches!(arg.as_str(), "--chat-call-demo" | "--chat-call-popover-demo")) {
+            self.selected_chat = Some("chat-projeto".into());
+            self.active_chat_meetings.insert("chat-projeto".into(), ActiveChatMeeting {
+                started_at: chrono::Utc::now() - chrono::Duration::seconds(145),
+                call_id: Some("demo-chat-huddle".into()),
+                conversation_url: None,
+                conversation_type: Some("huddleGroupCall".into()),
+                expiration_unix_secs: Some((chrono::Utc::now() + chrono::Duration::hours(1)).timestamp()),
+                tenant_id: None,
+                organizer_id: None,
+                reply_chain_message_id: None,
+                participants: vec![
+                    ActiveCallPerson { mri: Some("8:orgid:11111111-1111-1111-1111-111111111111".into()), person_id: Some("11111111-1111-1111-1111-111111111111".into()), display_name: "Ana Paula".into() },
+                    ActiveCallPerson { mri: Some("8:orgid:22222222-2222-2222-2222-222222222222".into()), person_id: Some("22222222-2222-2222-2222-222222222222".into()), display_name: "Mariana Costa".into() },
+                    ActiveCallPerson { mri: None, person_id: None, display_name: "Bruno Lima".into() },
+                    ActiveCallPerson { mri: None, person_id: None, display_name: "Camila Ferreira".into() },
+                    ActiveCallPerson { mri: None, person_id: None, display_name: "Diego Rocha".into() },
+                ],
+                participant_count: 5,
+                recording: false,
+                from_liveness: true,
+                roster_observed: true,
+            });
+            if std::env::args().any(|arg| arg == "--chat-call-popover-demo") {
+                self.call_participants_open = true;
+            }
         }
         if self.demo_mode && std::env::args().any(|arg| arg == "--meeting-start-banner-demo") {
             self.meeting_started_notices.push_back(MeetingStartedNotice {
@@ -7290,37 +7555,6 @@ impl TeamsApp {
             bottom: vertical,
             left: horizontal,
         });
-        let has_older_history = !tail && self.shows_chat_conversation() && self.history_before.is_some();
-        if has_older_history {
-            history = history.push(
-                container(
-                    button(
-                        text(if self.loading_history {
-                            tr("Loading history…")
-                        } else {
-                            tr("Load older messages")
-                        })
-                        .size(12),
-                    )
-                    .on_press_maybe(
-                        (!self.loading_history
-                            && !loading
-                            && self.pending_conversation_search.is_none())
-                            .then_some(AppMessage::LoadOlderMessages),
-                    )
-                    .padding([8, 14])
-                    .style(ui_button(
-                        Tone::Hover,
-                        Tone::Selected,
-                        Tone::Accent,
-                        16.0,
-                    )),
-                )
-                .width(Fill)
-                .center_x(Fill)
-                .padding([0, 12]),
-            );
-        }
         // Estimated spacer heights changed as rows entered/leaved the viewport,
         // creating a layout/scroll feedback loop. Keep real native geometry until
         // virtualization can use measured rows and a stable message anchor.
@@ -8283,16 +8517,21 @@ impl TeamsApp {
     fn detected_live_meeting(&self, chat: &ChatSummary) -> Option<calendar::LiveMeeting> {
         let active = self.active_chat_meetings.get(&chat.id)?;
         let now = chrono::Utc::now();
-        let elapsed = now.signed_duration_since(active.started_at).num_seconds();
-        if !(0..8 * 3600).contains(&elapsed) {
+        if !active.is_live_at(now) {
             return None;
         }
+        let elapsed = now.signed_duration_since(active.started_at).num_seconds().max(0);
         let scheduled = calendar::live_meeting(&self.calendar_events, &chat.id, chrono::Local::now());
         let subject = scheduled.as_ref().map(|meeting| meeting.subject.clone())
             .filter(|subject| !subject.trim().is_empty())
             .unwrap_or_else(|| chat.title.clone());
         let join_url = scheduled.map(|meeting| meeting.join_url).unwrap_or_default();
-        let (participants, participant_count, recording) = self.live_header_people(chat, active);
+        let (people, participant_count, recording) = self.live_header_people_resolved(chat, active);
+        let participants = people
+            .into_iter()
+            .map(|person| person.display_name)
+            .filter(|name| !name.trim().is_empty())
+            .collect();
         Some(calendar::LiveMeeting {
             subject,
             join_url,
@@ -8303,10 +8542,16 @@ impl TeamsApp {
         })
     }
 
-    /// Names in the call, how many are in it, and whether it is being recorded.
-    /// The open call's roster wins over the chat partlist when this thread is that call.
-    fn live_header_people(&self, chat: &ChatSummary, active: &ActiveChatMeeting) -> (Vec<String>, usize, bool) {
+    /// Resolved people in the call (with person IDs for real avatars and presence),
+    /// how many are in it, and whether it is being recorded.
+    /// The open call's roster wins over the observed/partlist roster when this thread is that call.
+    fn live_header_people_resolved(
+        &self,
+        chat: &ChatSummary,
+        active: &ActiveChatMeeting,
+    ) -> (Vec<ActiveCallPerson>, usize, bool) {
         let mut recording = active.recording;
+        let names = self.identity_names();
         if let Some(snapshot) = self.native_call_snapshot.as_ref().filter(|snapshot| {
             snapshot.chat_target.as_ref().is_some_and(|target| target.as_str() == chat.id)
         }) {
@@ -8319,14 +8564,238 @@ impl TeamsApp {
                 .filter(|person| !person.service && !person.is_waiting && !person.label.trim().is_empty())
                 .collect();
             if !faces.is_empty() {
-                let participants = faces.iter().take(8).map(|person| person.label.clone()).collect();
-                return (participants, faces.len(), recording);
+                let people = faces
+                    .iter()
+                    .take(64)
+                    .map(|person| {
+                        let pid = avatars::person_id(&person.participant_id);
+                        let resolved = sender_names::resolve(&person.label, pid.as_deref(), &names);
+                        let display_name = if resolved == sender_names::UNKNOWN {
+                            person.label.clone()
+                        } else {
+                            resolved
+                        };
+                        ActiveCallPerson {
+                            mri: Some(person.participant_id.clone()),
+                            person_id: pid,
+                            display_name,
+                        }
+                    })
+                    .collect();
+                return (people, faces.len(), recording);
             }
         }
-        (active.participants.clone(), active.participant_count, recording)
+        let people: Vec<ActiveCallPerson> = active
+            .participants
+            .iter()
+            .filter_map(|person| {
+                let pid = person
+                    .person_id
+                    .clone()
+                    .or_else(|| person.mri.as_deref().and_then(avatars::person_id));
+                let resolved = sender_names::resolve(&person.display_name, pid.as_deref(), &names);
+                let display_name = if resolved == sender_names::UNKNOWN {
+                    if !person.display_name.trim().is_empty() {
+                        person.display_name.trim().to_owned()
+                    } else if pid.is_some() {
+                        tr("Participant").to_owned()
+                    } else {
+                        return None;
+                    }
+                } else {
+                    resolved
+                };
+                Some(ActiveCallPerson {
+                    mri: person.mri.clone(),
+                    person_id: pid,
+                    display_name,
+                })
+            })
+            .collect();
+        let count = active.participant_count.max(people.len());
+        (people, count, recording)
     }
 
-    fn live_call_status(&self, meeting: &calendar::LiveMeeting) -> Element<'_, AppMessage> {
+    fn resolved_call_participants_for_chat(
+        &self,
+        chat_id: &str,
+        meeting: &calendar::LiveMeeting,
+    ) -> (Vec<ActiveCallPerson>, usize, bool, bool) {
+        let loading = self
+            .call_observer
+            .as_ref()
+            .is_some_and(|obs| {
+                obs.thread_id == chat_id
+                    && obs.snapshot().phase == call_observer::ObserverPhase::Connecting
+            });
+        if let Some(chat) = self.chats.iter().find(|chat| chat.id == chat_id)
+            && let Some(active) = self.active_chat_meetings.get(chat_id)
+        {
+            let (people, count, recording) = self.live_header_people_resolved(chat, active);
+            return (people, count, recording || meeting.recording, loading);
+        }
+        let people = meeting
+            .participants
+            .iter()
+            .filter(|name| !name.trim().is_empty())
+            .map(|name| ActiveCallPerson {
+                mri: None,
+                person_id: None,
+                display_name: name.clone(),
+            })
+            .collect::<Vec<_>>();
+        let count = meeting.participant_count.max(people.len());
+        (people, count, meeting.recording, loading)
+    }
+
+    fn active_call_header_pill(
+        &self,
+        chat_id: &str,
+        meeting: &calendar::LiveMeeting,
+    ) -> Element<'_, AppMessage> {
+        let (people, count, recording, loading) =
+            self.resolved_call_participants_for_chat(chat_id, meeting);
+        // Official Teams rule (module 337216): show up to 3 avatars when <= 3
+        // participants; show 1 avatar + "+N" when > 3 participants.
+        let max_avatars = if count <= 3 { count.min(3) } else { 1 };
+        let shown: Vec<&ActiveCallPerson> = people.iter().take(max_avatars).collect();
+        let extra = count.saturating_sub(shown.len());
+
+        let mut left = row![icon_tint(
+            Icon::AudioWave,
+            16.0,
+            Color::from_rgb(0.49, 0.45, 0.96),
+        )]
+        .spacing(6)
+        .align_y(Alignment::Center);
+
+        if recording {
+            left = left.push(hint(
+                container(space::horizontal())
+                    .width(7.0)
+                    .height(7.0)
+                    .style(|_| iced::widget::container::Style {
+                        background: Some(Background::Color(Color::from_rgb(0.90, 0.16, 0.22))),
+                        border: Border::default().rounded(4.0),
+                        ..Default::default()
+                    }),
+                tr("This meeting is being recorded"),
+            ));
+        }
+
+        if !shown.is_empty() {
+            let mut pile = row![].spacing(-7.0).align_y(Alignment::Center);
+            for person in shown {
+                pile = pile.push(self.person_avatar(
+                    &person.display_name,
+                    person.person_id.as_deref(),
+                    22.0,
+                ));
+            }
+            left = left.push(pile);
+        }
+        if extra > 0 {
+            let label = if extra > 99 {
+                "+99".to_owned()
+            } else {
+                format!("+{extra}")
+            };
+            left = left.push(
+                text(label)
+                    .size(13)
+                    .font(semibold())
+                    .style(ui_text(Tone::Secondary)),
+            );
+        } else if people.is_empty() && loading {
+            left = left.push(
+                text("…")
+                    .size(13)
+                    .font(semibold())
+                    .style(ui_text(Tone::Secondary)),
+            );
+        }
+
+        let in_call = self.native_call.is_some();
+        let roster_button = hint(
+            button(left)
+                .padding([5, 10])
+                .on_press(AppMessage::ToggleCallParticipants)
+                .style(ui_button(Tone::Transparent, Tone::Hover, Tone::Text, 6.0)),
+            tr("View participants"),
+        );
+
+        let popover_people = people.clone();
+        let popover_trigger = composer_popover::view_with_close(
+            roster_button,
+            self.call_participants_open.then(|| {
+                active_call_participants_popover_view(
+                    self,
+                    popover_people,
+                    count,
+                    recording,
+                    loading,
+                )
+            }),
+            true,
+            AppMessage::CloseCallParticipants,
+        );
+
+        let mut inner = row![popover_trigger].spacing(0).align_y(Alignment::Center);
+        if !in_call {
+            let join = if meeting.join_url.is_empty() {
+                AppMessage::OpenChatCall
+            } else {
+                AppMessage::OpenCalendarMeeting(meeting.join_url.clone())
+            };
+            inner = inner
+                .push(
+                    container(space::vertical())
+                        .width(1)
+                        .height(18)
+                        .style(ui_surface(Tone::Border, false, 0.0)),
+                )
+                .push(hint(
+                    button(
+                        text(tr("Join"))
+                            .size(13)
+                            .font(semibold())
+                            .style(ui_text(Tone::Text)),
+                    )
+                    .padding([5, 12])
+                    .on_press(join)
+                    .style(ui_button(Tone::Transparent, Tone::Hover, Tone::Text, 6.0)),
+                    tr("Join call"),
+                ));
+        }
+
+        let pill_body = container(inner)
+            .padding(1)
+            .style(|theme| iced::widget::container::Style {
+                background: Some(Background::Color(tone(theme, Tone::Surface))),
+                border: Border::default().rounded(6.5),
+                ..Default::default()
+            });
+
+        // Purple-to-cyan gradient border matching Microsoft Teams's live chat call pill.
+        container(pill_body)
+            .padding(1.5)
+            .style(|_| {
+                let gradient = iced::gradient::Linear::new(iced::Radians(
+                    std::f32::consts::FRAC_PI_2,
+                ))
+                .add_stop(0.0, Color::from_rgb(0.60, 0.30, 0.96))
+                .add_stop(0.5, Color::from_rgb(0.42, 0.48, 0.98))
+                .add_stop(1.0, Color::from_rgb(0.24, 0.72, 0.96));
+                iced::widget::container::Style {
+                    background: Some(Background::Gradient(iced::Gradient::Linear(gradient))),
+                    border: Border::default().rounded(8.0),
+                    ..Default::default()
+                }
+            })
+            .into()
+    }
+
+    fn live_call_status(&self, chat_id: Option<&str>, meeting: &calendar::LiveMeeting) -> Element<'_, AppMessage> {
         const HEADER: Color = Color { r: 0.20, g: 0.20, b: 0.294, a: 1.0 };
         let mut status = row![].spacing(8).align_y(Alignment::Center);
         if meeting.recording {
@@ -8347,28 +8816,42 @@ impl TeamsApp {
                 .size(13)
                 .color(Color::WHITE),
         );
-        let shown: Vec<&str> = meeting
-            .participants
-            .iter()
-            .map(String::as_str)
-            .filter(|name| !name.trim().is_empty())
-            .take(3)
-            .collect();
-        let extra = meeting.participant_count.saturating_sub(shown.len());
+        let (people, count, recording, loading) = chat_id
+            .map(|id| self.resolved_call_participants_for_chat(id, meeting))
+            .unwrap_or_else(|| {
+                let people = meeting
+                    .participants
+                    .iter()
+                    .filter(|name| !name.trim().is_empty())
+                    .map(|name| ActiveCallPerson {
+                        mri: None,
+                        person_id: None,
+                        display_name: name.clone(),
+                    })
+                    .collect::<Vec<_>>();
+                let count = meeting.participant_count.max(people.len());
+                (people, count, meeting.recording, false)
+            });
+        let shown: Vec<&ActiveCallPerson> = people.iter().take(3).collect();
+        let extra = count.saturating_sub(shown.len());
         if !shown.is_empty() || extra > 0 {
             let mut pile = row![].spacing(-14.0).align_y(Alignment::Center);
-            for name in shown {
+            for person in shown {
                 pile = pile.push(
-                    container(self.person_avatar(name, None, 28.0))
-                        .width(32.0)
-                        .height(32.0)
-                        .center_x(32.0)
-                        .center_y(32.0)
-                        .style(|_| iced::widget::container::Style {
-                            background: Some(Background::Color(HEADER)),
-                            border: Border::default().rounded(16.0),
-                            ..Default::default()
-                        }),
+                    container(self.person_avatar(
+                        &person.display_name,
+                        person.person_id.as_deref(),
+                        28.0,
+                    ))
+                    .width(32.0)
+                    .height(32.0)
+                    .center_x(32.0)
+                    .center_y(32.0)
+                    .style(|_| iced::widget::container::Style {
+                        background: Some(Background::Color(HEADER)),
+                        border: Border::default().rounded(16.0),
+                        ..Default::default()
+                    }),
                 );
             }
             if extra > 0 {
@@ -8390,13 +8873,35 @@ impl TeamsApp {
                         }),
                 );
             }
-            status = status.push(pile);
+            let anchor = hint(
+                button(pile)
+                    .padding([2, 4])
+                    .on_press(AppMessage::ToggleCallParticipants)
+                    .style(ui_button(Tone::Transparent, Tone::Hover, Tone::OnPrimary, 16.0)),
+                tr("View participants"),
+            );
+            let popover_trigger = composer_popover::view_with_close(
+                anchor,
+                self.call_participants_open.then(|| {
+                    active_call_participants_popover_view(
+                        self,
+                        people,
+                        count,
+                        recording,
+                        loading,
+                    )
+                }),
+                true,
+                AppMessage::CloseCallParticipants,
+            );
+            status = status.push(popover_trigger);
         }
         status.into()
     }
 
     fn live_call_header(
         &self,
+        chat_id: Option<&str>,
         meeting: &calendar::LiveMeeting,
         compact: bool,
         group: bool,
@@ -8433,7 +8938,7 @@ impl TeamsApp {
             )
             .push(chat_tab)
             .push(space::horizontal())
-            .push(self.live_call_status(meeting));
+            .push(self.live_call_status(chat_id, meeting));
         if self.native_call.is_none() {
             let join = if meeting.join_url.is_empty() {
                 AppMessage::OpenChatCall
@@ -8751,8 +9256,26 @@ impl TeamsApp {
         if !compact && self.section == Section::Teams {
             title_block = title_block.push(text(subtitle).size(12).style(ui_text(Tone::Secondary)));
         }
+        let meeting_chat = group_chat && selected_chat.is_some_and(|chat| {
+            self.avatars.group_info(&chat.id).is_some_and(|info| info.meeting)
+                || chat.group_avatar.meeting
+                || chat.id.contains("meeting_")
+        });
+        let scheduled_live_bar = live_meeting.as_ref().is_some_and(|meeting| {
+            meeting_chat
+                || !meeting.join_url.is_empty()
+                || selected_chat
+                    .and_then(|chat| self.active_chat_meetings.get(&chat.id))
+                    .and_then(|active| active.conversation_type.as_deref())
+                    .is_some_and(|kind| kind.eq_ignore_ascii_case("scheduledMeeting"))
+        });
         let can_call = self.shows_chat_conversation() && self.native_call.is_none();
-        let call_control = if group_chat {
+        let call_control = if let (Some(chat), Some(meeting)) = (
+            selected_chat.filter(|_| !scheduled_live_bar),
+            live_meeting.as_ref(),
+        ) {
+            self.active_call_header_pill(&chat.id, meeting)
+        } else if group_chat {
             hint(
                 button(if width < 520.0 {
                     icon_tone(Icon::Camera,Tone::Secondary,18.0)
@@ -8839,13 +9362,13 @@ impl TeamsApp {
                 identity = identity.push(toolbar_icon(Icon::More));
             }
         }
-        let meeting_chat = group_chat && selected_chat.is_some_and(|chat| {
-            self.avatars.group_info(&chat.id).is_some_and(|info| info.meeting)
-                || chat.group_avatar.meeting
-                || chat.id.contains("meeting_")
-        });
-        let header: Element<'_, AppMessage> = if let Some(meeting) = live_meeting {
-            self.live_call_header(&meeting, compact, selected_chat.is_some_and(|chat| chat.is_group))
+        let header: Element<'_, AppMessage> = if let Some(meeting) = live_meeting.filter(|_| scheduled_live_bar) {
+            self.live_call_header(
+                selected_chat.map(|chat| chat.id.as_str()),
+                &meeting,
+                compact,
+                selected_chat.is_some_and(|chat| chat.is_group),
+            )
         } else if meeting_chat {
             self.recurring_meeting_header(title, compact, split_tabs)
         } else {
@@ -8959,14 +9482,20 @@ impl TeamsApp {
             })
             .unwrap_or_default();
         let has_pictures = !visible_pictures.is_empty();
-        let has_document = current_draft_key
+        let document_count = current_draft_key
             .as_ref()
-            .is_some_and(|key| self.document_drafts.contains_key(key));
+            .and_then(|key| self.document_drafts.get(key))
+            .map_or(0, |draft| draft.files.len());
+        let has_document = document_count > 0;
         let preparing_document = self
             .pending_document_stage
             .as_ref()
             .is_some_and(|stage| {
                 current_draft_key.as_deref() == Some(stage.draft_key.as_str())
+            })
+            || self.document_stage_queue.iter().any(|stage| {
+                stage.epoch == self.session_epoch
+                    && current_draft_key.as_deref() == Some(stage.draft_key.as_str())
             });
         let preparing_clipboard = self.clipboard_reading
             && self.clipboard_paste_target.as_ref().is_some_and(|target| {
@@ -9021,7 +9550,7 @@ impl TeamsApp {
         let extra_height = if has_pictures {
             230.0
         } else if has_document || preparing_document {
-            72.0
+            (72.0 + document_count.saturating_sub(1).min(3) as f32 * 34.0).min(180.0)
         } else {
             0.0
         };
@@ -9261,10 +9790,23 @@ impl TeamsApp {
             .as_ref()
             .filter(|stage| current_draft_key.as_deref() == Some(stage.draft_key.as_str()))
         {
+            let queued_here = self
+                .document_stage_queue
+                .iter()
+                .filter(|pending| {
+                    pending.epoch == self.session_epoch
+                        && current_draft_key.as_deref() == Some(pending.draft_key.as_str())
+                })
+                .count();
+            let checking_label = if queued_here > 0 {
+                format!("{} (+{queued_here})", tr("Checking permissions…"))
+            } else {
+                tr("Checking permissions…").to_owned()
+            };
             compose = compose.push(composer_file_chip(
                 &stage.name,
                 row![
-                    text(tr("Checking permissions…"))
+                    text(checking_label)
                         .size(12)
                         .style(ui_text(Tone::Text))
                         .width(Fill),
@@ -9275,15 +9817,20 @@ impl TeamsApp {
                 None,
             ));
         }
-        if let Some((key, file)) = self
+        if let Some((key, draft)) = self
             .draft_key()
-            .and_then(|key| self.document_drafts.get(&key).map(|file| (key, file)))
+            .and_then(|key| {
+                self.document_drafts
+                    .get(&key)
+                    .filter(|draft| !draft.files.is_empty())
+                    .map(|draft| (key, draft))
+            })
         {
             let upload = self
                 .document_upload
                 .as_ref()
                 .filter(|upload| upload.draft_key == key && upload.epoch == self.session_epoch);
-            let (body, dismiss): (Element<'_, AppMessage>, Option<AppMessage>) = if let Some(upload) = upload {
+            let status_body: Element<'_, AppMessage> = if let Some(upload) = upload {
                 let percent = if upload.total == 0 {
                     100
                 } else {
@@ -9294,37 +9841,109 @@ impl TeamsApp {
                 } else {
                     (upload.sent as f32 / upload.total as f32).clamp(0.0, 1.0)
                 };
-                (
-                    column![
-                        text(format!(
-                            "Sending · {percent}% · {} / {} KB",
-                            upload.sent / 1024,
-                            upload.total / 1024
-                        ))
-                        .size(12)
-                        .style(ui_text(Tone::Text)),
-                        progress_bar(0.0..=1.0, ratio)
-                            .girth(5)
-                            .style(|theme| iced::widget::progress_bar::Style {
-                                background: Background::Color(tone(theme, Tone::Border)),
-                                bar: Background::Color(tone(theme, Tone::Accent)),
-                                border: Border::default().rounded(3.0),
-                            }),
-                    ]
-                    .spacing(6)
-                    .into(),
-                    (!upload.cancel_requested).then_some(AppMessage::CancelDocumentUpload),
-                )
+                column![
+                    text(format!(
+                        "Sending · {percent}% · {} / {} KB",
+                        upload.sent / 1024,
+                        upload.total / 1024
+                    ))
+                    .size(12)
+                    .style(ui_text(Tone::Text)),
+                    progress_bar(0.0..=1.0, ratio)
+                        .girth(5)
+                        .style(|theme| iced::widget::progress_bar::Style {
+                            background: Background::Color(tone(theme, Tone::Border)),
+                            bar: Background::Color(tone(theme, Tone::Accent)),
+                            border: Border::default().rounded(3.0),
+                        }),
+                ]
+                .spacing(6)
+                .into()
+            } else if draft.files.len() == 1 {
+                text(tr("The file will be sent when you select Send."))
+                    .size(12)
+                    .style(ui_text(Tone::Muted))
+                    .into()
             } else {
-                (
-                    text(tr("The file will be sent when you select Send."))
-                        .size(12)
-                        .style(ui_text(Tone::Muted))
-                        .into(),
-                    Some(AppMessage::RemoveDocumentAttachment),
-                )
+                text(i18n::format(
+                    "{count} files will be sent when you select Send.",
+                    &[("count", &draft.files.len())],
+                ))
+                .size(12)
+                .style(ui_text(Tone::Muted))
+                .into()
             };
-            compose = compose.push(composer_file_chip(&file.name, body, dismiss));
+            if draft.files.len() == 1 {
+                let file = &draft.files[0];
+                let dismiss = if let Some(upload) = upload {
+                    (!upload.cancel_requested).then_some(AppMessage::CancelDocumentUpload)
+                } else {
+                    Some(AppMessage::RemoveDocumentAttachment(file.id))
+                };
+                compose = compose.push(composer_file_chip(&file.name, status_body, dismiss));
+            } else {
+                let mut rows = column![].spacing(4);
+                for file in &draft.files {
+                    let close = button(text("×").size(16))
+                        .padding([1, 6])
+                        .on_press_maybe(
+                            upload
+                                .is_none()
+                                .then_some(AppMessage::RemoveDocumentAttachment(file.id)),
+                        )
+                        .style(ui_button(Tone::Transparent, Tone::Hover, Tone::Secondary, 6.0));
+                    rows = rows.push(
+                        row![
+                            file_kind_mark(&file.name),
+                            text(file.name.clone())
+                                .size(13)
+                                .font(semibold())
+                                .style(ui_text(Tone::Text))
+                                .width(Fill),
+                            text(format_attachment_size(file.size))
+                                .size(11)
+                                .style(ui_text(Tone::Muted)),
+                            close,
+                        ]
+                        .spacing(8)
+                        .align_y(Alignment::Center),
+                    );
+                }
+                let list_element: Element<'_, AppMessage> = if draft.files.len() > 3 {
+                    scrollable(rows).height(iced::Length::Fixed(108.0)).into()
+                } else {
+                    rows.into()
+                };
+                let footer: Element<'_, AppMessage> = if let Some(upload) = upload {
+                    let cancel = button(text("×").size(18))
+                        .padding([2, 6])
+                        .on_press_maybe(
+                            (!upload.cancel_requested).then_some(AppMessage::CancelDocumentUpload),
+                        )
+                        .style(ui_button(Tone::Transparent, Tone::Hover, Tone::Secondary, 6.0));
+                    row![container(status_body).width(Fill), cancel]
+                        .spacing(8)
+                        .align_y(Alignment::Center)
+                        .into()
+                } else {
+                    status_body
+                };
+                compose = compose.push(
+                    container(
+                        column![
+                            list_element,
+                            container(footer)
+                                .width(Fill)
+                                .padding([6, 10])
+                                .style(ui_surface(Tone::Canvas, false, 6.0)),
+                        ]
+                        .spacing(8),
+                    )
+                    .padding(8)
+                    .width(Fill)
+                    .style(ui_surface(Tone::Surface, true, 8.0)),
+                );
+            }
         }
         if preparing_image {
             let label = if queued_send_on_paste {
@@ -9522,7 +10141,9 @@ impl TeamsApp {
 
         let composer=composer_popover::view_with_close(composer,mention_composer::view(self),false,AppMessage::CloseMentions);
         let mut content = column![header, divider()].spacing(0);
-        if self.section == Section::Teams && self.loading_channel_history {
+        if (self.section == Section::Teams && self.loading_channel_history)
+            || (self.shows_chat_conversation() && self.loading_history)
+        {
             content = content.push(
                 container(
                     text(tr("Loading older messages…"))
@@ -10539,6 +11160,240 @@ fn native_call_watch(state:&TeamsApp)->Task<AppMessage>{
     Task::perform(async move{let _=receiver.changed().await;},move |_|AppMessage::NativeCallPulse(epoch,key.clone()))
 }
 
+fn call_observer_watch(state: &TeamsApp) -> Task<AppMessage> {
+    let Some(observer) = state.call_observer.as_ref() else {
+        return Task::none();
+    };
+    let mut receiver = observer.watch();
+    let epoch = state.session_epoch;
+    let generation = observer.generation;
+    Task::perform(
+        async move {
+            let _ = receiver.changed().await;
+        },
+        move |_| AppMessage::CallObserverPulse(epoch, generation),
+    )
+}
+
+fn stop_call_observer(state: &mut TeamsApp) {
+    if let Some(observer) = state.call_observer.take() {
+        observer.stop();
+    }
+}
+
+fn sync_chat_call_observer(state: &mut TeamsApp) -> Task<AppMessage> {
+    if state.demo_mode {
+        return Task::none();
+    }
+    let now = chrono::Utc::now();
+    let selected_chat = if state.shows_chat_conversation() {
+        state.selected_chat.as_deref()
+    } else {
+        None
+    };
+    let active_chat_id = selected_chat.and_then(|chat_id| {
+        let has_active = state
+            .active_chat_meetings
+            .get(chat_id)
+            .is_some_and(|meeting| meeting.is_live_at(now));
+        has_active.then_some(chat_id.to_owned())
+    });
+    if active_chat_id.is_none() {
+        stop_call_observer(state);
+        state.call_participants_open = false;
+        return Task::none();
+    }
+    let chat_id = active_chat_id.unwrap();
+    let in_this_call = state.native_call.is_some()
+        && state
+            .native_call_snapshot
+            .as_ref()
+            .and_then(|snap| snap.chat_target.as_ref())
+            .is_some_and(|target| target.as_str() == chat_id);
+    if in_this_call {
+        stop_call_observer(state);
+        return Task::none();
+    }
+    let Some((
+        target_call_id,
+        conversation_url,
+        tenant_id,
+        organizer_id,
+        reply_chain_message_id,
+    )) = state.active_chat_meetings.get(&chat_id).map(|active| {
+        (
+            active.call_id.clone(),
+            active.conversation_url.clone(),
+            active.tenant_id.clone(),
+            active.organizer_id.clone(),
+            active.reply_chain_message_id.clone(),
+        )
+    }) else {
+        stop_call_observer(state);
+        return Task::none();
+    };
+    if let Some(observer) = state.call_observer.as_ref() {
+        if observer.thread_id == chat_id && observer.call_id == target_call_id {
+            return Task::none();
+        }
+        stop_call_observer(state);
+    }
+    if let Some((failed_thread, failed_call, at)) = state.call_observer_failed.as_ref()
+        && failed_thread == &chat_id
+        && failed_call == &target_call_id
+        && at.elapsed() < Duration::from_secs(30)
+    {
+        return Task::none();
+    }
+    let Some(session) = state.session.clone() else {
+        return Task::none();
+    };
+    if state.call_hub.context().is_none() || state.user_id.is_empty() {
+        return Task::none();
+    }
+    let is_meeting = state
+        .chats
+        .iter()
+        .find(|chat| chat.id == chat_id)
+        .is_some_and(|chat| {
+            chat.group_avatar.meeting
+                || chat.id.contains("meeting_")
+                || state
+                    .avatars
+                    .group_info(&chat.id)
+                    .is_some_and(|info| info.meeting)
+        });
+    let target = call_observer::ObserveTarget {
+        thread_id: chat_id.clone(),
+        call_id: target_call_id.clone(),
+        conversation_url,
+        is_meeting,
+        tenant_id,
+        organizer_id,
+        reply_chain_message_id,
+    };
+    state.call_observer_generation = state.call_observer_generation.wrapping_add(1);
+    let generation = state.call_observer_generation;
+    match call_observer::Client::start(
+        session,
+        state.call_hub.clone(),
+        generation,
+        target,
+        &state.user_id,
+        &state.user_name,
+    ) {
+        Ok(client) => {
+            state.call_observer = Some(client);
+            call_observer_watch(state)
+        }
+        Err(_) => {
+            state.call_observer_failed = Some((chat_id, target_call_id, Instant::now()));
+            Task::none()
+        }
+    }
+}
+
+fn apply_liveness_active_call(
+    state: &mut TeamsApp,
+    conversation_id: &str,
+    info: ost::api::ActiveCallInfo,
+    now: chrono::DateTime<chrono::Utc>,
+) {
+    if now.timestamp() >= info.expiration_unix_secs {
+        state.active_chat_meetings.remove(conversation_id);
+        return;
+    }
+    match state.active_chat_meetings.entry(conversation_id.to_owned()) {
+        std::collections::hash_map::Entry::Occupied(mut entry) => {
+            let meeting = entry.get_mut();
+            let same_call = meeting
+                .call_id
+                .as_deref()
+                .is_none_or(|existing| existing == info.call_id);
+            meeting.call_id = Some(info.call_id);
+            meeting.conversation_url = Some(info.conversation_url);
+            meeting.conversation_type = info.conversation_type;
+            meeting.expiration_unix_secs = Some(info.expiration_unix_secs);
+            if info.tenant_id.is_some() {
+                meeting.tenant_id = info.tenant_id;
+            }
+            if info.organizer_id.is_some() {
+                meeting.organizer_id = info.organizer_id;
+            }
+            if info.reply_chain_message_id.is_some() {
+                meeting.reply_chain_message_id = info.reply_chain_message_id;
+            }
+            meeting.from_liveness = true;
+            if !same_call {
+                meeting.started_at = now;
+                meeting.participants.clear();
+                meeting.participant_count = 0;
+                meeting.recording = false;
+                meeting.roster_observed = false;
+            }
+            if meeting.participants.is_empty()
+                && let Some(mri) = info.initiator_mri
+            {
+                let person_id = avatars::person_id(&mri);
+                meeting.participants.push(ActiveCallPerson {
+                    mri: Some(mri),
+                    person_id,
+                    display_name: String::new(),
+                });
+                meeting.participant_count = meeting.participant_count.max(1);
+            }
+        }
+        std::collections::hash_map::Entry::Vacant(entry) => {
+            let mut participants = Vec::new();
+            if let Some(mri) = info.initiator_mri {
+                let person_id = avatars::person_id(&mri);
+                participants.push(ActiveCallPerson {
+                    mri: Some(mri),
+                    person_id,
+                    display_name: String::new(),
+                });
+            }
+            let participant_count = participants.len();
+            entry.insert(ActiveChatMeeting {
+                started_at: now,
+                call_id: Some(info.call_id),
+                conversation_url: Some(info.conversation_url),
+                conversation_type: info.conversation_type,
+                expiration_unix_secs: Some(info.expiration_unix_secs),
+                tenant_id: info.tenant_id,
+                organizer_id: info.organizer_id,
+                reply_chain_message_id: info.reply_chain_message_id,
+                participants,
+                participant_count,
+                recording: false,
+                from_liveness: true,
+                roster_observed: false,
+            });
+        }
+    }
+}
+
+fn sync_active_calls_from_chats(state: &mut TeamsApp) {
+    let now = chrono::Utc::now();
+    let updates: Vec<(String, Option<ost::api::ActiveCallInfo>, bool)> = state
+        .chats
+        .iter()
+        .map(|chat| (chat.id.clone(), chat.active_call.clone(), chat.has_thread_properties))
+        .collect();
+    for (chat_id, active_call, has_props) in updates {
+        if let Some(info) = active_call {
+            apply_liveness_active_call(state, &chat_id, info, now);
+        } else if has_props {
+            let should_remove = state.active_chat_meetings.get(&chat_id).is_some_and(|meeting| {
+                meeting.from_liveness || !meeting.is_live_at(now)
+            });
+            if should_remove {
+                state.active_chat_meetings.remove(&chat_id);
+            }
+        }
+    }
+}
+
 /// Keep meeting drafts separate from the main conversation composer and only
 /// restore them after the account-scoped store is ready.
 fn restore_meeting_chat_draft(state: &mut TeamsApp) {
@@ -11552,23 +12407,53 @@ fn note_active_chat_meeting(state: &mut TeamsApp, signal: &chat_state::MeetingSt
         let age = now.signed_duration_since(started_at).num_seconds();
         if !(-60..=180).contains(&age) { return; }
     }
+    let parsed_people: Vec<ActiveCallPerson> = if !signal.participant_details.is_empty() {
+        signal
+            .participant_details
+            .iter()
+            .map(|entry| ActiveCallPerson {
+                person_id: entry.mri.as_deref().and_then(avatars::person_id),
+                mri: entry.mri.clone(),
+                display_name: entry.name.clone(),
+            })
+            .collect()
+    } else {
+        signal
+            .participants
+            .iter()
+            .map(|name| ActiveCallPerson {
+                mri: None,
+                person_id: None,
+                display_name: name.clone(),
+            })
+            .collect()
+    };
     match state.active_chat_meetings.entry(signal.conversation_id.clone()) {
         std::collections::hash_map::Entry::Occupied(mut entry) => {
-            if signal.participant_count > 0 {
-                let meeting = entry.get_mut();
-                meeting.participants.clone_from(&signal.participants);
+            let meeting = entry.get_mut();
+            if signal.participant_count > 0 && !meeting.roster_observed {
+                meeting.participants = parsed_people;
                 meeting.participant_count = signal.participant_count;
             }
             if signal.recording {
-                entry.get_mut().recording = true;
+                meeting.recording = true;
             }
         }
         std::collections::hash_map::Entry::Vacant(entry) => {
             entry.insert(ActiveChatMeeting {
                 started_at,
-                participants: signal.participants.clone(),
+                call_id: None,
+                conversation_url: None,
+                conversation_type: None,
+                expiration_unix_secs: None,
+                tenant_id: None,
+                organizer_id: None,
+                reply_chain_message_id: None,
+                participants: parsed_people,
                 participant_count: signal.participant_count,
                 recording: signal.recording,
+                from_liveness: false,
+                roster_observed: false,
             });
         }
     }
@@ -11671,6 +12556,14 @@ fn apply_trouter_event(state: &mut TeamsApp, event: ost::event_hub::TrouterEvent
                 return;
             }
             let now = chrono::Utc::now();
+            for liveness in chat_state::chat_liveness_signals(&event.payload_json, now.timestamp()) {
+                match liveness.active_call {
+                    Some(info) => apply_liveness_active_call(state, &liveness.conversation_id, info, now),
+                    None => {
+                        state.active_chat_meetings.remove(&liveness.conversation_id);
+                    }
+                }
+            }
             for thread in chat_state::meeting_ended_threads(&event.payload_json) {
                 state.active_chat_meetings.remove(&thread);
             }
@@ -12293,10 +13186,11 @@ fn update_impl(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
     } else {
         state.avatar_tasks()
     };
+    let observer_task = sync_chat_call_observer(state);
     if state.chat_render_revision != painted_revision {
         state.commit_visible_history();
     }
-    Task::batch([task, avatar_tasks, flush_drafts, save_drafts])
+    Task::batch([task, avatar_tasks, flush_drafts, save_drafts, observer_task])
 }
 
 fn sync_composer_mentions(state:&mut TeamsApp)->Task<AppMessage> {
@@ -13659,11 +14553,7 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
                         index,
                         viewport,
                         if viewport.compact { 12.0 } else { 20.0 },
-                        if state.history_before.is_some() {
-                            48.0
-                        } else {
-                            0.0
-                        },
+                        0.0,
                     )
                 })
             } else {
@@ -13916,8 +14806,23 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
             }
             state.image_file_picker_open = true;
             let epoch = state.session_epoch;
+            if let Some(win_id) = state.main_window {
+                iced::window::run(win_id, extract_portal_parent)
+                    .map(move |parent| AppMessage::OpenAttachmentPickerWithParent(epoch, key.clone(), parent))
+            } else {
+                Task::perform(
+                    background::run(move || images::choose_attachment_paths(None)),
+                    move |result| AppMessage::AttachmentFileSelected(epoch, key, result),
+                )
+            }
+        }
+        AppMessage::OpenAttachmentPickerWithParent(epoch, key, parent) => {
+            if epoch != state.session_epoch {
+                state.image_file_picker_open = false;
+                return Task::none();
+            }
             Task::perform(
-                background::run(move || images::choose_attachment_path()),
+                background::run(move || images::choose_attachment_paths(parent)),
                 move |result| AppMessage::AttachmentFileSelected(epoch, key, result),
             )
         }
@@ -13927,11 +14832,19 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
                 return Task::none();
             }
             match result {
-                Ok(Some(path)) if images::is_raster_attachment(&path) => {
-                    state.queue_image_files(key, vec![path])
+                Ok(paths) => state.attach_paths(key, paths),
+                Err(error) => {
+                    state.status = error;
+                    Task::none()
                 }
-                Ok(Some(path)) => state.stage_document_file(key, path),
-                Ok(None) => Task::none(),
+            }
+        }
+        AppMessage::PortalFilesDropped(epoch, key, result) => {
+            if epoch != state.session_epoch {
+                return Task::none();
+            }
+            match result {
+                Ok(paths) => state.attach_paths(key, paths),
                 Err(error) => {
                     state.status = error;
                     Task::none()
@@ -13956,11 +14869,14 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
             let Some(key) = state.draft_key() else {
                 return Task::none();
             };
-            if images::is_raster_attachment(&path) {
-                state.queue_image_files(key, vec![path])
-            } else {
-                state.stage_document_file(key, path)
+            if let Some(transfer_key) = images::parse_portal_file_transfer_key(&path) {
+                let epoch = state.session_epoch;
+                return Task::perform(
+                    background::run(move || images::retrieve_portal_file_transfer(&transfer_key)),
+                    move |result| AppMessage::PortalFilesDropped(epoch, key, result),
+                );
             }
+            state.attach_paths(key, vec![path])
         }
         AppMessage::ImageFileStaged(epoch, key, result) => {
             state.image_import_active_for = None;
@@ -14007,18 +14923,32 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
             };
             match result {
                 Ok(fingerprint) if fingerprint.size == pending.size => {
-                    state.document_drafts.insert(
-                        key,
-                        DocumentDraft {
-                            path: pending.path,
-                            name: pending.name,
-                            size: pending.size,
-                            sha256: fingerprint.sha256,
+                    state.document_attachment_sequence =
+                        state.document_attachment_sequence.wrapping_add(1);
+                    let attachment = DocumentAttachment {
+                        id: state.document_attachment_sequence,
+                        path: pending.path,
+                        name: pending.name,
+                        size: pending.size,
+                        sha256: fingerprint.sha256,
+                    };
+                    let entry = state
+                        .document_drafts
+                        .entry(key.clone())
+                        .or_insert_with(|| DocumentDraft {
+                            files: Vec::new(),
                             client_message_id: new_client_message_id(),
                             publication_attempted: false,
-                        },
-                    );
-                    state.status.clear();
+                        });
+                    entry.files.push(attachment);
+                    entry.client_message_id = new_client_message_id();
+                    entry.publication_attempted = false;
+                    let more_for_key = state.document_stage_queue.iter().any(|queued| {
+                        queued.epoch == state.session_epoch && queued.draft_key == key
+                    });
+                    if !more_for_key && state.status == tr("Preparing attachment…") {
+                        state.status.clear();
+                    }
                 }
                 Ok(_) => {
                     state.status =
@@ -14027,7 +14957,7 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
                 }
                 Err(error) => state.status = error,
             }
-            Task::none()
+            state.start_next_document_stage()
         }
         AppMessage::FileDragState(id, hovered) => {
             if state.main_window.is_some() && state.main_window != Some(id) {
@@ -14151,7 +15081,7 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
             }
             Task::none()
         }
-        AppMessage::RemoveDocumentAttachment => {
+        AppMessage::RemoveDocumentAttachment(file_id) => {
             let Some(key) = state.draft_key() else {
                 return Task::none();
             };
@@ -14162,7 +15092,20 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
             {
                 return Task::none();
             }
-            state.document_drafts.remove(&key);
+            let remove_entry = if let Some(draft) = state.document_drafts.get_mut(&key) {
+                let before = draft.files.len();
+                draft.files.retain(|file| file.id != file_id);
+                if draft.files.len() != before {
+                    draft.client_message_id = new_client_message_id();
+                    draft.publication_attempted = false;
+                }
+                draft.files.is_empty()
+            } else {
+                false
+            };
+            if remove_entry {
+                state.document_drafts.remove(&key);
+            }
             state.status.clear();
             Task::none()
         }
@@ -14233,9 +15176,19 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
                         .find(|chat| key == format!("chat:{}", chat.id))
                     {
                         let preview_text = if !message.body.trim().is_empty() {
-                            message.body.as_str()
+                            message.body.clone()
+                        } else if message.files.len() > 1 {
+                            format!(
+                                "{} (+{})",
+                                message.files[0].name,
+                                message.files.len() - 1
+                            )
                         } else {
-                            message.files.first().map_or("[Arquivo]", |file| file.name.as_str())
+                            message
+                                .files
+                                .first()
+                                .map_or("[Arquivo]", |file| file.name.as_str())
+                                .to_owned()
                         };
                         chat.preview = format!("You: {preview_text}");
                     }
@@ -15086,6 +16039,8 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
             if state.active_history_id() != Some(viewport.chat_id.as_str()) {
                 return Task::none();
             }
+            let was_following_tail = state.follow_tail;
+            let previous_offset_y = state.history_viewport.as_ref().map(|viewport| viewport.offset_y);
             let reached_bottom = viewport.at_bottom && !state.follow_tail;
             state.follow_tail = viewport.at_bottom;
             if reached_bottom && state.window_focused && state.shows_chat_conversation() && !state.settings_open {
@@ -15103,6 +16058,11 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
                 .pending_history_anchor
                 .take()
                 .and_then(|anchor| history_anchor_target(&anchor, &viewport));
+            // Restoring the anchor after a prepend moves the viewport off the
+            // top. Starting another page in that same event would walk the
+            // whole history while the reader is still on the previous one.
+            let load_older = target.is_none()
+                && history_should_load_older(was_following_tail, previous_offset_y, &viewport);
             let at_bottom = viewport.at_bottom;
             let chat_id = viewport.chat_id.clone();
             state.history_viewport = Some(viewport);
@@ -15118,6 +16078,16 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
             }
             if at_bottom {
                 tasks.push(mark_chat_read_task(state, &chat_id));
+            }
+            if load_older
+                && state.shows_chat_conversation()
+                && state.history_before.is_some()
+                && !state.loading_messages
+                && state.pending_conversation_search.is_none()
+                && state.pending_reply_origin_navigation.is_none()
+                && state.pending_global_message_jump.is_none()
+            {
+                tasks.push(load_older_chat_messages_task(state));
             }
             Task::batch(tasks)
         }
@@ -15392,6 +16362,7 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
                         loaded.chats,
                         state.selected_chat.as_deref(),
                     );
+                    sync_active_calls_from_chats(state);
                     state.sync_failures = 0;
                     if state.shows_chat_conversation()
                         && let Some(selected_id) = state.selected_chat.clone()
@@ -17111,6 +18082,9 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
             if state.image_viewer.is_some() {
                 return update_inner(state, AppMessage::CloseImageViewer);
             }
+            if state.call_participants_open {
+                return update_inner(state, AppMessage::CloseCallParticipants);
+            }
             if state.main_window == Some(id)
                 && state.call_window.is_none()
                 && state.call_stage_visible
@@ -17847,21 +18821,37 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
                 state.status = tr("Could not identify the contact for this call.").into();
                 return Task::none();
             }
+            let active_call_url = state
+                .active_chat_meetings
+                .get(&chat.id)
+                .filter(|meeting| meeting.is_live_at(chrono::Utc::now()))
+                .and_then(|meeting| meeting.conversation_url.clone());
             let target = if chat.is_group {
                 state.calendar_events.iter().find_map(|event| {
                     let url = event.join_url.as_deref()?;
                     calendar::join_thread_id(url).is_some_and(|thread| thread.eq_ignore_ascii_case(&chat.id)).then(|| {
                         meeting::JoinLink::parse(url).ok()
                     }).flatten()
-                }).or_else(|| meeting::JoinLink::group_meetup(&chat.id).ok())
+                })
+                .or_else(|| {
+                    active_call_url
+                        .as_deref()
+                        .and_then(|url| meeting::JoinLink::active_chat_call(&chat.id, url).ok())
+                })
+                .or_else(|| meeting::JoinLink::group_meetup(&chat.id).ok())
             } else {
-                meeting::JoinLink::chat(&chat.id, peer).ok()
+                active_call_url
+                    .as_deref()
+                    .and_then(|url| meeting::JoinLink::active_chat_call(&chat.id, url).ok())
+                    .or_else(|| meeting::JoinLink::chat(&chat.id, peer).ok())
             };
             let Some(target) = target else {
                 state.status = tr("This chat does not have a supported call target.").into();
                 return Task::none();
             };
             let subject = chat.title.clone();
+            state.call_participants_open = false;
+            stop_call_observer(state);
             let task = open_meeting_entry(state, target.browser_url().to_owned(), subject);
             let join = state.prejoin.as_mut().unwrap();
             join.chat_target = Some(target);
@@ -17870,6 +18860,8 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
         }
         AppMessage::JoinNativeMeeting => {
             live_trace::record("call_join_click",0,0,0);
+            state.call_participants_open = false;
+            stop_call_observer(state);
             let Some(join)=state.prejoin.as_mut()else{return Task::none();};
             if state.native_call.is_some(){join.error=Some(native_call::Fault::Busy.message().into());return Task::none();}
             if state.demo_mode {join.error=Some(tr("The preview uses simulated calls and audio.").into());return Task::none();}
@@ -18268,6 +19260,8 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
             state.person_card = None;
             state.group_details_open = false;
             state.group_people_open = false;
+            state.call_participants_open = false;
+            stop_call_observer(state);
             state.group_details_chat_id = None;
             state.group_members_dirty = false;
             state.group_leave_confirmation = false;
@@ -19271,6 +20265,7 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
             )
         }
         AppMessage::OpenGroupPeople => {
+            state.call_participants_open = false;
             if state.group_people_open {
                 return update_inner(state, AppMessage::CloseGroupPeople);
             }
@@ -19284,6 +20279,76 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
                 return update_inner(state, AppMessage::CloseNewConversation);
             }
             Task::none()
+        }
+        AppMessage::ToggleCallParticipants => {
+            if state.call_participants_open {
+                state.call_participants_open = false;
+            } else {
+                state.group_people_open = false;
+                state.group_details_open = false;
+                state.call_participants_open = true;
+            }
+            Task::none()
+        }
+        AppMessage::CloseCallParticipants => {
+            state.call_participants_open = false;
+            Task::none()
+        }
+        AppMessage::CallObserverPulse(epoch, generation) => {
+            if epoch != state.session_epoch {
+                return Task::none();
+            }
+            let Some(observer) = state.call_observer.as_ref() else {
+                return Task::none();
+            };
+            if observer.generation != generation {
+                return Task::none();
+            }
+            let snapshot = observer.snapshot();
+            match snapshot.phase {
+                call_observer::ObserverPhase::Connecting => call_observer_watch(state),
+                call_observer::ObserverPhase::Active => {
+                    if let Some(meeting) = state.active_chat_meetings.get_mut(&snapshot.thread_id) {
+                        meeting.participants = snapshot
+                            .participants
+                            .into_iter()
+                            .map(|person| ActiveCallPerson {
+                                mri: Some(person.mri),
+                                person_id: person.person_id,
+                                display_name: person.display_name,
+                            })
+                            .collect();
+                        meeting.participant_count = meeting.participants.len();
+                        meeting.roster_observed = true;
+                        if snapshot.recording {
+                            meeting.recording = true;
+                        }
+                    }
+                    Task::batch([call_observer_watch(state), state.avatar_tasks()])
+                }
+                call_observer::ObserverPhase::Ended => {
+                    let remove = state
+                        .active_chat_meetings
+                        .get(&snapshot.thread_id)
+                        .is_some_and(|meeting| {
+                            snapshot.call_id.is_none() || meeting.call_id == snapshot.call_id
+                        });
+                    if remove {
+                        state.active_chat_meetings.remove(&snapshot.thread_id);
+                    }
+                    if state.selected_chat.as_deref() == Some(snapshot.thread_id.as_str()) {
+                        state.call_participants_open = false;
+                    }
+                    stop_call_observer(state);
+                    Task::none()
+                }
+                call_observer::ObserverPhase::Failed => {
+                    state.call_observer_failed =
+                        Some((snapshot.thread_id, snapshot.call_id, Instant::now()));
+                    stop_call_observer(state);
+                    Task::none()
+                }
+            }
         }
         AppMessage::GroupMembersLoaded(epoch, sequence, chat_id, result) => {
             if epoch != state.session_epoch
@@ -19790,6 +20855,7 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
             state.image_drafts.clear();
             state.document_drafts.clear();
             state.pending_document_stage = None;
+            state.document_stage_queue.clear();
             state.image_attempts.clear();
             state.pending_image_send = None;
             state.sending_message = false;
@@ -19903,6 +20969,7 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
             state.user_email = loaded.user_email;
             state.company_name = loaded.company_name;
             state.chats = graph::reconcile_chat_directory(&[], loaded.chats, None);
+            sync_active_calls_from_chats(state);
             state.selected_chat = state
                 .chats
                 .iter()
@@ -20911,6 +21978,10 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
                 .as_ref()
                 .is_some_and(|pending| {
                     state.draft_key().as_deref() == Some(pending.draft_key.as_str())
+                })
+                || state.document_stage_queue.iter().any(|pending| {
+                    pending.epoch == state.session_epoch
+                        && state.draft_key().as_deref() == Some(pending.draft_key.as_str())
                 });
             let current_key = state.draft_key();
             let waiting_clipboard_for_current = state.clipboard_reading
@@ -20944,7 +22015,8 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
             let content = state.draft.clone();
             let has_document = state
                 .draft_key()
-                .is_some_and(|key| state.document_drafts.contains_key(&key));
+                .and_then(|key| state.document_drafts.get(&key))
+                .is_some_and(|draft| !draft.files.is_empty());
             let has_images = state
                 .draft_key()
                 .and_then(|key| state.image_drafts.get(&key))
@@ -21207,10 +22279,7 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
         }
         AppMessage::MeetingClock => {
             let now = chrono::Utc::now();
-            state.active_chat_meetings.retain(|_, meeting| {
-                let elapsed = now.signed_duration_since(meeting.started_at).num_seconds();
-                (0..8 * 3600).contains(&elapsed)
-            });
+            state.active_chat_meetings.retain(|_, meeting| meeting.is_live_at(now));
             Task::none()
         },
         AppMessage::FocusCallWindow => {
@@ -21456,6 +22525,8 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
             state.creating_group_chat = false;
             state.group_details_open = false;
             state.group_people_open = false;
+            state.call_participants_open = false;
+            stop_call_observer(state);
             state.group_details_chat_id = None;
             state.group_members_dirty = false;
             state.group_details_sequence = state.group_details_sequence.wrapping_add(1);
@@ -21554,6 +22625,7 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
             state.image_drafts.clear();
             state.document_drafts.clear();
             state.pending_document_stage = None;
+            state.document_stage_queue.clear();
             state.image_attempts.clear();
             state.pending_image_send = None;
             state.sending_message = false;
@@ -22525,6 +23597,158 @@ fn status_note_view(state: &TeamsApp, size: iced::Size) -> Element<'_, AppMessag
         .into()
 }
 
+fn active_call_participants_popover_view<'a>(
+    state: &'a TeamsApp,
+    participants: Vec<ActiveCallPerson>,
+    participant_count: usize,
+    recording: bool,
+    loading: bool,
+) -> Element<'a, AppMessage> {
+    let mut rows = column![].spacing(2);
+    if loading && participants.is_empty() {
+        rows = rows.push(
+            container(
+                text(tr("Loading participants…"))
+                    .size(13)
+                    .style(ui_text(Tone::Secondary)),
+            )
+            .width(Fill)
+            .padding([14, 12]),
+        );
+    } else if participants.is_empty() {
+        rows = rows.push(
+            container(
+                text(tr("No participant details available yet."))
+                    .size(13)
+                    .style(ui_text(Tone::Secondary)),
+            )
+            .width(Fill)
+            .padding([14, 12]),
+        );
+    } else {
+        let owner = avatars::person_id(&state.user_id);
+        let now = Instant::now();
+        for person in &participants {
+            let is_self = owner.is_some() && owner.as_deref() == person.person_id.as_deref();
+            let presence = if is_self {
+                state.presence.own_for_display(now)
+            } else {
+                person
+                    .person_id
+                    .as_deref()
+                    .and_then(avatars::person_id)
+                    .and_then(|person_id| state.presence.contact(&person_id, now))
+                    .map(|observed| observed.value)
+            };
+            let mut details = column![
+                container(
+                    text(preview_line(&person.display_name, 30))
+                        .size(14)
+                        .wrapping(iced::widget::text::Wrapping::None)
+                        .style(ui_text(Tone::Text)),
+                )
+                .width(Fill)
+                .clip(true),
+            ]
+            .spacing(2)
+            .width(Fill);
+            if let Some(status) = presence {
+                details = details.push(
+                    text(status.label())
+                        .size(12)
+                        .wrapping(iced::widget::text::Wrapping::None)
+                        .style(ui_text(Tone::Secondary)),
+                );
+            }
+            rows = rows.push(
+                container(
+                    row![
+                        state.person_avatar(
+                            &person.display_name,
+                            person.person_id.as_deref(),
+                            30.0,
+                        ),
+                        details,
+                    ]
+                    .spacing(10)
+                    .align_y(Alignment::Center),
+                )
+                .width(Fill)
+                .padding([6, 10]),
+            );
+        }
+    }
+
+    let list_height = if participants.len() <= 5 {
+        iced::Length::Shrink
+    } else {
+        iced::Length::Fixed(260.0)
+    };
+    let people = scrollable(
+        container(rows)
+            .width(Fill)
+            .padding(iced::Padding {
+                top: 4.0,
+                bottom: 4.0,
+                right: 6.0,
+                ..Default::default()
+            }),
+    )
+    .direction(scroll_axis())
+    .style(ui_scroll)
+    .height(list_height);
+
+    let title = if participant_count > 0 {
+        format!("{} ({participant_count})", tr("In this call"))
+    } else {
+        tr("In this call").to_owned()
+    };
+    let mut header = row![
+        icon_tint(Icon::AudioWave, 15.0, Color::from_rgb(0.49, 0.45, 0.96)),
+        text(title)
+            .size(13)
+            .font(semibold())
+            .style(ui_text(Tone::Text)),
+    ]
+    .spacing(6)
+    .align_y(Alignment::Center);
+    if recording {
+        header = header
+            .push(space::horizontal())
+            .push(
+                row![
+                    container(space::horizontal())
+                        .width(7.0)
+                        .height(7.0)
+                        .style(|_| iced::widget::container::Style {
+                            background: Some(Background::Color(Color::from_rgb(0.90, 0.16, 0.22))),
+                            border: Border::default().rounded(4.0),
+                            ..Default::default()
+                        }),
+                    text(tr("Recording"))
+                        .size(11)
+                        .style(ui_text(Tone::Secondary)),
+                ]
+                .spacing(4)
+                .align_y(Alignment::Center),
+            );
+    }
+
+    container(
+        column![
+            container(header).padding([4, 10]),
+            divider(),
+            people,
+        ]
+        .spacing(6)
+        .width(Fill),
+    )
+    .width(280.0)
+    .padding(10)
+    .style(ui_surface(Tone::Surface, true, 9.0))
+    .into()
+}
+
 fn group_people_popover_view(state: &TeamsApp) -> Element<'_, AppMessage> {
     let mut rows = column![].spacing(2);
     if state.group_members_loading && state.group_members.is_empty() {
@@ -23310,6 +24534,33 @@ fn direct_chat_tabs() -> [&'static str; 5] {
 
 fn permission_spinner() -> Element<'static, AppMessage> {
     spinner(16.0).into()
+}
+
+fn extract_portal_parent(window: &dyn iced::window::Window) -> Option<native_call::PortalParent> {
+    use iced::window::raw_window_handle::{RawDisplayHandle, RawWindowHandle};
+    let win = window.window_handle().ok()?.as_raw();
+    let disp = window.display_handle().ok().map(|h| h.as_raw());
+    match (win, disp) {
+        (RawWindowHandle::Wayland(w), Some(RawDisplayHandle::Wayland(d))) => {
+            Some(native_call::PortalParent::Wayland {
+                surface: w.surface.as_ptr() as usize,
+                display: d.display.as_ptr() as usize,
+            })
+        }
+        (RawWindowHandle::Xlib(x), _) => Some(native_call::PortalParent::X11(x.window as u64)),
+        (RawWindowHandle::Xcb(x), _) => Some(native_call::PortalParent::X11(x.window.get() as u64)),
+        _ => None,
+    }
+}
+
+fn format_attachment_size(bytes: u64) -> String {
+    if bytes >= 1_048_576 {
+        format!("{:.1} MB", bytes as f64 / 1_048_576.0)
+    } else if bytes >= 1024 {
+        format!("{} KB", bytes / 1024)
+    } else {
+        format!("{bytes} B")
+    }
 }
 
 fn composer_file_chip<'a>(
@@ -25745,7 +26996,7 @@ mod tests {
         let now = chrono::Utc::now();
         let signal = |timestamp: Option<String>| chat_state::MeetingStartedSignal {
             conversation_id:"19:meeting_fixture@thread.v2".into(), message_id:"fixture".into(), timestamp,
-            participants: Vec::new(), participant_count: 0, recording: false,
+            participants: Vec::new(), participant_details: Vec::new(), participant_count: 0, recording: false,
         };
         queue_meeting_started(&mut state, signal(Some((now - chrono::Duration::minutes(4)).to_rfc3339())), now, Instant::now());
         assert!(state.pending_meeting_started.is_empty());
@@ -25753,6 +27004,75 @@ mod tests {
         resolve_meeting_started(&mut state, chrono::Local::now(), Instant::now());
         assert!(state.meeting_started_notices.is_empty(), "schedule or signal alone is insufficient");
         assert_eq!(state.pending_meeting_started.len(), 1);
+    }
+
+    #[test]
+    fn liveness_active_group_call_syncs_from_directory_toggles_popover_and_joins_active_url() {
+        let mut state = TeamsApp::from_client_id(String::new());
+        state.demo_mode = true;
+        let thread = "19:squad_huddle@thread.v2";
+        let conv_url = "https://amer.ngc.msg.skype.com/v1/conv/huddle-42";
+        let now = chrono::Utc::now();
+        state.chats.push(ChatSummary {
+            id: thread.into(),
+            title: "Squad".into(),
+            is_group: true,
+            has_thread_properties: true,
+            active_call: Some(ost::api::ActiveCallInfo {
+                call_id: "huddle-42".into(),
+                conversation_url: conv_url.into(),
+                expiration_unix_secs: (now + chrono::Duration::minutes(30)).timestamp(),
+                status: "Active".into(),
+                initiator_mri: Some("8:orgid:11111111-1111-4111-8111-111111111111".into()),
+                conversation_type: Some("huddleGroupCall".into()),
+                tenant_id: None,
+                organizer_id: None,
+                reply_chain_message_id: None,
+            }),
+            ..Default::default()
+        });
+        state.selected_chat = Some(thread.into());
+        sync_active_calls_from_chats(&mut state);
+
+        let chat = state.chats.iter().find(|c| c.id == thread).unwrap().clone();
+        let live = state.detected_live_meeting(&chat).expect("liveness marks chat call live");
+        assert_eq!(live.participant_count, 1);
+
+        // Toggling participants popover opens it and closes group_people_open
+        state.group_people_open = true;
+        let _ = update_inner(&mut state, AppMessage::ToggleCallParticipants);
+        assert!(state.call_participants_open);
+        assert!(!state.group_people_open);
+
+        // Escape closes call_participants_open
+        let _ = update_inner(&mut state, AppMessage::CloseCallParticipants);
+        assert!(!state.call_participants_open);
+
+        // Clicking Join targets the active call's conversationUrl directly
+        let _ = update_inner(&mut state, AppMessage::OpenChatCall);
+        let join = state.prejoin.as_ref().expect("prejoin opened");
+        let link = join.invitation().expect("valid active call target");
+        assert_eq!(link.active_call_url(), Some(conv_url));
+        assert_eq!(link.thread_id().as_deref(), Some(thread));
+
+        // Trouter ThreadUpdate clearing awareness_conversationLiveState removes active call
+        apply_trouter_event(
+            &mut state,
+            ost::event_hub::TrouterEvent {
+                kind: ost::event_hub::TrouterEventKind::ChatService,
+                payload_json: serde_json::json!({
+                    "resourceType": "ThreadUpdate",
+                    "resource": {
+                        "id": thread,
+                        "properties": {
+                            "awareness_conversationLiveState": null
+                        }
+                    }
+                })
+                .to_string(),
+            },
+        );
+        assert!(state.detected_live_meeting(&chat).is_none());
     }
 
     #[test]
@@ -25913,6 +27233,7 @@ mod tests {
             muted: None,
             hidden: None,
             unread: Some(true),
+            ..Default::default()
         });
 
         record_successful_chat_read(&mut state, "read-confirmation-chat", "message-7");
@@ -28271,6 +29592,59 @@ mod tests {
     }
 
     #[test]
+    fn scrolling_to_the_top_loads_the_next_older_page() {
+        let mut state = TeamsApp::from_client_id(String::new());
+        state.session = Some(TeamsSession::test_fixture());
+        state.selected_chat = Some("chat-ana".into());
+        state.history_before = Some("older-page".into());
+        state.follow_tail = true;
+        let top = HistoryViewport {
+            chat_id: "chat-ana".into(),
+            at_bottom: false,
+            offset_y: 0.0,
+            content_height: 2400.0,
+            viewport_height: 700.0,
+            viewport_width: 900.0,
+            compact: false,
+        };
+
+        let _ = update(&mut state, AppMessage::HistoryScrolled(top.clone()));
+        assert!(!state.loading_history, "opening snap must not page backward");
+
+        let middle = HistoryViewport {
+            offset_y: 400.0,
+            ..top.clone()
+        };
+        let _ = update(&mut state, AppMessage::HistoryScrolled(middle));
+        assert!(!state.loading_history);
+
+        let _ = update(&mut state, AppMessage::HistoryScrolled(top.clone()));
+        assert!(state.loading_history);
+        assert_eq!(
+            state
+                .pending_history_anchor
+                .as_ref()
+                .map(|viewport| viewport.offset_y),
+            Some(0.0)
+        );
+
+        let _ = update(&mut state, AppMessage::HistoryScrolled(top.clone()));
+        assert!(state.loading_history);
+        assert!(state.pending_history_anchor.is_some());
+
+        state.loading_history = false;
+        state.pending_history_anchor = None;
+        state.follow_tail = true;
+        state.history_viewport = Some(HistoryViewport {
+            at_bottom: true,
+            offset_y: 1700.0,
+            ..top.clone()
+        });
+        let _ = update(&mut state, AppMessage::HistoryScrolled(top));
+        assert!(state.loading_history, "a fling from the tail to the top still pages");
+    }
+
+    #[test]
     fn virtual_history_window_materializes_only_near_the_viewport() {
         let heights = vec![84.0; 1_000];
         let window = virtual_history_window(&heights, Some(20_000.0), 720.0);
@@ -29907,10 +31281,13 @@ mod tests {
         state.document_drafts.insert(
             key,
             DocumentDraft {
-                path: std::path::PathBuf::from("/tmp/local-fixture.pdf"),
-                name: "local-fixture.pdf".into(),
-                size: 128,
-                sha256: "a".repeat(64),
+                files: vec![DocumentAttachment {
+                    id: 1,
+                    path: std::path::PathBuf::from("/tmp/local-fixture.pdf"),
+                    name: "local-fixture.pdf".into(),
+                    size: 128,
+                    sha256: "a".repeat(64),
+                }],
                 client_message_id: "local-upload".into(),
                 publication_attempted: false,
             },
@@ -30220,6 +31597,7 @@ mod tests {
             muted: None,
             hidden: None,
             unread: None,
+            ..Default::default()
         });
         state.selected_chat = Some("19:direct@thread.v2".into());
         let _ = update_inner(&mut state, AppMessage::OpenGroupDetails);
@@ -30245,6 +31623,7 @@ mod tests {
             muted: None,
             hidden: None,
             unread: None,
+            ..Default::default()
         });
         state.selected_chat = Some("19:leaders@thread.v2".into());
         let _ = update_inner(&mut state, AppMessage::OpenGroupDetails);
@@ -30405,6 +31784,7 @@ mod tests {
             muted: None,
             hidden: None,
             unread: None,
+            ..Default::default()
         });
 
         let _ = update_inner(&mut state, AppMessage::LeaveGroup);
@@ -30444,6 +31824,7 @@ mod tests {
                 muted: None,
                 hidden: None,
                 unread: None,
+                ..Default::default()
             },
             ChatSummary {
                 peer_name_verified: false,
@@ -30459,6 +31840,7 @@ mod tests {
                 muted: None,
                 hidden: None,
                 unread: None,
+                ..Default::default()
             },
         ];
 
@@ -30496,6 +31878,7 @@ mod tests {
             muted: None,
             hidden: None,
             unread: None,
+            ..Default::default()
         });
 
         let _ = update_inner(
@@ -31111,7 +32494,7 @@ mod tests {
         state.image_file_picker_open = true;
         let _ = update(
             &mut state,
-            AppMessage::AttachmentFileSelected(0, "chat:source".into(), Ok(None)),
+            AppMessage::AttachmentFileSelected(0, "chat:source".into(), Ok(Vec::new())),
         );
 
         assert!(!state.image_file_picker_open);
@@ -31125,10 +32508,13 @@ mod tests {
         let mut state = TeamsApp::from_client_id(String::new());
         let (cancel, _) = tokio::sync::watch::channel(false);
         let draft = DocumentDraft {
-            path: std::path::PathBuf::from("/tmp/report.pdf"),
-            name: "report.pdf".into(),
-            size: 2048,
-            sha256: "a".repeat(64),
+            files: vec![DocumentAttachment {
+                id: 1,
+                path: std::path::PathBuf::from("/tmp/report.pdf"),
+                name: "report.pdf".into(),
+                size: 2048,
+                sha256: "a".repeat(64),
+            }],
             client_message_id: "attempt-1".into(),
             publication_attempted: true,
         };
@@ -31169,10 +32555,13 @@ mod tests {
         state.document_drafts.insert(
             "chat:source".into(),
             DocumentDraft {
-                path: std::path::PathBuf::from("/tmp/plan.docx"),
-                name: "plan.docx".into(),
-                size: 4096,
-                sha256: "b".repeat(64),
+                files: vec![DocumentAttachment {
+                    id: 1,
+                    path: std::path::PathBuf::from("/tmp/plan.docx"),
+                    name: "plan.docx".into(),
+                    size: 4096,
+                    sha256: "b".repeat(64),
+                }],
                 client_message_id: "attempt-retry".into(),
                 publication_attempted: true,
             },
@@ -31244,34 +32633,65 @@ mod tests {
     }
 
     #[test]
-    fn document_attachment_is_bounded_and_cannot_replace_an_existing_draft() {
+    fn document_attachments_support_multiple_files_deduplication_and_individual_removal() {
         let mut state = TeamsApp::from_client_id(String::new());
-        let path = std::env::temp_dir().join(format!(
-            "teams-linux-document-{}-{}.pdf",
+        state.selected_chat = Some("source".into());
+        let path_a = std::env::temp_dir().join(format!(
+            "teams-linux-document-a-{}-{}.pdf",
             std::process::id(),
             rand::random::<u64>()
         ));
-        std::fs::write(&path, b"test file").unwrap();
+        let path_b = std::env::temp_dir().join(format!(
+            "teams-linux-document-b-{}-{}.png",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        std::fs::write(&path_a, b"first file").unwrap();
+        std::fs::write(&path_b, b"second mixed image").unwrap();
 
-        let task = state.stage_document_file("chat:source".into(), path.clone());
-        drop(task);
-        let fingerprint = file_upload::fingerprint_file(&path, MAX_DOCUMENT_BYTES).unwrap();
+        // Mixed document + raster image selection routes all files together as attachments.
+        drop(state.attach_paths("chat:source".into(), vec![path_a.clone(), path_b.clone()]));
+        assert!(state.pending_document_stage.is_some());
+        assert_eq!(state.document_stage_queue.len(), 1);
+
+        let fp_a = file_upload::fingerprint_file(&path_a, MAX_DOCUMENT_BYTES).unwrap();
+        let fp_b = file_upload::fingerprint_file(&path_b, MAX_DOCUMENT_BYTES).unwrap();
         let epoch = state.session_epoch;
-        let _ = update_inner(
+        drop(update_inner(
             &mut state,
-            AppMessage::DocumentFileFingerprinted(
-                epoch,
-                "chat:source".into(),
-                Ok(fingerprint),
-            ),
-        );
-        let first_id = state.document_drafts["chat:source"].client_message_id.clone();
-        let task = state.stage_document_file("chat:source".into(), path.clone());
-        drop(task);
+            AppMessage::DocumentFileFingerprinted(epoch, "chat:source".into(), Ok(fp_a)),
+        ));
+        assert_eq!(state.document_drafts["chat:source"].files.len(), 1);
+        assert!(state.pending_document_stage.is_some());
 
-        assert_eq!(state.document_drafts["chat:source"].client_message_id, first_id);
-        assert!(state.status.contains("Remove the current file"));
-        std::fs::remove_file(path).unwrap();
+        drop(update_inner(
+            &mut state,
+            AppMessage::DocumentFileFingerprinted(epoch, "chat:source".into(), Ok(fp_b)),
+        ));
+        assert!(state.pending_document_stage.is_none());
+        assert_eq!(state.document_drafts["chat:source"].files.len(), 2);
+
+        // Re-attaching an already staged path is deduplicated cleanly.
+        let before_id = state.document_drafts["chat:source"].client_message_id.clone();
+        drop(state.stage_document_file("chat:source".into(), path_a.clone()));
+        assert!(state.pending_document_stage.is_none());
+        assert_eq!(state.document_drafts["chat:source"].files.len(), 2);
+        assert_eq!(state.document_drafts["chat:source"].client_message_id, before_id);
+
+        // Removing one attachment keeps the other and refreshes client_message_id.
+        let first_file_id = state.document_drafts["chat:source"].files[0].id;
+        let second_file_id = state.document_drafts["chat:source"].files[1].id;
+        drop(update_inner(&mut state, AppMessage::RemoveDocumentAttachment(first_file_id)));
+        assert_eq!(state.document_drafts["chat:source"].files.len(), 1);
+        assert_eq!(state.document_drafts["chat:source"].files[0].id, second_file_id);
+        assert_ne!(state.document_drafts["chat:source"].client_message_id, before_id);
+
+        // Removing the last attachment clears the draft entry.
+        drop(update_inner(&mut state, AppMessage::RemoveDocumentAttachment(second_file_id)));
+        assert!(!state.document_drafts.contains_key("chat:source"));
+
+        std::fs::remove_file(path_a).unwrap();
+        std::fs::remove_file(path_b).unwrap();
     }
 
     #[test]
@@ -31307,7 +32727,7 @@ mod tests {
             ),
         );
         assert_eq!(
-            state.document_drafts["chat:source"].sha256,
+            state.document_drafts["chat:source"].files[0].sha256,
             fingerprint.sha256
         );
         assert!(state.pending_document_stage.is_none());
@@ -31482,10 +32902,13 @@ mod tests {
         state.document_drafts.insert(
             "chat:19:group@thread.v2".into(),
             DocumentDraft {
-                path: std::path::PathBuf::from("/tmp/nonexistent-test-doc.pdf"),
-                name: "doc.pdf".into(),
-                size: 12,
-                sha256: "a".repeat(64),
+                files: vec![DocumentAttachment {
+                    id: 1,
+                    path: std::path::PathBuf::from("/tmp/nonexistent-test-doc.pdf"),
+                    name: "doc.pdf".into(),
+                    size: 12,
+                    sha256: "a".repeat(64),
+                }],
                 client_message_id: "cmid-doc-caption".into(),
                 publication_attempted: false,
             },

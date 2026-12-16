@@ -57,3 +57,4 @@ sha2 = "0.10.9"
 webrtc-sys = { path = "vendor/webrtc-sys" }
 iced_core = { path = "vendor/iced-core" }
 iced_graphics = { path = "vendor/iced-graphics" }
+winit = { path = "vendor/winit" }

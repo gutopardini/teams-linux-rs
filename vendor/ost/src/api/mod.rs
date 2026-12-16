@@ -81,13 +81,15 @@ pub use teams::ChannelInfo;
 
 // Re-export data-returning functions for TUI integration
 pub use chat::{
-    REPLY_SNIPPET_MAX, WIRE_FENCE_MAX_BLOCKS, build_message_html, build_reply_html,
+    ActiveCallInfo, LIVENESS_PROPERTY_PREFIX, REPLY_SNIPPET_MAX, WIRE_FENCE_MAX_BLOCKS,
+    build_message_html, build_reply_html,
     build_reply_html_with_body,
     consumptionhorizon_body, consumptionhorizon_url, consumptionhorizon_value,
     consumptionhorizons_url, create_one_to_one_chat_data, delete_message_with_client, direct_peer_id,
     edit_message_body, edit_message_with_client, emoji_for_reaction_type, leave_chat_with_client,
     leave_member_url, list_chats_data, list_chats_data_for_owner, mark_read_with_client, message_url, one_to_one_create_body,
-    one_to_one_create_path, own_member_mri, parse_consumptionhorizons, parse_created_chat,
+    one_to_one_create_path, own_member_mri, parse_active_call_info, parse_consumptionhorizons,
+    parse_created_chat,
     reaction_add_body, reaction_add_url, reaction_remove_url, reaction_type_for_emoji,
     read_message_with_client, read_messages_data, read_messages_page, read_receipts_data, receipt_message_id,
     remove_reaction_with_client, reply_message_with_client, reply_rich_message_with_client_id,
@@ -133,16 +135,16 @@ pub use chat::{
     pick_pins, thread_pins_url,
 };
 pub use files::{
-    FileRecipient, UploadFileChanged, UploadOptions, UploadProgress, content_range_value, copy_body,
-    copy_file_data, create_link_data, delete_file_data, download_file_data,
-    download_file_version_data, drive_item_path, drive_recents_path, folder_children_path,
-    invite_recipients_body, list_chat_files_data, list_chat_files_data_opts,
-    list_drive_recents_data, list_file_versions_data, list_folder_children_data,
-    list_message_files_data, message_path, move_body, move_file_data, rename_body,
-    rename_file_data, restore_file_version_data, upload_chunk_ranges, upload_file_data,
-    upload_file_data_idem, upload_file_data_idem_verified,
+    FileRecipient, UploadFileChanged, UploadOptions, UploadProgress, VerifiedLocalFile,
+    content_range_value, copy_body, copy_file_data, create_link_data, delete_file_data,
+    download_file_data, download_file_version_data, drive_item_path, drive_recents_path,
+    folder_children_path, invite_recipients_body, list_chat_files_data,
+    list_chat_files_data_opts, list_drive_recents_data, list_file_versions_data,
+    list_folder_children_data, list_message_files_data, message_path, move_body, move_file_data,
+    rename_body, rename_file_data, restore_file_version_data, upload_chunk_ranges,
+    upload_file_data, upload_file_data_idem, upload_file_data_idem_verified,
     upload_file_data_idem_verified_with_options, upload_file_data_with_progress,
-    upload_session_body, users_link_body,
+    upload_files_data_idem_verified_with_options, upload_session_body, users_link_body,
 };
 pub use filesearch::{
     FIND_MAX_LIMIT, clamp_limit, drive_search_path, parse_drive_search_response,

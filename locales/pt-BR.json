@@ -407,6 +407,7 @@
   "In chat with you": "No chat com você",
   "In conversations loaded on this device": "Nas conversas carregadas neste dispositivo",
   "In the lobby": "No lobby",
+  "In this call": "Nesta chamada",
   "Incoming": "Entrada",
   "Incoming audio call": "Chamada de áudio recebida",
   "Incoming call": "Chamada recebida",
@@ -437,6 +438,7 @@
   "January": "janeiro",
   "JavaScriptCoreGTK is unavailable.": "JavaScriptCoreGTK não está disponível.",
   "Join": "Entrar",
+  "Join call": "Entrar na chamada",
   "Join meeting": "Entrar na reunião",
   "Join now": "Ingressar agora",
   "Join with a link": "Ingressar com link",
@@ -573,6 +575,7 @@
   "No messages in this chat.": "Nenhuma mensagem nesta conversa.",
   "No more profile information is available for this person.": "Não há mais dados de perfil disponíveis para esta pessoa.",
   "No new people found.": "Nenhuma pessoa nova encontrada.",
+  "No participant details available yet.": "Ainda não há detalhes dos participantes.",
   "No participants found.": "Nenhum participante encontrado.",
   "No people found in this chat.": "Nenhuma pessoa encontrada no chat.",
   "No people found.": "Nenhuma pessoa encontrada.",
@@ -696,6 +699,7 @@
   "Reactions": "Reações",
   "Reactions unavailable in this call": "Reações indisponíveis nesta chamada",
   "Recap": "Recapitular",
+  "Recording": "Gravando",
   "Recent": "Recentes",
   "Recent messages": "Mensagens recentes",
   "Reconnect": "Reconectar",
@@ -1108,6 +1112,7 @@
   "View account": "Exibir conta",
   "View call": "Ver chamada",
   "View original message": "Ver mensagem original",
+  "View participants": "Ver participantes",
   "Voice playback": "Voz reproduzida",
   "Wait before attaching another file.": "Aguarde antes de anexar outro arquivo.",
   "Wait for the attachment to finish preparing.": "Aguarde a preparação do anexo terminar.",
@@ -1195,5 +1200,7 @@
   "{target} left the chat": "{target} saiu do chat",
   "{weekday}, {month} {day}": "{weekday}, {day} de {month}",
   "🚨 Test group": "🚨 Grupo de teste",
-  "You can only watch this meeting as a live stream, which this app does not support yet. Open it in your browser.": "Nesta reunião você só pode assistir à transmissão ao vivo, o que este app ainda não suporta. Abra a reunião no navegador."
+  "You can attach up to {limit} files per message.": "Você pode anexar até {limit} arquivos por mensagem.",
+  "You can only watch this meeting as a live stream, which this app does not support yet. Open it in your browser.": "Nesta reunião você só pode assistir à transmissão ao vivo, o que este app ainda não suporta. Abra a reunião no navegador.",
+  "{count} files will be sent when you select Send.": "{count} arquivos serão enviados ao clicar em Enviar."
 }

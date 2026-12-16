@@ -132,6 +132,7 @@ struct State {
     agent_endpoint: String,
     context: Option<CallContext>,
     subscriber: Option<Subscriber>,
+    observer: Option<Subscriber>,
     next: u64,
 }
 impl Default for State {
@@ -140,6 +141,7 @@ impl Default for State {
             agent_endpoint: crate::call_context::native_id(),
             context: None,
             subscriber: None,
+            observer: None,
             next: 0,
         }
     }
@@ -185,6 +187,9 @@ impl CallHub {
         if let Some(subscriber) = state.subscriber.take() {
             subscriber.stop.fail(StopReason::TransportLost);
         }
+        if let Some(observer) = state.observer.take() {
+            observer.stop.fail(StopReason::TransportLost);
+        }
     }
     pub fn subscribe(
         &self,
@@ -212,6 +217,46 @@ impl CallHub {
         let mailbox = Arc::new(Mailbox::default());
         let (stop, receiver) = CallStop::new();
         state.subscriber = Some(Subscriber {
+            id,
+            key,
+            callbacks,
+            camera_callbacks: None,
+            mailbox: mailbox.clone(),
+            stop: stop.clone(),
+        });
+        Ok(CallSubscription {
+            hub: Arc::downgrade(&self.0),
+            id,
+            mailbox,
+            stop,
+            receiver,
+        })
+    }
+    /// Subscribe a read-only chat call roster observer. Uses a separate slot
+    /// from the active call `subscriber`, so observing an ongoing chat call
+    /// never blocks joining or receiving a call.
+    pub fn subscribe_observer(
+        &self,
+        key: CallKey,
+        callbacks: CallCallbacks,
+    ) -> Result<CallSubscription, SubscribeError> {
+        let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let context = state
+            .context
+            .as_ref()
+            .filter(|context| context.is_ready())
+            .ok_or(SubscribeError::NotReady)?;
+        if !callbacks.is_current(&key, context) {
+            return Err(SubscribeError::Stale);
+        }
+        if let Some(previous) = state.observer.take() {
+            previous.stop.fail(StopReason::OwnerReleased);
+        }
+        state.next = state.next.checked_add(1).ok_or(SubscribeError::Busy)?;
+        let id = state.next;
+        let mailbox = Arc::new(Mailbox::default());
+        let (stop, receiver) = CallStop::new();
+        state.observer = Some(Subscriber {
             id,
             key,
             callbacks,
@@ -269,6 +314,15 @@ impl CallHub {
                         sub.stop.fail(StopReason::TransportLost);
                     }
                 }
+                if state.observer.as_ref().is_some_and(|obs| {
+                    context
+                        .as_ref()
+                        .is_none_or(|ctx| !obs.callbacks.is_current(&obs.key, ctx))
+                }) {
+                    if let Some(obs) = state.observer.take() {
+                        obs.stop.fail(StopReason::TransportLost);
+                    }
+                }
                 state.context = context;
             }
             TrouterEventKind::CallSignal => {
@@ -281,22 +335,46 @@ impl CallHub {
                 let address = envelope.get("url").and_then(Value::as_str);
                 let short_address = envelope.get("shortUrl").and_then(Value::as_str);
                 let state = self.0.lock().unwrap_or_else(|e| e.into_inner());
-                let (Some(context), Some(sub)) = (&state.context, &state.subscriber) else {
+                let Some(context) = state.context.as_ref() else {
                     return;
                 };
-                if sub.stop.reason() != StopReason::Running {
-                    return;
-                }
-                let initial = sub.callbacks.delivery_kind_from_addresses(
-                    &sub.key, address, short_address, context,
-                ).map(|kind| (kind, None));
-                let camera = sub.camera_callbacks.as_ref().and_then(|(generation, callbacks)| {
-                    callbacks.delivery_kind_from_addresses(&sub.key, address, short_address, context)
-                        .filter(|kind| matches!(kind, CallbackKind::MediaAnswer | CallbackKind::MediaRejection))
-                        .map(|kind| (kind, Some(*generation)))
-                });
-                let Some((kind, camera_generation)) = initial.or(camera) else {
-                    crate::live_trace::record("call_callback_unmatched",0,0,0);
+                let matched_call = state
+                    .subscriber
+                    .as_ref()
+                    .filter(|sub| sub.stop.reason() == StopReason::Running)
+                    .and_then(|sub| {
+                        let initial = sub
+                            .callbacks
+                            .delivery_kind_from_addresses(&sub.key, address, short_address, context)
+                            .map(|kind| (kind, None));
+                        let camera = sub.camera_callbacks.as_ref().and_then(|(generation, callbacks)| {
+                            callbacks
+                                .delivery_kind_from_addresses(&sub.key, address, short_address, context)
+                                .filter(|kind| {
+                                    matches!(
+                                        kind,
+                                        CallbackKind::MediaAnswer | CallbackKind::MediaRejection
+                                    )
+                                })
+                                .map(|kind| (kind, Some(*generation)))
+                        });
+                        initial.or(camera).map(|(kind, camera_gen)| (sub, kind, camera_gen))
+                    });
+                let matched_observer = if matched_call.is_none() {
+                    state
+                        .observer
+                        .as_ref()
+                        .filter(|obs| obs.stop.reason() == StopReason::Running)
+                        .and_then(|obs| {
+                            obs.callbacks
+                                .delivery_kind_from_addresses(&obs.key, address, short_address, context)
+                                .map(|kind| (obs, kind, None))
+                        })
+                } else {
+                    None
+                };
+                let Some((sub, kind, camera_generation)) = matched_call.or(matched_observer) else {
+                    crate::live_trace::record("call_callback_unmatched", 0, 0, 0);
                     return;
                 };
                 let Some(body) = envelope.get_mut("body").map(Value::take) else {
@@ -384,6 +462,13 @@ impl Drop for CallSubscription {
                 .is_some_and(|sub| sub.id == self.id)
             {
                 state.subscriber = None;
+            }
+            if state
+                .observer
+                .as_ref()
+                .is_some_and(|obs| obs.id == self.id)
+            {
+                state.observer = None;
             }
         }
     }

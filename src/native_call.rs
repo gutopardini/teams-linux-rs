@@ -367,9 +367,17 @@ impl Client {
         let prep: Prep = Box::pin(async move {
             let resolved = resolving_link.resolve_thread().await.map_err(|_| Fault::Invitation)?;
             tokio::task::spawn_blocking(move || {
-                let (route, transport) = session
-                    .native_meeting_transport()
-                    .map_err(|_| Fault::Session)?;
+                let (route, transport) = if let Some(url) = resolved.active_call_url() {
+                    let route = CallRoute::from_controller_url(url).map_err(|_| Fault::Route)?;
+                    let transport = session
+                        .calling_transport_for_url(url)
+                        .map_err(|_| Fault::Session)?;
+                    (route, transport)
+                } else {
+                    session
+                        .native_meeting_transport()
+                        .map_err(|_| Fault::Session)?
+                };
                 let relay_request = session.native_relay_request().ok();
                 let refresh_session = session.clone();
                 let relay_refresh: Option<
@@ -2179,6 +2187,7 @@ async fn active(
     let mut server_unmute_job: Option<Pin<Box<dyn Future<Output=Result<serde_json::Value,ControlError>> + Send>>> = None;
     let mut unmute_confirmation_deadline: Option<tokio::time::Instant> = None;
     let mut own_hand_state_id: Option<String> = roster.self_hand_state().1;
+    let mut lower_target: Option<String> = None;
     let mut hand_job: Option<Pin<Box<dyn Future<Output = (HandOpKind, Result<serde_json::Value, ControlError>)> + Send>>> = None;
     let mut reaction_job: Option<Pin<Box<dyn Future<Output = (String, crate::call_reactions::MeetingReactionKind, Option<u8>, Result<serde_json::Value, ControlError>)> + Send>>> = None;
     let mut reaction_feed = crate::call_reactions::ReactionFeed::default();
@@ -3138,12 +3147,14 @@ async fn active(
                 if let Some(command) = command {
                     let prepared = match command {
                         HandCommand::SetOwn { raised: true, skin_tone } => {
+                            lower_target = None;
                             waiting
                                 .session
                                 .publish_raise_hand_request(key, skin_tone)
                                 .map(|req| (HandOpKind::RaiseOwn, req))
                         }
                         HandCommand::SetOwn { raised: false, .. } => {
+                            lower_target = None;
                             let state_id = own_hand_state_id
                                 .clone()
                                 .or_else(|| roster.self_hand_state().1);
@@ -3156,6 +3167,7 @@ async fn active(
                             }
                         }
                         HandCommand::LowerParticipant(participant_id) => {
+                            lower_target = Some(participant_id.clone());
                             if !roster.self_can_moderate_hands() {
                                 Err(crate::call_session::SessionError::InvalidUpdate)
                             } else if let Some(id) = roster.participant_hand_state_id(&participant_id) {
@@ -3168,6 +3180,7 @@ async fn active(
                             }
                         }
                         HandCommand::LowerAll => {
+                            lower_target = None;
                             if !roster.self_can_moderate_hands() {
                                 Err(crate::call_session::SessionError::InvalidUpdate)
                             } else {
@@ -3195,6 +3208,7 @@ async fn active(
                             }));
                         }
                         Err(_) => {
+                            lower_target = None;
                             updates.send_modify(|state| {
                                 state.hand_pending = false;
                                 state.hand_failed = true;
@@ -3213,32 +3227,47 @@ async fn active(
                                 if let Some(id) = crate::call_reactions::parse_publish_state_id(&body) {
                                     own_hand_state_id = Some(id);
                                 }
+                                roster.note_own_hand_raised(own_hand_state_id.clone());
+                                let faces = roster.faces();
                                 updates.send_modify(|state| {
                                     state.hand_raised = true;
                                     state.hand_pending = false;
                                     state.hand_failed = false;
+                                    state.roster = faces;
                                 });
                             }
                             HandOpKind::LowerOwn => {
                                 own_hand_state_id = None;
+                                roster.note_self_hand_lowered();
+                                let faces = roster.faces();
                                 updates.send_modify(|state| {
                                     state.hand_raised = false;
                                     state.hand_pending = false;
                                     state.hand_failed = false;
+                                    state.roster = faces;
                                 });
                             }
                             HandOpKind::LowerAll => {
                                 own_hand_state_id = None;
+                                lower_target = None;
+                                roster.note_hand_lowered(None);
+                                let faces = roster.faces();
                                 updates.send_modify(|state| {
                                     state.hand_raised = false;
                                     state.hand_pending = false;
                                     state.hand_failed = false;
+                                    state.roster = faces;
                                 });
                             }
                             HandOpKind::LowerOther => {
+                                if let Some(participant_id) = lower_target.take() {
+                                    roster.note_hand_lowered(Some(&participant_id));
+                                }
+                                let faces = roster.faces();
                                 updates.send_modify(|state| {
                                     state.hand_pending = false;
                                     state.hand_failed = false;
+                                    state.roster = faces;
                                 });
                             }
                         }

@@ -71,6 +71,20 @@ impl CallRoute {
             ring: field(table, "ring")?,
         })
     }
+    pub(crate) fn from_controller_url(url: &str) -> Result<Self, JoinError> {
+        ServiceOrigin::from_calling_url(url).map_err(|_| JoinError::InvalidRequest)?;
+        Ok(Self {
+            endpoint: url.to_owned(),
+            region: None,
+            partition: None,
+            ring: None,
+        })
+    }
+
+    pub(crate) fn endpoint(&self) -> &str {
+        &self.endpoint
+    }
+
     #[allow(dead_code)] // Used by the authenticated ingress adapter, not the login flow.
     pub(crate) fn transport(
         &self,
@@ -205,6 +219,10 @@ impl MeetingRequest {
                         payload["meetingInfo"]["replyChainMessageId"] = json!(message);
                     }
                 }
+            }
+            if start.invitation.active_call_url().is_some() {
+                payload["participants"].as_object_mut().unwrap().remove("to");
+                payload["endpointCapabilities"] = json!(1 | 4 | AUTO_JOIN_ON_CONFLICT | 64 | 1024);
             }
             payload.as_object_mut().unwrap().remove("meetingData");
             payload["callInvitation"]["callModalities"] = json!(["Audio"]);

@@ -11,6 +11,7 @@ use iced::{Alignment, Element, Fill};
 pub struct JoinLink {
     url: String,
     chat: Option<(String, Option<String>)>,
+    active_call_url: Option<String>,
     pub camera: Option<(video::CameraDevice, bool)>,
     pub background_blur: crate::background_blur::BackgroundBlur,
 }
@@ -79,6 +80,7 @@ impl JoinLink {
         let link = Self {
             url: url.to_string(),
             chat: None,
+            active_call_url: None,
             camera: None,
             background_blur: crate::background_blur::BackgroundBlur::Off,
         };
@@ -154,6 +156,31 @@ impl JoinLink {
             urlencoding::encode(thread)
         ))
     }
+    pub(crate) fn active_call_url(&self) -> Option<&str> {
+        self.active_call_url.as_deref()
+    }
+    /// Join an existing active call in a group chat / huddle using the
+    /// `conversationUrl` advertised by `awareness_conversationLiveState`.
+    pub(crate) fn active_chat_call(thread: &str, conversation_url: &str) -> Result<Self, String> {
+        if thread.len() > 2048
+            || !thread.starts_with("19:")
+            || !(thread.ends_with("@thread.v2") || thread.ends_with("@unq.gbl.spaces"))
+            || thread
+                .chars()
+                .any(|c| c.is_control() || c.is_whitespace() || matches!(c, '/' | '\\' | '?' | '#'))
+        {
+            return Err(tr("This chat does not have a supported call target.").into());
+        }
+        crate::call_session::ServiceOrigin::from_calling_url(conversation_url)
+            .map_err(|_| tr("This chat does not have a supported call target.").to_owned())?;
+        Ok(Self {
+            url: String::new(),
+            chat: Some((thread.into(), None)),
+            active_call_url: Some(conversation_url.to_owned()),
+            camera: None,
+            background_blur: crate::background_blur::BackgroundBlur::Off,
+        })
+    }
     pub(crate) fn chat(thread: &str, peer: Option<&str>) -> Result<Self, String> {
         if thread.len() > 2048 || !thread.starts_with("19:")
             || !thread.ends_with(if peer.is_some() { "@unq.gbl.spaces" } else { "@thread.v2" })
@@ -166,6 +193,7 @@ impl JoinLink {
         Ok(Self {
             url: String::new(),
             chat: Some((thread.into(), peer)),
+            active_call_url: None,
             camera: None,
             background_blur: crate::background_blur::BackgroundBlur::Off,
         })
@@ -183,6 +211,7 @@ impl JoinLink {
         Ok(Self {
             url: String::new(),
             chat: Some((thread.into(), Some(ECHO_BOT_MRI.to_owned()))),
+            active_call_url: None,
             camera: None,
             background_blur: crate::background_blur::BackgroundBlur::Off,
         })

@@ -32,6 +32,10 @@ pub struct ChatSummary {
     pub hidden: Option<bool>,
     /// Explicit service marker only; None means this response did not expose it.
     pub unread: Option<bool>,
+    /// Active call metadata from `threadProperties.awareness_conversationLiveState` or `activeMeetup`.
+    pub active_call: Option<ost::api::ActiveCallInfo>,
+    /// True when the latest conversation response included `threadProperties`.
+    pub has_thread_properties: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -201,6 +205,8 @@ pub fn self_chat_summary(owner: &str, own_name: &str) -> ChatSummary {
         muted: None,
         hidden: Some(false),
         unread: Some(false),
+        active_call: None,
+        has_thread_properties: false,
     }
 }
 
@@ -690,6 +696,8 @@ where
         muted: None,
         hidden: None,
         unread: None,
+        active_call: None,
+        has_thread_properties: false,
     })
 }
 
@@ -993,6 +1001,8 @@ where
         muted: None,
         hidden: None,
         unread: None,
+        active_call: None,
+        has_thread_properties: false,
     })
 }
 
@@ -1818,6 +1828,8 @@ fn chat_summary(chat: ost::api::ChatInfo, owner: &str, own_name: &str) -> ChatSu
         muted: chat.muted,
         hidden: chat.hidden,
         unread: chat.unread,
+        active_call: if self_chat { None } else { chat.active_call },
+        has_thread_properties: chat.has_thread_properties,
         id: chat.id,
         title: if self_chat {
             self_chat_title(own_name)
@@ -2410,8 +2422,92 @@ async fn chat_file_recipients(
     recipients
 }
 
+/// Upload one or more documents and publish their native chat file references
+/// together in a single Teams message. Progress is reported as uploaded bytes
+/// over total bytes across the batch.
+pub async fn upload_files_with_progress(
+    session: TeamsSession,
+    chat_id: String,
+    owner_id: String,
+    files: Vec<(String, String)>,
+    client_message_id: String,
+    verify_first: bool,
+    caption: String,
+    caption_html: Option<String>,
+    progress: impl Fn(u64, u64) + Sync,
+) -> Result<(TeamsSession, GraphMessage), String> {
+    let client = session.native_client()?;
+    let recipients = chat_file_recipients(&client, &chat_id, &owner_id).await;
+    let skip_sharing = is_self_chat_thread(&chat_id);
+    let verified: Vec<ost::api::VerifiedLocalFile<'_>> = files
+        .iter()
+        .map(|(path, sha256)| ost::api::VerifiedLocalFile {
+            local_path: path.as_str(),
+            expected_sha256: sha256.as_str(),
+        })
+        .collect();
+    let uploaded = ost::api::upload_files_data_idem_verified_with_options(
+        &client,
+        &chat_id,
+        &verified,
+        Some(&progress),
+        &client_message_id,
+        verify_first,
+        ost::api::UploadOptions {
+            caption_html: caption_html.as_deref(),
+            recipients: &recipients,
+            skip_sharing,
+        },
+    )
+    .await
+    .map_err(|error| {
+        if error.downcast_ref::<ost::api::UploadFileChanged>().is_some() {
+            "O arquivo foi alterado depois de anexado. Remova e anexe novamente.".to_owned()
+        } else {
+            native_error(error)
+        }
+    })?;
+    let now = chrono::Local::now();
+    let timestamp = now.with_timezone(&chrono::Utc).to_rfc3339();
+    let file_refs: Vec<ost::api::ChatFileRef> = uploaded
+        .into_iter()
+        .map(|file| {
+            let object_url = file.web_url.unwrap_or_default();
+            ost::api::ChatFileRef {
+                preview: None,
+                attachment_id: file.attachment_id,
+                name: file.name.clone(),
+                file_type: file
+                    .name
+                    .rsplit_once('.')
+                    .map(|(_, extension)| extension.to_ascii_lowercase()),
+                object_url,
+                share_url: file.share_url,
+                sender: Some("Você".to_owned()),
+                time: Some(timestamp.clone()),
+            }
+        })
+        .collect();
+    Ok((
+        session,
+        GraphMessage {
+            id: format!("local:{client_message_id}"),
+            client_message_id: Some(client_message_id),
+            timestamp,
+            date: now.format("%d/%m/%Y").to_string(),
+            author: "Você".into(),
+            time: now.format("%H:%M").to_string(),
+            body: caption,
+            is_mine: true,
+            files: file_refs,
+            ..Default::default()
+        },
+    ))
+}
+
 /// Upload one document and publish its native chat file reference.
 /// Progress is reported as uploaded bytes over total bytes.
+#[allow(dead_code)]
 pub async fn upload_file_with_progress(
     session: TeamsSession,
     chat_id: String,
@@ -2944,7 +3040,7 @@ mod tests {
         let owner = "11111111-1111-1111-1111-111111111111";
         let info = |sender: Option<&str>| ost::api::ChatInfo {
             id: "chat".into(), name: "Chat".into(), peer_name_verified: false,
-            is_group: false, picture: None, is_meeting: false, muted: None,
+            is_group: false, picture: None, is_meeting: false, active_call: None, has_thread_properties: false, muted: None,
             hidden: None, unread: None, last_message_time: None,
             last_message_sender: Some("Identical display name".into()),
             last_message_sender_mri: sender.map(str::to_owned), last_message_preview: None,
@@ -2959,7 +3055,7 @@ mod tests {
         let owner = "11111111-1111-1111-1111-111111111111";
         let info = |sender: Option<&str>, group: bool| ost::api::ChatInfo {
             id: "chat".into(), name: "Chat".into(), peer_name_verified: false,
-            is_group: group, picture: None, is_meeting: false, muted: None,
+            is_group: group, picture: None, is_meeting: false, active_call: None, has_thread_properties: false, muted: None,
             hidden: None, unread: None, last_message_time: None,
             last_message_sender: Some("Nome Da Conta".into()),
             last_message_sender_mri: sender.map(str::to_owned),
@@ -2993,6 +3089,8 @@ mod tests {
             is_group: true,
             picture: None,
             is_meeting: false,
+            active_call: None,
+            has_thread_properties: false,
             muted: None,
             hidden: None,
             unread: None,
@@ -3387,6 +3485,8 @@ mod tests {
                 peer_name_verified: false,
                 is_group: false,
                 is_meeting: false,
+                active_call: None,
+                has_thread_properties: false,
                 picture: None,
                 last_message_preview: Some("Minha anotação".into()),
                 last_message_sender: Some("Alex Silva".into()),
@@ -3425,6 +3525,7 @@ mod tests {
             muted: None,
             hidden: None,
             unread: None,
+            ..Default::default()
         };
         let mut current_chat = chat("thread:current", "Current", "Last seen");
         current_chat.muted = Some(true);
