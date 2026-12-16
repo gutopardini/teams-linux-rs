@@ -1244,3 +1244,68 @@ fn jira_adaptive_card_preserves_metadata_columns_icons_and_right_notify_action()
         "Jira message bubble should hug the 540px card instead of stretching across the 1280px pane, got max_bubble_x={max_bubble_x}"
     );
 }
+
+#[test]
+#[ignore = "requires a local GPU adapter; run explicitly for chat rendering"]
+fn single_reaction_emoji_sits_in_the_middle_of_the_chip() {
+    let mut renderer = headless_renderer();
+    let theme = teams_theme(preferences::Appearance::Dark);
+    let bounds = REACTION_CHIP_HEIGHT;
+    let mut failures = Vec::new();
+    for zoom in [1.0_f32, 1.25, 1.5, 2.0, 4.0] {
+        let pixels = (bounds * zoom).round() as u32;
+        let size = Size::new(pixels, pixels);
+        for emoji in ["❤️", "😂", "😠", "👍"] {
+            let mut element: Element<'_, AppMessage> = button(single_reaction_glyph(emoji, bounds))
+                .width(bounds)
+                .height(bounds)
+                .padding(0)
+                .style(reaction_chip_style(false))
+                .into();
+            let limits = layout::Limits::new(Size::ZERO, Size::new(bounds, bounds));
+            let mut tree = Tree::new(element.as_widget());
+            let node = element.as_widget_mut().layout(&mut tree, &renderer, &limits);
+            let rgba = capture(&mut renderer, &element, &tree, &node, &theme, size, zoom);
+            let (dx, dy) = emoji_ink_offset(&rgba, pixels, pixels, zoom);
+            eprintln!("zoom {zoom} {emoji} offset {dx:.2},{dy:.2}");
+            if dx.abs() > 1.0 || dy.abs() > 1.0 {
+                failures.push(format!("zoom {zoom} {emoji} sits {dx:.2}px right and {dy:.2}px below the chip center"));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// Bounding-box center of the colored emoji, in logical pixels, relative to
+/// the middle of the screenshot.
+fn emoji_ink_offset(rgba: &[u8], width: u32, height: u32, zoom: f32) -> (f32, f32) {
+    let mut min_x = width;
+    let mut min_y = height;
+    let mut max_x = 0u32;
+    let mut max_y = 0u32;
+    let mut found = false;
+    for y in 0..height {
+        for x in 0..width {
+            let index = ((y * width + x) * 4) as usize;
+            let red = rgba[index] as i32;
+            let green = rgba[index + 1] as i32;
+            let blue = rgba[index + 2] as i32;
+            let alpha = rgba[index + 3];
+            let saturation = red.max(green).max(blue) - red.min(green).min(blue);
+            if alpha > 200 && saturation > 40 {
+                found = true;
+                min_x = min_x.min(x);
+                min_y = min_y.min(y);
+                max_x = max_x.max(x);
+                max_y = max_y.max(y);
+            }
+        }
+    }
+    assert!(found, "the reaction chip drew no emoji ink");
+    let center_x = (min_x + max_x) as f32 / 2.0;
+    let center_y = (min_y + max_y) as f32 / 2.0;
+    (
+        (center_x - width as f32 / 2.0) / zoom,
+        (center_y - height as f32 / 2.0) / zoom,
+    )
+}

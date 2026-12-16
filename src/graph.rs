@@ -1122,6 +1122,43 @@ pub fn directory_display_name(user: &Value, expected_id: &str) -> Option<String>
     crate::sender_names::known(user.get("displayName").and_then(Value::as_str)?).map(str::to_owned)
 }
 
+/// Names for reaction rows the chat payload left blank. A directory miss stays
+/// unnamed; it does not fail the rest of the list.
+pub fn load_directory_display_names(
+    session: TeamsSession,
+    ids: Vec<String>,
+) -> Result<(TeamsSession, Vec<(String, String)>), String> {
+    let ids: Vec<String> = ids
+        .into_iter()
+        .filter_map(|id| crate::avatars::person_id(&id))
+        .take(24)
+        .collect();
+    if ids.is_empty() {
+        return Ok((session, Vec::new()));
+    }
+    let client = session.native_client()?;
+    let names = runtime()?.block_on(async {
+        let mut resolved = Vec::new();
+        for chunk in ids.chunks(8) {
+            let lookups = chunk.iter().cloned().map(|id| {
+                let client = &client;
+                async move {
+                    let path = mention_directory_path(&id)?;
+                    let response = client.graph_get(&path).await.ok()?;
+                    let value = response.json::<Value>().await.ok()?;
+                    let name = directory_display_name(&value, &id)?;
+                    Some((id, name))
+                }
+            });
+            for found in futures::future::join_all(lookups).await.into_iter().flatten() {
+                resolved.push(found);
+            }
+        }
+        resolved
+    });
+    Ok((session, names))
+}
+
 fn mention_name_targets(members: &[ChatMemberSummary]) -> Vec<(usize, String, String)> {
     members.iter().enumerate().filter_map(|(index, member)| {
         if crate::sender_names::known(&member.display_name).is_some() {
