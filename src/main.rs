@@ -97,7 +97,7 @@ mod single_instance;
 mod tray;
 pub(crate) use icons::{
     brand_logo, hint, icon_tint, icon_tone, message_action_icon, message_menu_action,
-    message_popup_style, presence_icon, reaction_chip_style, reaction_glyph, spinner, toolbar_icon,
+    message_popup_style, presence_icon, reaction_chip_style, reaction_glyph, single_reaction_glyph, spinner, toolbar_icon,
     Icon,
 };
 pub(crate) use message_search::{
@@ -1082,6 +1082,7 @@ enum AppMessage {
     UndoDraft,
     RedoDraft,
     MentionMembersLoaded(u64,u64,String,Result<(TeamsSession,Vec<ChatMemberSummary>),String>),
+    ReactionNamesLoaded(u64, Result<(TeamsSession, Vec<(String, String)>), String>),
     MentionPick(mention_composer::Entry),
     MentionNavigate(i32),
     MentionAccept,
@@ -2366,6 +2367,8 @@ struct TeamsApp {
     typing_indicators: chat_state::ChatTypingIndicators,
     typing_pulse: u8,
     known_people: HashMap<String, String>,
+    /// Person ids already sent to the directory for a blank reaction name.
+    reaction_names_requested: HashSet<String>,
     prejoin: Option<meeting::Prejoin>,
     prejoin_sequence: u64,
     calendar_anchor: chrono::NaiveDate,
@@ -2763,6 +2766,56 @@ fn resolved_reaction_participants(
         }
     }
     participants
+}
+
+fn unnamed_reaction_person_ids(state: &TeamsApp) -> Vec<String> {
+    if state.demo_mode || state.session.is_none() || !state.shows_chat_conversation() {
+        return Vec::new();
+    }
+    let names = state.identity_names();
+    let unnamed = tr("Unnamed participant");
+    let mut missing = Vec::new();
+    let mut seen = HashSet::new();
+    for message in &state.messages {
+        for reaction in &message.reactions {
+            for participant in resolved_reaction_participants(reaction, &state.user_id, &names) {
+                if participant.name != unnamed {
+                    continue;
+                }
+                let Some(id) = participant
+                    .person_id
+                    .as_deref()
+                    .and_then(avatars::person_id)
+                else {
+                    continue;
+                };
+                if state.reaction_names_requested.contains(&id) || !seen.insert(id.clone()) {
+                    continue;
+                }
+                missing.push(id);
+                if missing.len() >= 24 {
+                    return missing;
+                }
+            }
+        }
+    }
+    missing
+}
+
+fn reaction_name_lookup_task(state: &mut TeamsApp) -> Task<AppMessage> {
+    let missing = unnamed_reaction_person_ids(state);
+    if missing.is_empty() {
+        return Task::none();
+    }
+    let Some(session) = state.session.clone() else {
+        return Task::none();
+    };
+    state.reaction_names_requested.extend(missing.iter().cloned());
+    let epoch = state.session_epoch;
+    Task::perform(
+        background::run(move || graph::load_directory_display_names(session, missing)),
+        move |result| AppMessage::ReactionNamesLoaded(epoch, result),
+    )
 }
 
 fn reaction_label(emoji: &str) -> &str {
@@ -3583,6 +3636,7 @@ impl TeamsApp {
         self.confirmed_reactions.clear();
         self.typing_indicators.clear();
         self.known_people.clear();
+        self.reaction_names_requested.clear();
         self.mention_composer=mention_composer::State::default();
         self.incoming_call_notices.clear();
         self.meeting_started_notices.clear();
@@ -5934,6 +5988,7 @@ impl TeamsApp {
             typing_indicators: chat_state::ChatTypingIndicators::default(),
             typing_pulse: 0,
             known_people: HashMap::new(),
+            reaction_names_requested: HashSet::new(),
             prejoin: None,
             prejoin_sequence: 0,
             calendar_anchor: chrono::Local::now().date_naive(),
@@ -8264,13 +8319,7 @@ impl TeamsApp {
                                 }))
                                 .style(reaction_chip_style(selected))
                         } else {
-                            button(
-                                container(reaction_glyph(&reaction.emoji, 16.0))
-                                    .width(Fill)
-                                    .height(Fill)
-                                    .center_x(Fill)
-                                    .center_y(Fill),
-                            )
+                            button(single_reaction_glyph(&reaction.emoji, REACTION_CHIP_HEIGHT))
                             .width(REACTION_CHIP_HEIGHT)
                             .height(REACTION_CHIP_HEIGHT)
                             .padding(0)
@@ -13211,6 +13260,14 @@ fn update_impl(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
         | AppMessage::InsertDraftTable { .. } | AppMessage::ClearDraftFormatting
         | AppMessage::ApplyDraftLink).then(|| (state.draft_key(), state.undo_snapshot()));
     let refresh_draft_rows=state.chat_list_filter==ChatListFilter::Drafts&&matches!(&message,AppMessage::DraftChanged(_)|AppMessage::DraftAction(_));
+    let resolve_reaction_names = matches!(
+        &message,
+        AppMessage::MessagesLoaded(..)
+            | AppMessage::RefreshedMessages(..)
+            | AppMessage::OlderMessagesLoaded(..)
+            | AppMessage::SelectConversation(_)
+            | AppMessage::GroupMembersLoaded(..)
+    );
     let task = update_inner(state, message);
     state.sync_code_editors();
     if let Some((Some(key), before)) = format_history
@@ -13247,10 +13304,15 @@ fn update_impl(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
         state.avatar_tasks()
     };
     let observer_task = sync_chat_call_observer(state);
+    let reaction_names = if resolve_reaction_names {
+        reaction_name_lookup_task(state)
+    } else {
+        Task::none()
+    };
     if state.chat_render_revision != painted_revision {
         state.commit_visible_history();
     }
-    Task::batch([task, avatar_tasks, flush_drafts, save_drafts, observer_task])
+    Task::batch([task, avatar_tasks, flush_drafts, save_drafts, observer_task, reaction_names])
 }
 
 fn sync_composer_mentions(state:&mut TeamsApp)->Task<AppMessage> {
@@ -21425,6 +21487,18 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
         }
         AppMessage::CloseMentions=>{state.mention_composer.close();Task::none()}
         AppMessage::RetryMentions=>{state.mention_composer.loaded=false;state.mention_composer.error=false;sync_composer_mentions(state)}
+        AppMessage::ReactionNamesLoaded(epoch, result) => {
+            if epoch != state.session_epoch {
+                return Task::none();
+            }
+            if let Ok((session, names)) = result {
+                state.session = Some(session);
+                for (id, name) in names {
+                    sender_names::remember(&mut state.known_people, &id, &name);
+                }
+            }
+            Task::none()
+        }
         AppMessage::MentionMembersLoaded(epoch,sequence,chat,result)=>{
             if epoch!=state.session_epoch || state.selected_chat.as_ref()!=Some(&chat) || state.mention_composer.chat.as_ref()!=Some(&chat) || sequence!=state.mention_composer.sequence {return Task::none();}
             state.mention_composer.loading=false;state.mention_composer.loaded=true;
@@ -32111,6 +32185,53 @@ mod tests {
         let mut named = reaction;
         named.reactors[0].name = "Bruno Silva".into();
         assert_eq!(resolved_reaction_participants(&named, "", &state.identity_names())[0].name, "Bruno Silva");
+    }
+
+    #[test]
+    fn unnamed_reaction_people_take_directory_display_names() {
+        let mut state = TeamsApp::from_client_id(String::new());
+        state.demo_mode = false;
+        state.session = Some(TeamsSession::test_fixture());
+        state.selected_chat = Some("chat-ana".into());
+        state.chat_messages_loaded_for = state.selected_chat.clone();
+        let id = "aaaaaaaa-1111-2222-3333-444444444444";
+        state.messages.push(GraphMessage {
+            id: "message-1".into(),
+            reactions: vec![ost::api::ReactionCount {
+                emoji: "❤️".into(),
+                count: 1,
+                reactors: vec![ost::api::Reactor {
+                    id: format!("8:orgid:{id}"),
+                    name: String::new(),
+                }],
+            }],
+            ..Default::default()
+        });
+
+        assert_eq!(unnamed_reaction_person_ids(&state), vec![id.to_owned()]);
+        state.reaction_names_requested.insert(id.to_owned());
+        assert!(unnamed_reaction_person_ids(&state).is_empty());
+
+        let session = state.session.clone().unwrap();
+        let epoch = state.session_epoch;
+        let _ = update_inner(
+            &mut state,
+            AppMessage::ReactionNamesLoaded(
+                epoch,
+                Ok((session, vec![(id.to_owned(), "Robson Santana Soares".into())])),
+            ),
+        );
+        let message = state
+            .messages
+            .iter()
+            .find(|message| message.id == "message-1")
+            .expect("directory lookup keeps the message");
+        let participants = resolved_reaction_participants(
+            &message.reactions[0],
+            "",
+            &state.identity_names(),
+        );
+        assert_eq!(participants[0].name, "Robson Santana Soares");
     }
 
     #[test]

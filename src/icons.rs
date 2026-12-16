@@ -369,9 +369,31 @@ pub(crate) fn reaction_glyph(emoji: &str, size: f32) -> Element<'static, AppMess
     } else {
         text(emoji.to_owned())
             .size(size)
+            .line_height(1.0)
+            .align_x(iced::alignment::Horizontal::Center)
+            .align_y(iced::alignment::Vertical::Center)
             .shaping(iced::widget::text::Shaping::Advanced)
             .into()
     }
+}
+
+/// One reaction, drawn as a circle. The color bitmap hangs off the left of its
+/// advance, so the line box is shifted until the face meets the middle of the ring.
+pub(crate) fn single_reaction_glyph(emoji: &str, bounds: f32) -> Element<'static, AppMessage> {
+    let face = (bounds * 16.0 / 26.0).round().max(12.0);
+    let nudge = 1.0;
+    let glyph = crate::reaction_catalog::glyph_in_box(emoji, face, None)
+        .unwrap_or_else(|| reaction_glyph(emoji, face));
+    container(glyph)
+        .width(bounds)
+        .height(bounds)
+        .padding(iced::Padding {
+            left: nudge * 2.0,
+            ..Default::default()
+        })
+        .align_x(Alignment::Center)
+        .align_y(Alignment::Center)
+        .into()
 }
 
 pub(crate) fn reaction_chip_style(

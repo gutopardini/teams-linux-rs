@@ -135,12 +135,28 @@ fn unicode_glyph(unicode: &str, tone: usize) -> String {
 }
 
 pub fn glyph(token: &str, size: f32) -> Option<Element<'static, AppMessage>> {
+    glyph_in_box(token, size, None)
+}
+
+/// Emoji drawn in a fixed square. The line box matches the face, and the face
+/// is anchored in the middle of `bounds` rather than on the text baseline.
+pub fn glyph_in_box(
+    token: &str,
+    size: f32,
+    bounds: Option<f32>,
+) -> Option<Element<'static, AppMessage>> {
     let (entry, tone) = resolve_key(crate::reactions::key(token)?)?;
-    Some(text(unicode_glyph(&entry.unicode, tone))
+    let mut label = text(unicode_glyph(&entry.unicode, tone))
         .font(typography::EMOJI)
         .size(size)
-        .shaping(iced::widget::text::Shaping::Advanced)
-        .into())
+        .line_height(1.0)
+        .align_x(iced::alignment::Horizontal::Center)
+        .align_y(iced::alignment::Vertical::Center)
+        .shaping(iced::widget::text::Shaping::Advanced);
+    if let Some(bounds) = bounds {
+        label = label.width(bounds).height(bounds);
+    }
+    Some(label.into())
 }
 
 #[cfg(test)]
