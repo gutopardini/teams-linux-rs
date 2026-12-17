@@ -6954,12 +6954,16 @@ impl TeamsApp {
                 ];
             }
             if std::env::args().any(|arg| arg == "--native-call-gallery-demo") {
-                self.prejoin.as_mut().unwrap().subject = tr("Large meeting").into();
-                let pixels = (0..320 * 180).flat_map(|pixel| {
-                    let x = pixel % 320;
-                    [(x * 2) as u8, 40, 72, 255]
-                }).collect::<Vec<_>>();
-                self.prejoin.as_mut().unwrap().screen_frame = Some(image::Handle::from_rgba(320, 180, pixels));
+                let join = self.prejoin.as_mut().unwrap();
+                join.subject = tr("Large meeting").into();
+                let (width, height) = (1920, 1200);
+                let pixels: Vec<_> = (0..width * height)
+                    .flat_map(|pixel| {
+                        let x = pixel % width;
+                        [(x * 255 / (width - 1)) as u8, 40, 72, 255]
+                    })
+                    .collect();
+                join.screen_frame = Some(image::Handle::from_rgba(width, height, pixels));
                 for index in 0..16 {
                     snapshot.roster.push(call_roster::RosterFace {
                         participant_id: format!("8:orgid:fixture-{index}"),

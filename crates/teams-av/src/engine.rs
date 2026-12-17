@@ -43,6 +43,13 @@ pub struct AudioMetrics {
     pub bytes_sent: u64,
 }
 
+#[derive(Default)]
+pub struct ScreenReceiveMetrics {
+    pub packets: u64,
+    pub frames_received: u64,
+    pub frames_decoded: u64,
+}
+
 /// Closing a partially initialized peer is as important as closing a joined one.
 struct OwnedPeer(PeerConnection);
 impl Drop for OwnedPeer {
@@ -604,8 +611,8 @@ impl Engine {
             cameras: main_videos.into_iter().skip(skip).filter_map(slot).collect(),
             screen: streams
                 .iter()
-                .find(|line| line.role == sdp::LineRole::ScreenShare)
-                .and_then(slot),
+                .filter(|line| line.role == sdp::LineRole::ScreenShare)
+                .find_map(slot),
         };
         let source_ids = std::sync::Arc::new(std::sync::Mutex::new(SourceIds::default()));
         update_source_ids(&source_ids, teams_offer, &remote.lines);
@@ -1079,8 +1086,8 @@ impl Engine {
                 .collect(),
             screen: streams
                 .iter()
-                .find(|line| line.role == sdp::LineRole::ScreenShare)
-                .and_then(slot),
+                .filter(|line| line.role == sdp::LineRole::ScreenShare)
+                .find_map(slot),
         })
     }
 
@@ -1140,38 +1147,50 @@ impl Engine {
     }
 
     /// Aggregate counters only; no SDP, addresses, SSRCs, or identities.
-    pub async fn audio_metrics(&self) -> Result<AudioMetrics> {
-        let mut result = AudioMetrics::default();
+    pub async fn media_metrics(&self, screen_mid: &str) -> Result<(AudioMetrics, ScreenReceiveMetrics)> {
+        let mut audio = AudioMetrics::default();
+        let mut screen = ScreenReceiveMetrics::default();
         for stat in self.peer.0.get_stats().await.map_err(|_| Error::Engine)? {
             match stat {
                 libwebrtc::stats::RtcStats::InboundRtp(stream) if stream.stream.kind == "audio" => {
-                    result.packets = result
+                    audio.packets = audio
                         .packets
                         .saturating_add(stream.received.packets_received);
-                    result.lost = result
+                    audio.lost = audio
                         .lost
                         .saturating_add(stream.received.packets_lost.max(0) as u64);
-                    result.concealed_samples = result
+                    audio.concealed_samples = audio
                         .concealed_samples
                         .saturating_add(stream.inbound.concealed_samples);
                     if stream.received.jitter.is_finite() && stream.received.jitter > 0.0 {
-                        result.jitter_micros = result
+                        audio.jitter_micros = audio
                             .jitter_micros
                             .max((stream.received.jitter * 1_000_000.0) as u64);
                     }
                 }
                 libwebrtc::stats::RtcStats::OutboundRtp(stream) if stream.stream.kind == "audio" => {
-                    result.packets_sent = result
+                    audio.packets_sent = audio
                         .packets_sent
                         .saturating_add(stream.sent.packets_sent);
-                    result.bytes_sent = result
+                    audio.bytes_sent = audio
                         .bytes_sent
                         .saturating_add(stream.sent.bytes_sent);
+                }
+                libwebrtc::stats::RtcStats::InboundRtp(stream)
+                    if stream.stream.kind == "video" && stream.inbound.mid == screen_mid =>
+                {
+                    screen.packets = screen.packets.saturating_add(stream.received.packets_received);
+                    screen.frames_received = screen.frames_received.saturating_add(stream.inbound.frames_received);
+                    screen.frames_decoded = screen.frames_decoded.saturating_add(u64::from(stream.inbound.frames_decoded));
                 }
                 _ => {}
             }
         }
-        Ok(result)
+        Ok((audio, screen))
+    }
+
+    pub async fn audio_metrics(&self) -> Result<AudioMetrics> {
+        self.media_metrics(self.screen_mid()).await.map(|(audio, _)| audio)
     }
 
     pub fn set_microphone_enabled(&self, enabled: bool) -> bool {
@@ -2082,7 +2101,7 @@ mod tests {
         // share_can_send() == false until a client re-offer opens a non-folded sendrecv line.
         let folded_offer = caller.signaled_offer().replace(
             "a=label:applicationsharing-video\r\n",
-            "a=label:applicationsharing-video\r\na=x-multi-stream:2 1 1 1\r\n",
+            "a=label:applicationsharing-video\r\na=x-multi-stream:2 1 1 1\r\na=x-source-streamid:204\r\n",
         );
         let carrier_mid = sdp::parse(&folded_offer)
             .unwrap()
@@ -2110,6 +2129,10 @@ mod tests {
             folded_callee.screen_mid(),
             carrier_mid,
             "screen_mid must be the Teams carrier mid, not a synthetic folded sub-mid"
+        );
+        assert_eq!(
+            folded_callee.initial_receive_plan().unwrap().screen,
+            Some((carrier_mid.clone(), 204)),
         );
         assert_eq!(
             folded_callee.share_mid().as_deref(),
