@@ -1218,5 +1218,11 @@
   "🚨 Test group": "🚨 Grupo de teste",
   "You can attach up to {limit} files per message.": "Você pode anexar até {limit} arquivos por mensagem.",
   "You can only watch this meeting as a live stream, which this app does not support yet. Open it in your browser.": "Nesta reunião você só pode assistir à transmissão ao vivo, o que este app ainda não suporta. Abra a reunião no navegador.",
-  "{count} files will be sent when you select Send.": "{count} arquivos serão enviados ao clicar em Enviar."
+  "{count} files will be sent when you select Send.": "{count} arquivos serão enviados ao clicar em Enviar.",
+  "1 other has joined": "1 outro ingressou",
+  "{count} others have joined": "{count} outros ingressaram",
+  "There are already {count} people in the meeting. Your microphone is muted.": "Já há {count} pessoas na reunião. Ativamos o mudo do microfone.",
+  "Recording is on": "Gravação ativada",
+  "View profile": "Ver perfil",
+  "Message sent": "Mensagem enviada"
 }

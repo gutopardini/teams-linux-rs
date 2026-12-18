@@ -473,7 +473,7 @@ impl ActiveChatMeeting {
 const MAX_INCOMING_CALL_NOTICES: usize = 5;
 const MAX_RECENT_INCOMING_CALL_IDS: usize = 128;
 
-fn roster_recorder(person: &call_roster::RosterFace) -> bool {
+pub(crate) fn roster_recorder(person: &call_roster::RosterFace) -> bool {
     if !person.service {
         return false;
     }
@@ -883,6 +883,23 @@ enum AppMessage {
     LowerParticipantHand(String),
     LowerAllHands,
     SendMeetingReaction(call_reactions::MeetingReactionKind),
+    CallParticipantTileEntered(String, String),
+    CallParticipantTileExited(String),
+    CallParticipantCardEntered,
+    CallParticipantCardExited,
+    CallParticipantHoverOpen(u64, u64),
+    CallParticipantHoverClose(u64, u64),
+    DismissCallParticipantHover,
+    CallParticipantQuickMessageChanged(String),
+    CallParticipantSendQuickMessage,
+    CallParticipantQuickMessageSent(
+        u64,
+        u64,
+        String,
+        Result<(TeamsSession, Option<ChatSummary>, GraphMessage), String>,
+    ),
+    OpenCallParticipantChat(String, String),
+    OpenCallParticipantProfile(String, String),
     RefreshActivityFeed,
     LoadMoreActivityFeed,
     ActivityFeedLoaded(
@@ -11853,17 +11870,42 @@ fn stop_call_observer(state: &mut TeamsApp) {
     }
 }
 
+fn sync_prejoin_large_meeting_mute(state: &mut TeamsApp) {
+    let Some(join) = state.prejoin.as_ref() else {
+        return;
+    };
+    if state.native_call.is_some() || join.mic_toggled_by_user {
+        return;
+    }
+    let joined_count = meeting::prejoin_joined_count(state, join);
+    if joined_count >= meeting::LARGE_MEETING_AUTO_MUTE_THRESHOLD {
+        if let Some(join) = state.prejoin.as_mut() {
+            join.microphone_muted = true;
+        }
+    }
+}
+
 fn sync_chat_call_observer(state: &mut TeamsApp) -> Task<AppMessage> {
     if state.demo_mode {
         return Task::none();
     }
     let now = chrono::Utc::now();
+    let prejoin_thread = if state.native_call.is_none() {
+        state
+            .prejoin
+            .as_ref()
+            .and_then(|join| join.invitation().ok())
+            .and_then(|link| link.thread_id())
+    } else {
+        None
+    };
     let selected_chat = if state.shows_chat_conversation() {
         state.selected_chat.as_deref()
     } else {
         None
     };
-    let active_chat_id = selected_chat.and_then(|chat_id| {
+    let observed_thread = prejoin_thread.as_deref().or(selected_chat);
+    let active_chat_id = observed_thread.and_then(|chat_id| {
         let has_active = state
             .active_chat_meetings
             .get(chat_id)
@@ -12164,6 +12206,7 @@ fn open_meeting_entry(state: &mut TeamsApp, input: String, subject: String) -> T
         }
     });
     state.prejoin = Some(join);
+    sync_prejoin_large_meeting_mute(state);
     state.settings_open = false;
     state.call_stage_visible = state.call_window.is_none();
     if state.demo_mode {
@@ -13784,6 +13827,11 @@ fn update_impl(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
         | AppMessage::MeetingCameraTick | AppMessage::StartupPulse | AppMessage::PerformancePulse | AppMessage::DraftChanged(_) | AppMessage::DraftAction(_) | AppMessage::UndoDraft | AppMessage::RedoDraft
         | AppMessage::NativeCallPulse(..) | AppMessage::NativeCallMute(_) | AppMessage::NativeCallVolume(_) | AppMessage::ToggleNativeCamera | AppMessage::RetryNativeCamera | AppMessage::SelectBackgroundBlur(_)
         | AppMessage::ToggleCallPanel(_) | AppMessage::CloseCallPanel | AppMessage::MeetingParticipantSearch(_)
+        | AppMessage::CallParticipantTileEntered(..) | AppMessage::CallParticipantTileExited(_)
+        | AppMessage::CallParticipantCardEntered | AppMessage::CallParticipantCardExited
+        | AppMessage::CallParticipantHoverOpen(..) | AppMessage::CallParticipantHoverClose(..)
+        | AppMessage::DismissCallParticipantHover | AppMessage::CallParticipantQuickMessageChanged(_)
+        | AppMessage::CallParticipantSendQuickMessage | AppMessage::CallParticipantQuickMessageSent(..)
         | AppMessage::ToggleRaiseHand | AppMessage::LowerParticipantHand(_) | AppMessage::LowerAllHands | AppMessage::SendMeetingReaction(_)
         | AppMessage::MeetingGalleryStep(_)
         | AppMessage::MeetingChatRefresh | AppMessage::MeetingChatLoaded(..) | AppMessage::MeetingChatDraftChanged(_)
@@ -19032,6 +19080,16 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
                 && state.call_window.is_none()
                 && state.call_stage_visible
                 && !state.settings_open
+                && state.prejoin.as_ref().is_some_and(|join| {
+                    join.participant_hover.as_ref().is_some_and(|hover| hover.visible)
+                })
+            {
+                return update_inner(state, AppMessage::DismissCallParticipantHover);
+            }
+            if state.main_window == Some(id)
+                && state.call_window.is_none()
+                && state.call_stage_visible
+                && !state.settings_open
                 && state.prejoin.as_ref().is_some_and(|join| join.call_panel.is_some())
             {
                 return update_inner(state, AppMessage::CloseCallPanel);
@@ -19039,6 +19097,11 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
             Task::none()
         }
         AppMessage::MeetingEscape => {
+            if state.prejoin.as_ref().is_some_and(|join| {
+                join.participant_hover.as_ref().is_some_and(|hover| hover.visible)
+            }) {
+                return update_inner(state, AppMessage::DismissCallParticipantHover);
+            }
             if state.prejoin.as_ref().is_some_and(|join| join.call_panel.is_some()) {
                 return update_inner(state, AppMessage::CloseCallPanel);
             }
@@ -19086,8 +19149,349 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
             if let Some(join) = &mut state.prejoin {
                 let next = join.gallery_page as i32 + i32::from(step);
                 join.gallery_page = next.max(0) as usize;
+                join.participant_hover = None;
             }
             Task::none()
+        }
+        AppMessage::CallParticipantTileEntered(participant_id, display_name) => {
+            let Some(join) = state.prejoin.as_mut() else {
+                return Task::none();
+            };
+            let join_id = join.id;
+            if let Some(hover) = join
+                .participant_hover
+                .as_mut()
+                .filter(|hover| hover.participant_id.eq_ignore_ascii_case(&participant_id))
+            {
+                hover.tile_hovered = true;
+                hover.sequence = hover.sequence.wrapping_add(1);
+                if hover.visible {
+                    return Task::none();
+                }
+                let seq = hover.sequence;
+                return Task::perform(
+                    async move {
+                        futures_timer::Delay::new(Duration::from_millis(240)).await;
+                    },
+                    move |_| AppMessage::CallParticipantHoverOpen(join_id, seq),
+                );
+            }
+            let next_seq = join
+                .participant_hover
+                .as_ref()
+                .map(|hover| hover.sequence.wrapping_add(1))
+                .unwrap_or(1);
+            join.participant_hover = Some(meeting::ParticipantHoverCard {
+                participant_id,
+                display_name,
+                visible: false,
+                tile_hovered: true,
+                card_hovered: false,
+                sequence: next_seq,
+                quick_message: String::new(),
+                sending: false,
+                status: None,
+            });
+            Task::perform(
+                async move {
+                    futures_timer::Delay::new(Duration::from_millis(240)).await;
+                },
+                move |_| AppMessage::CallParticipantHoverOpen(join_id, next_seq),
+            )
+        }
+        AppMessage::CallParticipantTileExited(participant_id) => {
+            let Some(join) = state.prejoin.as_mut() else {
+                return Task::none();
+            };
+            let join_id = join.id;
+            let Some(hover) = join
+                .participant_hover
+                .as_mut()
+                .filter(|hover| hover.participant_id.eq_ignore_ascii_case(&participant_id))
+            else {
+                return Task::none();
+            };
+            hover.tile_hovered = false;
+            if !hover.visible {
+                join.participant_hover = None;
+                return Task::none();
+            }
+            if hover.card_hovered {
+                return Task::none();
+            }
+            hover.sequence = hover.sequence.wrapping_add(1);
+            let seq = hover.sequence;
+            Task::perform(
+                async move {
+                    futures_timer::Delay::new(Duration::from_millis(180)).await;
+                },
+                move |_| AppMessage::CallParticipantHoverClose(join_id, seq),
+            )
+        }
+        AppMessage::CallParticipantCardEntered => {
+            if let Some(hover) = state
+                .prejoin
+                .as_mut()
+                .and_then(|join| join.participant_hover.as_mut())
+            {
+                hover.card_hovered = true;
+                hover.sequence = hover.sequence.wrapping_add(1);
+            }
+            Task::none()
+        }
+        AppMessage::CallParticipantCardExited => {
+            let Some(join) = state.prejoin.as_mut() else {
+                return Task::none();
+            };
+            let join_id = join.id;
+            let Some(hover) = join.participant_hover.as_mut() else {
+                return Task::none();
+            };
+            hover.card_hovered = false;
+            if hover.tile_hovered || !hover.quick_message.trim().is_empty() || hover.sending {
+                return Task::none();
+            }
+            hover.sequence = hover.sequence.wrapping_add(1);
+            let seq = hover.sequence;
+            Task::perform(
+                async move {
+                    futures_timer::Delay::new(Duration::from_millis(180)).await;
+                },
+                move |_| AppMessage::CallParticipantHoverClose(join_id, seq),
+            )
+        }
+        AppMessage::CallParticipantHoverOpen(join_id, seq) => {
+            if let Some(hover) = state
+                .prejoin
+                .as_mut()
+                .filter(|join| join.id == join_id)
+                .and_then(|join| join.participant_hover.as_mut())
+                .filter(|hover| hover.sequence == seq && hover.tile_hovered)
+            {
+                hover.visible = true;
+            }
+            Task::none()
+        }
+        AppMessage::CallParticipantHoverClose(join_id, seq) => {
+            if let Some(join) = state.prejoin.as_mut().filter(|join| join.id == join_id) {
+                let should_close = join.participant_hover.as_ref().is_some_and(|hover| {
+                    hover.sequence == seq
+                        && !hover.tile_hovered
+                        && !hover.card_hovered
+                        && hover.quick_message.trim().is_empty()
+                        && !hover.sending
+                });
+                if should_close {
+                    join.participant_hover = None;
+                }
+            }
+            Task::none()
+        }
+        AppMessage::DismissCallParticipantHover => {
+            if let Some(join) = state.prejoin.as_mut() {
+                join.participant_hover = None;
+            }
+            Task::none()
+        }
+        AppMessage::CallParticipantQuickMessageChanged(value) => {
+            if let Some(hover) = state
+                .prejoin
+                .as_mut()
+                .and_then(|join| join.participant_hover.as_mut())
+            {
+                hover.quick_message = value.chars().take(1000).collect();
+                hover.status = None;
+            }
+            Task::none()
+        }
+        AppMessage::CallParticipantSendQuickMessage => {
+            let Some((join_id, participant_id, display_name, content)) = state
+                .prejoin
+                .as_ref()
+                .and_then(|join| {
+                    let hover = join.participant_hover.as_ref()?;
+                    let trimmed = hover.quick_message.trim();
+                    if trimmed.is_empty() || hover.sending {
+                        return None;
+                    }
+                    Some((
+                        join.id,
+                        hover.participant_id.clone(),
+                        hover.display_name.clone(),
+                        trimmed.to_owned(),
+                    ))
+                })
+            else {
+                return Task::none();
+            };
+            let profile =
+                meeting::resolve_call_participant_profile(state, &participant_id, &display_name);
+            let Some(person_id) = profile.person_id.clone() else {
+                return Task::none();
+            };
+            if state.demo_mode {
+                if let Some(hover) = state
+                    .prejoin
+                    .as_mut()
+                    .and_then(|join| join.participant_hover.as_mut())
+                {
+                    hover.quick_message.clear();
+                    hover.sending = false;
+                    hover.status = Some((tr("Message sent").to_owned(), false));
+                }
+                return Task::none();
+            }
+            let Some(session) = state.session.clone() else {
+                return Task::none();
+            };
+            if let Some(hover) = state
+                .prejoin
+                .as_mut()
+                .and_then(|join| join.participant_hover.as_mut())
+            {
+                hover.sending = true;
+                hover.status = None;
+            }
+            let epoch = state.session_epoch;
+            let owner = state.user_id.clone();
+            let existing_chat_id = profile.existing_chat_id;
+            let person = PersonSearchResult {
+                id: person_id,
+                display_name: profile.display_name,
+                email: profile.email.unwrap_or_default(),
+                job_title: profile.job_title,
+            };
+            let target_participant = participant_id.clone();
+            Task::perform(
+                background::run(move || {
+                    let (session, chat_id, created_chat) = if let Some(chat_id) = existing_chat_id {
+                        (session, chat_id, None)
+                    } else {
+                        let (session, chat) = graph::create_direct_chat(session, &owner, &person)?;
+                        let chat_id = chat.id.clone();
+                        (session, chat_id, Some(chat))
+                    };
+                    let attempt = chat_state::SendAttempt::prepare(None, chat_id.clone(), content);
+                    let (session, message) = graph::send_message_with_id(
+                        session,
+                        chat_id.as_str(),
+                        &attempt.content,
+                        &attempt.client_id,
+                    )?;
+                    Ok((session, created_chat, message))
+                }),
+                move |result| {
+                    AppMessage::CallParticipantQuickMessageSent(
+                        epoch,
+                        join_id,
+                        target_participant,
+                        result,
+                    )
+                },
+            )
+        }
+        AppMessage::CallParticipantQuickMessageSent(epoch, join_id, participant_id, result) => {
+            if epoch != state.session_epoch {
+                return Task::none();
+            }
+            match result {
+                Ok((session, created_chat, _)) => {
+                    state.session = Some(session);
+                    if let Some(chat) = created_chat {
+                        if !state.chats.iter().any(|existing| existing.id == chat.id) {
+                            state.chats.insert(0, chat);
+                        }
+                    }
+                    state.realtime_chat_dirty = true;
+                    if let Some(hover) = state
+                        .prejoin
+                        .as_mut()
+                        .filter(|join| join.id == join_id)
+                        .and_then(|join| join.participant_hover.as_mut())
+                        .filter(|hover| hover.participant_id.eq_ignore_ascii_case(&participant_id))
+                    {
+                        hover.sending = false;
+                        hover.quick_message.clear();
+                        hover.status = Some((tr("Message sent").to_owned(), false));
+                    }
+                }
+                Err(error) => {
+                    if let Some(hover) = state
+                        .prejoin
+                        .as_mut()
+                        .filter(|join| join.id == join_id)
+                        .and_then(|join| join.participant_hover.as_mut())
+                        .filter(|hover| hover.participant_id.eq_ignore_ascii_case(&participant_id))
+                    {
+                        hover.sending = false;
+                        hover.status = Some((error, true));
+                    }
+                }
+            }
+            Task::none()
+        }
+        AppMessage::OpenCallParticipantChat(participant_id, display_name) => {
+            if let Some(join) = state.prejoin.as_mut() {
+                join.participant_hover = None;
+            }
+            let profile =
+                meeting::resolve_call_participant_profile(state, &participant_id, &display_name);
+            let Some(person_id) = profile.person_id else {
+                return Task::none();
+            };
+            state.call_stage_visible = false;
+            state.settings_open = false;
+            state.section = Section::Chats;
+            let focus = if state.call_window.is_some() {
+                focus_main_window(state)
+            } else {
+                Task::none()
+            };
+            if let Some(chat_id) = profile.existing_chat_id {
+                let open = update_inner(state, AppMessage::SelectConversation(chat_id));
+                return Task::batch([open, focus]);
+            }
+            if state.demo_mode || state.session.is_none() {
+                return focus;
+            }
+            let person = PersonSearchResult {
+                id: person_id,
+                display_name: profile.display_name,
+                email: profile.email.unwrap_or_default(),
+                job_title: profile.job_title,
+            };
+            state.new_conversation_open = true;
+            state.new_conversation_group_mode = false;
+            state.people_search_query.clear();
+            state.people_search_results.clear();
+            state.people_search_results.push(person.clone());
+            state.people_search_error = None;
+            state.people_search_loading = false;
+            let create = update_inner(state, AppMessage::CreateDirectChat(person));
+            Task::batch([create, focus])
+        }
+        AppMessage::OpenCallParticipantProfile(participant_id, display_name) => {
+            if let Some(join) = state.prejoin.as_mut() {
+                join.participant_hover = None;
+            }
+            let profile =
+                meeting::resolve_call_participant_profile(state, &participant_id, &display_name);
+            state.person_card = Some(PersonCardState {
+                person: PersonSearchResult {
+                    id: profile.person_id.unwrap_or(participant_id),
+                    display_name: profile.display_name,
+                    email: profile.email.unwrap_or_default(),
+                    job_title: profile.job_title,
+                },
+                roster_role: None,
+            });
+            let avatars = state.avatar_tasks();
+            let focus = if state.call_window.is_some() {
+                focus_main_window(state)
+            } else {
+                Task::none()
+            };
+            Task::batch([avatars, focus])
         }
         AppMessage::AdmitMeetingParticipant(participant_id) => {
             let eligible = state.native_call_snapshot.as_ref().is_some_and(|snapshot| {
@@ -19750,6 +20154,7 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
             if state.native_call.is_none() {
                 if let Some(join) = &mut state.prejoin {
                     join.microphone_muted = muted;
+                    join.mic_toggled_by_user = true;
                     if !muted {
                         join.no_audio = false;
                     }
@@ -19830,7 +20235,7 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
             let Some(session)=state.session.clone()else{join.error=Some(native_call::Fault::Session.message().into());return Task::none();};
             if let Some(device)=join.selected_camera.clone(){link.camera=Some((device,join.preview.is_some()));}
             link.background_blur = state.preferences.background_blur;
-            join.chat.end_session(); join.call_panel=None; join.connected_at=None;
+            join.chat.end_session(); join.call_panel=None; join.participant_hover=None; join.connected_at=None;
             join.stop_camera();join.frame=None;join.remote_frames.clear();join.error=None;
             let key=call_lifecycle::CallKey{generation:join.id,id:format!("native-meeting:{}",call_context::native_id())};
             match native_call::Client::start(session,state.call_hub.clone(),key,link,&state.user_id,&state.user_name,
@@ -19866,7 +20271,7 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
                 if let Some(join)=state.prejoin.as_mut().filter(|join|join.id==key.generation){
                     join.error=snapshot.fault.map(|fault|fault.user_message());
                     join.frame=None; join.remote_frames.clear(); join.screen_frame=None; join.local_frame=None;
-                    join.chat.end_session(); join.call_panel=None; join.connected_at=None;
+                    join.chat.end_session(); join.call_panel=None; join.participant_hover=None; join.connected_at=None;
                 }
                 state.native_call=None;
             }
@@ -21287,6 +21692,7 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
                             meeting.recording = true;
                         }
                     }
+                    sync_prejoin_large_meeting_mute(state);
                     Task::batch([call_observer_watch(state), state.avatar_tasks()])
                 }
                 call_observer::ObserverPhase::Ended => {
@@ -34211,6 +34617,46 @@ mod tests {
             chat_identity::confirmed_names(&state).get(peer).map(String::as_str),
             Some("Maria Clara")
         );
+    }
+
+    #[test]
+    fn call_participant_hover_transitions_stay_smooth_and_do_not_invalidate_chat() {
+        let mut state = TeamsApp::from_client_id(String::new());
+        state.demo_mode = true;
+        state.prejoin = Some(meeting::Prejoin::new(21, "Sync".into(), String::new()));
+        let rev_before = (state.chat_render_revision, state.chat_list_revision);
+        let mri = "8:orgid:11111111-2222-3333-4444-555555555555".to_owned();
+
+        let _ = update(
+            &mut state,
+            AppMessage::CallParticipantTileEntered(mri.clone(), "Jordan Example".into()),
+        );
+        let seq = state.prejoin.as_ref().unwrap().participant_hover.as_ref().unwrap().sequence;
+        assert!(!state.prejoin.as_ref().unwrap().participant_hover.as_ref().unwrap().visible);
+
+        let _ = update(&mut state, AppMessage::CallParticipantHoverOpen(21, seq));
+        assert!(state.prejoin.as_ref().unwrap().participant_hover.as_ref().unwrap().visible);
+
+        // Moving pointer from tile onto the floating card cancels pending close.
+        let _ = update(&mut state, AppMessage::CallParticipantTileExited(mri.clone()));
+        let close_seq = state.prejoin.as_ref().unwrap().participant_hover.as_ref().unwrap().sequence;
+        let _ = update(&mut state, AppMessage::CallParticipantCardEntered);
+        let _ = update(&mut state, AppMessage::CallParticipantHoverClose(21, close_seq));
+        assert!(state.prejoin.as_ref().unwrap().participant_hover.is_some());
+
+        // Quick message in demo mode sends and keeps hover feedback without bumping chat revisions.
+        let _ = update(&mut state, AppMessage::CallParticipantQuickMessageChanged("Olá!".into()));
+        let _ = update(&mut state, AppMessage::CallParticipantSendQuickMessage);
+        let hover = state.prejoin.as_ref().unwrap().participant_hover.as_ref().unwrap();
+        assert!(hover.quick_message.is_empty());
+        assert_eq!(hover.status.as_ref().map(|(_, err)| *err), Some(false));
+
+        // Leaving the card with empty draft closes on matching grace timer.
+        let _ = update(&mut state, AppMessage::CallParticipantCardExited);
+        let final_seq = state.prejoin.as_ref().unwrap().participant_hover.as_ref().unwrap().sequence;
+        let _ = update(&mut state, AppMessage::CallParticipantHoverClose(21, final_seq));
+        assert!(state.prejoin.as_ref().unwrap().participant_hover.is_none());
+        assert_eq!((state.chat_render_revision, state.chat_list_revision), rev_before);
     }
 }
 
