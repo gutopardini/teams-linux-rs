@@ -265,6 +265,7 @@ pub struct Prejoin {
     pub resolve_sequence: u64,
     pub editing_link: bool,
     pub microphone_muted: bool,
+    pub no_audio: bool,
     pub devices: Vec<video::CameraDevice>,
     pub selected_camera: Option<video::CameraDevice>,
     pub devices_loading: bool,
@@ -338,6 +339,7 @@ impl Prejoin {
             resolve_sequence: 0,
             editing_link,
             microphone_muted: true,
+            no_audio: false,
             devices: Vec::new(),
             selected_camera: None,
             devices_loading: true,
@@ -481,126 +483,198 @@ fn signaling_message(code: &str) -> &'static str {
         _ => tr("Signaling was interrupted. Reconnecting…"),
     }
 }
+fn prejoin_inline_pick_list() -> impl Fn(&iced::Theme, iced::widget::pick_list::Status) -> iced::widget::pick_list::Style {
+    move |theme, status| {
+        let hovered = matches!(
+            status,
+            iced::widget::pick_list::Status::Hovered | iced::widget::pick_list::Status::Opened { .. }
+        );
+        iced::widget::pick_list::Style {
+            text_color: crate::appearance::tone(theme, Tone::Text),
+            placeholder_color: crate::appearance::tone(theme, Tone::Secondary),
+            handle_color: crate::appearance::tone(theme, Tone::Secondary),
+            background: crate::appearance::tone(
+                theme,
+                if hovered { Tone::Hover } else { Tone::Transparent },
+            )
+            .into(),
+            border: iced::Border::default().rounded(4).width(0.0),
+        }
+    }
+}
+
+fn prejoin_radio(selected: bool) -> Element<'static, AppMessage> {
+    if selected {
+        crate::icon_tone(crate::Icon::AudioSelected, Tone::Accent, 18.0)
+    } else {
+        container(space::horizontal())
+            .width(16)
+            .height(16)
+            .style(|theme| iced::widget::container::Style {
+                border: iced::Border {
+                    color: crate::appearance::tone(theme, Tone::Secondary),
+                    width: 1.5,
+                    radius: 8.0.into(),
+                },
+                ..iced::widget::container::Style::default()
+            })
+            .into()
+    }
+}
+
+fn prejoin_schedule_line(event: &crate::calendar::CalendarEvent) -> Option<String> {
+    let day = event
+        .date_key()
+        .map(|key| crate::calendar::schedule_preview_heading(&key));
+    let time = event.time_range();
+    match (day, time) {
+        (Some(day), Some(time)) => Some(format!("{day} · {time}")),
+        (Some(day), None) => Some(day),
+        (None, Some(time)) => Some(time),
+        (None, None) => None,
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct BlurChoice(crate::background_blur::BackgroundBlur);
+
+impl std::fmt::Display for BlurChoice {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.0.is_enabled() {
+            write!(f, "{}: {}", tr("Background blur"), self.0.short_label())
+        } else {
+            f.write_str(tr("Background blur"))
+        }
+    }
+}
+
 fn prejoin_body(state: &TeamsApp, size: iced::Size) -> Element<'_, AppMessage> {
     let join = state.prejoin.as_ref().unwrap();
     let camera_on = join.camera_starting || join.preview.is_some();
-    let narrow = size.width < 860.0;
-    let preview_height = if narrow || size.height < 640.0 {
-        (size.height * 0.32).clamp(160.0, 240.0)
+    let narrow = size.width < 820.0;
+    let panel_height = if narrow {
+        230.0
     } else {
-        (size.height * 0.42).clamp(220.0, 380.0)
+        (size.height - 290.0).clamp(280.0, 348.0)
     };
     let preview: Element<'_, AppMessage> = if let Some(frame) = &join.frame {
         crate::video_surface::view(join.id, frame.clone(), true)
     } else {
         container(
             column![
-                crate::icon_tone(crate::Icon::Camera, Tone::Muted, 28.0),
+                crate::icon_tone(
+                    if camera_on { crate::Icon::Camera } else { crate::Icon::CameraOff },
+                    Tone::Secondary,
+                    22.0,
+                ),
                 text(if camera_on {
                     tr("Opening camera…")
                 } else {
                     tr("Your camera is off")
                 })
-                .size(15)
+                .size(13.5)
                 .font(semibold())
-                .style(ui_text(Tone::Muted)),
+                .style(ui_text(Tone::Text)),
             ]
-            .spacing(16)
+            .spacing(10)
             .align_x(Alignment::Center),
         )
         .center_x(Fill)
         .center_y(Fill)
         .into()
     };
-    let camera = container(column![
-        container(preview)
-            .width(Fill)
-            .height(if narrow { iced::Length::Fixed(preview_height) } else { Fill })
-            .style(ui_surface(Tone::TopBar, false, 0.0)),
-        crate::divider(),
-        row![
-            crate::hint(
-                button(crate::icon_tone(
-                    crate::Icon::Refresh,
-                    Tone::Secondary,
-                    18.0
-                ))
-                .on_press_maybe(
-                    (!join.devices_loading).then_some(AppMessage::RefreshMeetingCameras)
-                )
-                .padding(8)
-                .style(ui_button(Tone::Transparent, Tone::Hover, Tone::Text, 4.0)),
-                tr("Refresh cameras")
-            ),
-            pick_list(
-                join.devices.clone(),
-                join.selected_camera.clone(),
-                AppMessage::SelectMeetingCamera
-            )
-            .placeholder(if join.devices_loading {
-                tr("Finding cameras…")
-            } else {
-                tr("No camera")
-            })
-            .text_size(13)
-            .padding([6, 10])
-            .style(crate::appearance::ui_pick_list())
-            .width(Fill),
-            button(text(if camera_on { tr("Turn off") } else { tr("Turn on") }).size(13))
-                .on_press_maybe(
-                    (join.selected_camera.is_some() || camera_on)
-                        .then_some(AppMessage::ToggleMeetingCamera)
-                )
-                .padding([8, 14])
-                .style(|theme: &iced::Theme, status| {
-                    let mut style = ui_button(Tone::Surface, Tone::Hover, Tone::Text, 4.0)(theme, status);
-                    style.border = iced::Border::default()
-                        .rounded(4.0)
-                        .width(1.0)
-                        .color(crate::appearance::tone(theme, Tone::MenuBorder));
-                    style
-                }),
-        ]
-        .spacing(8)
-        .padding(12)
-        .align_y(Alignment::Center),
-        crate::divider(),
-        container(background_blur_controls(
-            state.preferences.background_blur,
-            camera_on
-                .then(|| state.blur_control.active_backend())
-                .flatten(),
-            narrow,
-        ))
-        .padding([8, 12]),
+
+    let camera_picker = pick_list(
+        join.devices.clone(),
+        join.selected_camera.clone(),
+        AppMessage::SelectMeetingCamera,
+    )
+    .placeholder(if join.devices_loading {
+        tr("Finding cameras…")
+    } else {
+        tr("No camera")
+    })
+    .text_size(12.5)
+    .padding([4, 6])
+    .style(prejoin_inline_pick_list())
+    .menu_style(crate::appearance::ui_combo_menu())
+    .width(iced::Length::FillPortion(3));
+
+    let blur_choices: Vec<BlurChoice> = crate::background_blur::BackgroundBlur::ALL
+        .into_iter()
+        .map(BlurChoice)
+        .collect();
+    let blur_picker = pick_list(
+        blur_choices,
+        Some(BlurChoice(state.preferences.background_blur)),
+        |choice| AppMessage::SelectBackgroundBlur(choice.0),
+    )
+    .text_size(12.5)
+    .padding([4, 6])
+    .style(prejoin_inline_pick_list())
+    .menu_style(crate::appearance::ui_combo_menu())
+    .width(iced::Length::FillPortion(3));
+
+    let can_toggle_camera = join.selected_camera.is_some() || camera_on;
+    let camera_toggle = iced::widget::toggler(camera_on)
+        .size(18)
+        .on_toggle_maybe(can_toggle_camera.then_some(|_| AppMessage::ToggleMeetingCamera));
+
+    let camera_toolbar = row![
+        crate::hint(
+            button(crate::icon_tone(
+                if camera_on { crate::Icon::Camera } else { crate::Icon::CameraOff },
+                Tone::Secondary,
+                17.0,
+            ))
+            .on_press_maybe((!join.devices_loading).then_some(AppMessage::RefreshMeetingCameras))
+            .padding([4, 4])
+            .style(ui_button(Tone::Transparent, Tone::Hover, Tone::Text, 4.0)),
+            tr("Refresh cameras"),
+        ),
+        camera_picker,
+        camera_toggle,
+        container(space::vertical())
+            .width(1)
+            .height(20)
+            .style(ui_surface(Tone::Border, false, 0.0)),
+        blur_picker,
     ]
-    .height(if narrow { iced::Length::Shrink } else { Fill }))
+    .spacing(8)
+    .padding([8, 12])
+    .align_y(Alignment::Center)
+    .width(Fill);
+
+    let camera = container(
+        column![
+            container(preview)
+                .width(Fill)
+                .height(if narrow { iced::Length::Fixed(panel_height) } else { Fill })
+                .style(ui_surface(Tone::TopBar, false, 0.0)),
+            crate::divider(),
+            camera_toolbar,
+        ]
+        .height(if narrow { iced::Length::Shrink } else { Fill }),
+    )
     .width(Fill)
-    .height(if narrow { iced::Length::Shrink } else { Fill })
+    .height(if narrow { iced::Length::Shrink } else { iced::Length::Fixed(panel_height) })
     .clip(true)
-    .style(ui_surface(Tone::Surface, true, 8.0));
-    let mut audio = column![
-        row![
-            crate::icon_tone(crate::Icon::AudioSelected, Tone::Accent, 22.0),
-            text(tr("Computer audio")).size(16).font(semibold())
-        ]
-        .spacing(12)
-        .padding(20)
-        .align_y(Alignment::Center),
-        crate::divider(),
-    ]
-    .spacing(0);
-    for (input, title, devices, selected, icon) in [
+    .style(ui_surface(Tone::Surface, true, 6.0));
+
+    let mut computer_audio_rows = column![].spacing(10).width(Fill);
+    for (input, devices, selected, icon) in [
         (
             true,
-            tr("Microphone"),
             &state.audio_devices.inputs,
             &state.preferences.audio_input,
-            crate::Icon::Microphone,
+            if join.microphone_muted || join.no_audio {
+                crate::Icon::MicrophoneOff
+            } else {
+                crate::Icon::Microphone
+            },
         ),
         (
             false,
-            tr("Speaker"),
             &state.audio_devices.outputs,
             &state.preferences.audio_output,
             crate::Icon::Speaker,
@@ -625,150 +699,184 @@ fn prejoin_body(state: &TeamsApp, size: iced::Size) -> Element<'_, AppMessage> {
             .find(|choice| choice.key == *selected)
             .cloned();
         let mut controls = row![
-            crate::icon_tone(icon, Tone::Secondary, 22.0),
-            column![
-                text(title).size(13).style(ui_text(Tone::Secondary)),
-                pick_list(choices, selection, move |choice| if input {
-                    AppMessage::SelectAudioInput(choice.key)
-                } else {
-                    AppMessage::SelectAudioOutput(choice.key)
-                })
-                .text_size(14)
-                .padding([6, 10])
-                .style(crate::appearance::ui_pick_list())
-                .width(Fill)
-            ]
-            .spacing(6)
+            crate::icon_tone(icon, Tone::Secondary, 17.0),
+            pick_list(choices, selection, move |choice| if input {
+                AppMessage::SelectAudioInput(choice.key)
+            } else {
+                AppMessage::SelectAudioOutput(choice.key)
+            })
+            .text_size(13)
+            .padding([4, 6])
+            .style(prejoin_inline_pick_list())
+            .menu_style(crate::appearance::ui_combo_menu())
             .width(Fill),
         ]
-        .spacing(12)
-        .align_y(Alignment::Center);
+        .spacing(8)
+        .align_y(Alignment::Center)
+        .width(Fill);
         if input {
             controls = controls.push(
-                iced::widget::toggler(!join.microphone_muted)
-                    .label(if join.microphone_muted {
-                        tr("Off")
-                    } else {
-                        tr("On")
-                    })
-                    .text_size(12)
+                iced::widget::toggler(!join.microphone_muted && !join.no_audio)
                     .size(18)
                     .on_toggle(|enabled| AppMessage::MeetingMicrophoneMuted(!enabled)),
             );
         }
-        audio = audio.push(container(controls).padding([12, 20]));
+        computer_audio_rows = computer_audio_rows.push(controls);
     }
-    audio = audio.push(
-        container(
-            column![
-                text(if join.chat_target.as_ref().is_some_and(|target| target.callee().is_some()) {
-                    if join.microphone_muted { tr("Your microphone will be off when you start the call.") }
-                    else { tr("Your microphone will turn on when the other person answers.") }
-                } else if join.microphone_muted {
-                    tr("Your microphone will be off when you join.")
-                } else {
-                    tr("Your microphone will turn on when the meeting confirms audio.")
-                })
-                .size(13)
-                .style(ui_text(Tone::Secondary)),
-                text(if join.chat_target.as_ref().is_some_and(|target| target.callee().is_some()) {
-                    tr("The camera will turn on after the other person answers.")
-                } else {
-                    tr("The camera will turn on after the meeting confirms audio.")
-                })
-                    .size(12)
-                    .style(ui_text(Tone::Muted)),
+
+    let computer_audio_card = container(
+        column![
+            button(
+                row![
+                    prejoin_radio(!join.no_audio),
+                    text(tr("Computer audio"))
+                        .size(13.5)
+                        .font(semibold())
+                        .style(ui_text(if join.no_audio { Tone::Secondary } else { Tone::Text })),
+                ]
+                .spacing(10)
+                .align_y(Alignment::Center)
+                .width(Fill),
+            )
+            .width(Fill)
+            .padding([12, 16])
+            .on_press(AppMessage::MeetingAudioMode(false))
+            .style(ui_button(Tone::Transparent, Tone::Hover, Tone::Text, 0.0)),
+            crate::divider(),
+            container(computer_audio_rows).padding([12, 16]).width(Fill),
+        ]
+        .spacing(0)
+        .width(Fill),
+    )
+    .width(Fill)
+    .height(if narrow { iced::Length::Shrink } else { Fill })
+    .clip(true)
+    .style(ui_surface(Tone::Surface, true, 6.0));
+
+    let no_audio_card = container(
+        button(
+            row![
+                prejoin_radio(join.no_audio),
+                text(tr("Don't use audio"))
+                    .size(13.5)
+                    .font(if join.no_audio { semibold() } else { crate::typography::regular() })
+                    .style(ui_text(if join.no_audio { Tone::Text } else { Tone::Secondary })),
             ]
-            .spacing(8),
+            .spacing(10)
+            .align_y(Alignment::Center)
+            .width(Fill),
         )
-        .padding([12, 20]),
-    );
-    let audio = container(iced::widget::scrollable(audio).height(if narrow { iced::Length::Shrink } else { Fill }))
         .width(Fill)
-        .height(if narrow { iced::Length::Shrink } else { Fill })
-        .style(ui_surface(Tone::Surface, true, 8.0));
-    let content_width = (size.width - 40.0).clamp(280.0, 1080.0);
+        .padding([11, 16])
+        .on_press(AppMessage::MeetingAudioMode(true))
+        .style(ui_button(Tone::Transparent, Tone::Hover, Tone::Text, 0.0)),
+    )
+    .width(Fill)
+    .height(iced::Length::Shrink)
+    .clip(true)
+    .style(ui_surface(Tone::Surface, true, 6.0));
+
+    let audio = column![computer_audio_card, no_audio_card]
+        .spacing(8)
+        .width(Fill)
+        .height(if narrow { iced::Length::Shrink } else { iced::Length::Fixed(panel_height) });
+
+    let content_width = (size.width - 48.0).clamp(280.0, 860.0);
     let panels: Element<'_, AppMessage> = if narrow {
-        column![camera, audio].spacing(16).width(Fill).into()
+        column![camera, audio].spacing(12).width(Fill).into()
     } else {
         row![
-            container(camera).width(iced::Length::FillPortion(6)).height(Fill),
-            container(audio).width(iced::Length::FillPortion(5)).height(Fill)
+            container(camera).width(iced::Length::FillPortion(11)),
+            container(audio).width(iced::Length::FillPortion(9)),
         ]
-        .spacing(16)
-        .height(Fill)
+        .spacing(12)
         .width(Fill)
         .into()
     };
+
     let account = container(
         row![
-            state.photo_avatar(&state.user_name, Some(&state.user_id), 40.0),
+            state.photo_avatar(&state.user_name, Some(&state.user_id), 36.0),
             column![
-                text(&state.user_name).size(14).font(semibold()),
+                text(&state.user_name).size(13.5).font(semibold()),
                 text(&state.user_email)
                     .size(12)
-                    .style(ui_text(Tone::Secondary))
+                    .style(ui_text(Tone::Secondary)),
             ]
-            .spacing(4)
+            .spacing(2)
             .width(Fill),
         ]
-        .spacing(12)
+        .spacing(10)
         .align_y(Alignment::Center)
         .width(Fill),
     )
-    .padding(16)
-    .width(Fill)
-    .max_width(360)
-    .style(ui_surface(Tone::Surface, false, 4.0));
-    let mut body = column![
-        row![space::horizontal(), account].width(Fill).align_y(Alignment::Center),
-        column![
-            crate::brand_logo(40.0),
-            text(&join.subject)
-                .size(if narrow { 20 } else { 24 })
-                .font(semibold())
+    .padding([10, 14])
+    .width(iced::Length::Fixed(content_width.min(310.0)))
+    .style(ui_surface(Tone::Surface, true, 6.0));
+
+    let mut heading = column![
+        crate::brand_logo(38.0),
+        text(&join.subject)
+            .size(if narrow { 18 } else { 20 })
+            .font(semibold())
+            .align_x(Alignment::Center)
+            .width(Fill),
+    ]
+    .spacing(8)
+    .align_x(Alignment::Center)
+    .width(Fill);
+    if let Some(schedule) = join.details.as_ref().and_then(prejoin_schedule_line) {
+        heading = heading.push(
+            text(schedule)
+                .size(12.5)
+                .style(ui_text(Tone::Secondary))
                 .align_x(Alignment::Center)
                 .width(Fill),
-        ]
-        .spacing(12)
-        .align_x(Alignment::Center)
-        .width(Fill),
-        panels,
-    ]
-    .spacing(16)
-    .width(Fill)
-    .height(if narrow { iced::Length::Shrink } else { Fill })
-    .align_x(Alignment::Center);
+        );
+    }
+
+    let mut stage = column![heading, panels]
+        .spacing(16)
+        .width(Fill)
+        .align_x(Alignment::Center);
+
     if join.editing_link {
-        body = body.push(
+        stage = stage.push(
             text_input(tr("Paste the meeting link"), &join.input)
                 .id("meeting-link")
                 .on_input(AppMessage::MeetingLinkChanged)
-                .size(14),
+                .size(13.5),
         );
     }
-    let mut footer = column![].spacing(12).width(Fill);
     if let Some(error) = join.error.as_ref().or(state.audio_devices_error.as_ref()) {
-        footer = footer.push(text(error).size(14).style(ui_text(Tone::Danger)));
+        stage = stage.push(text(error).size(13).style(ui_text(Tone::Danger)));
     }
-    if join.error.is_none() && state.native_call_snapshot.as_ref().is_some_and(|snapshot| snapshot.phase == crate::native_call::Phase::Ended) {
-        footer = footer.push(text(if join.chat_target.as_ref().is_some_and(|target| target.callee().is_some()) {
-            tr("The call ended. You can call again.")
-        } else {
-            tr("The meeting ended. You can try joining again.")
-        })
-            .size(14).style(ui_text(Tone::Secondary)));
+    if join.error.is_none()
+        && state
+            .native_call_snapshot
+            .as_ref()
+            .is_some_and(|snapshot| snapshot.phase == crate::native_call::Phase::Ended)
+    {
+        stage = stage.push(
+            text(if join.chat_target.as_ref().is_some_and(|target| target.callee().is_some()) {
+                tr("The call ended. You can call again.")
+            } else {
+                tr("The meeting ended. You can try joining again.")
+            })
+            .size(13)
+            .style(ui_text(Tone::Secondary)),
+        );
     }
     if join.details.as_ref().is_some_and(|event| event.cancelled) {
-        footer = footer.push(
+        stage = stage.push(
             text(tr("Meeting canceled"))
-                .size(14)
+                .size(13)
                 .style(ui_text(Tone::Danger)),
         );
     }
     let ready = state.demo_mode || state.call_hub.context().is_some();
     if !ready {
-        footer = footer.push(
+        stage = stage.push(
             row![
                 text(
                     state
@@ -780,71 +888,98 @@ fn prejoin_body(state: &TeamsApp, size: iced::Size) -> Element<'_, AppMessage> {
                 .style(ui_text(Tone::Secondary))
                 .width(Fill),
                 button(text(tr("Reconnect")).size(13))
-                    .padding([8, 12])
+                    .padding([6, 12])
                     .on_press(AppMessage::ReconnectMeetingSignaling)
                     .style(ui_button(Tone::Surface, Tone::Hover, Tone::Text, 4.0)),
             ]
             .spacing(12)
-            .align_y(Alignment::Center),
+            .align_y(Alignment::Center)
+            .width(Fill),
         );
     }
+
     let link_action: Element<'_, AppMessage> = if join.chat_target.is_none() {
-        button(text(tr("Change meeting link")).size(13))
+        button(text(tr("Change meeting link")).size(12.5))
             .on_press(AppMessage::EditMeetingLink)
-            .style(ui_button(Tone::Transparent, Tone::Hover, Tone::Accent, 4.0)).into()
-    } else if join.chat_target.as_ref().is_some_and(|target| target.callee().is_some()) {
-        text(tr("Call")).size(13).style(ui_text(Tone::Secondary)).into()
-    } else { text(tr("Meeting")).size(13).style(ui_text(Tone::Secondary)).into() };
-    footer = footer.push(
-        row![
-            link_action,
-            space::horizontal(),
-            button(text(tr("Cancel")).size(14))
-                .padding([10, 18])
-                .on_press(AppMessage::CloseMeeting)
-                .style(|theme: &iced::Theme, status| {
-                    let mut style = ui_button(Tone::Surface, Tone::Hover, Tone::Text, 4.0)(theme, status);
-                    style.border = iced::Border::default()
-                        .rounded(4.0)
-                        .width(1.0)
-                        .color(crate::appearance::tone(theme, Tone::MenuBorder));
-                    style
-                }),
-            button(text(if join.chat_target.as_ref().is_some_and(|t| t.callee().is_some()) { tr("Call now") } else { tr("Join now") }).size(14).font(semibold()))
-                .padding([10, 18])
-                .on_press_maybe(
-                    (join.invitation().is_ok() && !join.devices_loading && !join.camera_starting
-                        && state.native_call.is_none()
-                        && ready
-                        && !join.details.as_ref().is_some_and(|event| event.cancelled))
-                    .then_some(AppMessage::JoinNativeMeeting)
-                )
-                .style(ui_button(
-                    Tone::Primary,
-                    Tone::SelectedHover,
-                    Tone::OnPrimary,
-                    4.0
-                )),
-        ]
-        .spacing(10)
-        .align_y(Alignment::Center),
-    );
-    let middle: Element<'_, AppMessage> = if narrow {
-        iced::widget::scrollable(body).height(Fill).width(Fill).into()
+            .padding([4, 6])
+            .style(ui_button(Tone::Transparent, Tone::Hover, Tone::Accent, 4.0))
+            .into()
     } else {
-        body.into()
+        space::horizontal().width(0).into()
     };
-    let sheet = column![
-        middle,
-        crate::divider(),
-        container(footer).padding([12, 0]).width(Fill),
+
+    let actions = row![
+        link_action,
+        space::horizontal(),
+        button(text(tr("Cancel")).size(13.5))
+            .padding([7, 16])
+            .on_press(AppMessage::CloseMeeting)
+            .style(|theme: &iced::Theme, status| {
+                let mut style = ui_button(Tone::Surface, Tone::Hover, Tone::Text, 4.0)(theme, status);
+                style.border = iced::Border::default()
+                    .rounded(4.0)
+                    .width(1.0)
+                    .color(crate::appearance::tone(theme, Tone::MenuBorder));
+                style
+            }),
+        button(
+            text(if join.chat_target.as_ref().is_some_and(|t| t.callee().is_some()) {
+                tr("Call now")
+            } else {
+                tr("Join now")
+            })
+            .size(13.5)
+            .font(semibold()),
+        )
+        .padding([7, 18])
+        .on_press_maybe(
+            (join.invitation().is_ok()
+                && !join.devices_loading
+                && !join.camera_starting
+                && state.native_call.is_none()
+                && ready
+                && !join.details.as_ref().is_some_and(|event| event.cancelled))
+            .then_some(AppMessage::JoinNativeMeeting),
+        )
+        .style(ui_button(
+            Tone::Primary,
+            Tone::SelectedHover,
+            Tone::OnPrimary,
+            4.0,
+        )),
     ]
-    .spacing(0)
-    .width(iced::Length::Fixed(content_width))
-    .height(Fill)
-    .align_x(Alignment::Center);
+    .spacing(8)
+    .align_y(Alignment::Center)
+    .width(Fill);
+
+    stage = stage.push(actions);
+
+    let sheet: Element<'_, AppMessage> = if narrow {
+        iced::widget::scrollable(
+            column![account, stage]
+                .spacing(16)
+                .width(iced::Length::Fixed(content_width))
+                .align_x(Alignment::Center),
+        )
+        .height(Fill)
+        .width(iced::Length::Fixed(content_width))
+        .into()
+    } else {
+        column![
+            account,
+            space::vertical().height(Fill),
+            stage,
+            space::vertical().height(Fill),
+        ]
+        .spacing(12)
+        .width(iced::Length::Fixed(content_width))
+        .height(Fill)
+        .align_x(Alignment::Center)
+        .into()
+    };
+
     container(sheet)
-        .padding(20)
+        .padding([12, 24])
         .center_x(Fill)
         .width(Fill)
         .height(Fill)
@@ -1411,8 +1546,8 @@ fn content_rail(roster: &[crate::call_roster::RosterFace], requested_page: usize
 
 /// Rows that fit beside shared content after the pinned self tile and pager.
 fn rail_rows(height: f32) -> usize {
-    let available = (height - 168.0).max(72.0);
-    ((available / 86.0).floor() as usize).clamp(2, 7)
+    let available = (height - 260.0).max(120.0);
+    ((available / 145.0).floor() as usize).clamp(2, 4)
 }
 
 fn stage_is_sharing(join: &Prejoin, snapshot: &crate::native_call::Snapshot) -> bool {
@@ -1618,6 +1753,13 @@ fn shared_content<'a>(
     container(stack![picture, overlay]).width(Fill).height(Fill).padding(8).into()
 }
 
+fn shared_self_tile_size(rail_inner_w: f32, stage_h: f32) -> (f32, f32) {
+    let w = rail_inner_w.max(160.0).round();
+    let max_h = (stage_h * 0.30).clamp(112.0, 210.0);
+    let h = (w * 9.0 / 16.0).min(max_h).round();
+    (w, h)
+}
+
 fn shared_stage<'a>(
     state: &'a TeamsApp,
     join: &'a Prejoin,
@@ -1627,13 +1769,24 @@ fn shared_stage<'a>(
 ) -> Element<'a, AppMessage> {
     let rows = rail_rows(stage_h);
     let rail = content_rail(&snapshot.roster, join.gallery_page, rows);
-    let rail_width = (usable_width * 0.36).clamp(200.0, 460.0);
+    let has_others = !rail.visible.is_empty();
+    let rail_width = if has_others {
+        (usable_width * 0.28).clamp(220.0, 380.0)
+    } else {
+        (usable_width * 0.22).clamp(220.0, 336.0)
+    };
     let gap = 6.0;
-    let tile_w = ((rail_width - 16.0 - gap) / RAIL_COLUMNS as f32).max(96.0);
+    let rail_inner = (rail_width - 16.0).max(160.0);
+    let tile_w = ((rail_inner - gap) / RAIL_COLUMNS as f32).max(96.0);
+    let grid_w = tile_w * RAIL_COLUMNS as f32 + gap * (RAIL_COLUMNS - 1) as f32;
     let pager_h = if rail.pages > 1 { 32.0 } else { 0.0 };
-    let self_h = if rail.self_index.is_some() { 108.0 } else { 0.0 };
-    let grid_h = (stage_h - self_h - pager_h - 24.0).max(120.0);
-    let tile_h = ((grid_h - gap * rows.saturating_sub(1) as f32) / rows as f32).clamp(56.0, 132.0);
+    let (self_w, self_h) = if rail.self_index.is_some() {
+        shared_self_tile_size(if has_others { grid_w } else { rail_inner }, stage_h)
+    } else {
+        (0.0, 0.0)
+    };
+    let grid_h = (stage_h - self_h - pager_h - 28.0).max(120.0);
+    let tile_h = ((grid_h - gap * rows.saturating_sub(1) as f32) / rows as f32).clamp(84.0, 176.0);
     let mut grid = column![].spacing(gap);
     for chunk in rail.visible.chunks(RAIL_COLUMNS) {
         let mut line = row![].spacing(gap);
@@ -1648,11 +1801,16 @@ fn shared_stage<'a>(
         side = side.push(gallery_pager(rail.page, rail.pages));
     }
     if let Some(index) = rail.self_index {
-        side = side.push(rail_tile(state, snapshot, join, index, rail_width - 16.0, self_h));
+        side = side.push(rail_tile(state, snapshot, join, index, self_w, self_h));
     }
-    let side = container(side).width(rail_width).height(Fill).padding([4, 8]);
+    let rail_divider = container(space::vertical())
+        .width(1)
+        .height(Fill)
+        .style(ui_surface(Tone::Border, false, 0.0));
+    let side = container(side).width(rail_width).height(Fill).padding([8, 8]);
     row![
         container(shared_content(state, join, snapshot)).width(Fill).height(Fill),
+        rail_divider,
         side,
     ]
     .height(Fill)
@@ -1751,7 +1909,7 @@ fn people_gallery<'a>(
 
 fn microphone_icon(level: u8, muted: bool) -> Element<'static, AppMessage> {
     if muted {
-        return crate::icon_tone(crate::Icon::MicrophoneOff, Tone::Secondary, 22.0);
+        return crate::icon_tone(crate::Icon::MicrophoneOff, Tone::Secondary, 20.0);
     }
     use iced::widget::svg;
     static LEVELS: std::sync::OnceLock<[svg::Handle; 11]> = std::sync::OnceLock::new();
@@ -1762,7 +1920,7 @@ fn microphone_icon(level: u8, muted: bool) -> Element<'static, AppMessage> {
         svg::Handle::from_memory(base.replace("</svg>", &format!("{fill}</svg>")).into_bytes())
     }));
     let index = usize::from((level.min(100) + 5) / 10);
-    svg(handles[index].clone()).width(22).height(22)
+    svg(handles[index].clone()).width(20).height(20)
         .style(|theme, _| svg::Style { color: Some(crate::appearance::tone(theme, Tone::Accent)) })
         .into()
 }
@@ -1796,9 +1954,9 @@ fn screen_control<'a>(
 ) -> Element<'a, AppMessage> {
     call_control(
         crate::icon_tone(
-            crate::Icon::External,
+            crate::Icon::ShareScreen,
             if snapshot.screen_sharing { Tone::Accent } else { Tone::Secondary },
-            22.0,
+            20.0,
         ),
         tr("Share"),
         if snapshot.screen_sharing { tr("Stop sharing") } else { tr("Share screen") },
@@ -1809,8 +1967,8 @@ fn screen_control<'a>(
 
 fn control_glyph<'a>(icon: Element<'a, AppMessage>) -> Element<'a, AppMessage> {
     container(icon)
-        .width(28)
-        .height(28)
+        .width(26)
+        .height(26)
         .align_x(Alignment::Center)
         .align_y(Alignment::Center)
         .into()
@@ -1827,19 +1985,25 @@ fn call_control<'a>(
     let body: Element<'a, AppMessage> = if compact {
         glyph
     } else {
-        column![glyph, text(label).size(11).style(ui_text(Tone::Text))]
-            .spacing(2)
-            .align_x(Alignment::Center)
-            .into()
+        column![
+            glyph,
+            text(label)
+                .size(11)
+                .wrapping(iced::widget::text::Wrapping::None)
+                .style(ui_text(Tone::Text)),
+        ]
+        .spacing(2)
+        .align_x(Alignment::Center)
+        .into()
     };
     let control = button(body)
         .padding(if compact {
             iced::Padding::from(6)
         } else {
-            iced::Padding { top: 2.0, right: 10.0, bottom: 2.0, left: 10.0 }
+            iced::Padding { top: 4.0, right: 8.0, bottom: 4.0, left: 8.0 }
         })
         .on_press_maybe(action)
-        .style(ui_button(Tone::Transparent, Tone::Hover, Tone::Text, 5.0));
+        .style(ui_button(Tone::Transparent, Tone::Hover, Tone::Text, 6.0));
     crate::hint(control, description)
 }
 
@@ -1847,7 +2011,7 @@ fn people_control<'a>(open: bool, count: usize, compact: bool) -> Element<'a, Ap
     let icon = crate::icon_tone(
         crate::Icon::GroupMembers,
         if open { Tone::Accent } else { Tone::Secondary },
-        22.0,
+        20.0,
     );
     let glyph: Element<'a, AppMessage> = if count == 0 {
         control_glyph(icon)
@@ -1861,7 +2025,7 @@ fn people_control<'a>(open: bool, count: usize, compact: bool) -> Element<'a, Ap
             .spacing(3)
             .align_y(Alignment::Center),
         )
-        .height(28)
+        .height(26)
         .align_x(Alignment::Center)
         .align_y(Alignment::Center)
         .into()
@@ -1869,15 +2033,25 @@ fn people_control<'a>(open: bool, count: usize, compact: bool) -> Element<'a, Ap
     let body: Element<'a, AppMessage> = if compact {
         glyph
     } else {
-        column![glyph, text(tr("People")).size(11).style(ui_text(Tone::Text))]
-            .spacing(2)
-            .align_x(Alignment::Center)
-            .into()
+        column![
+            glyph,
+            text(tr("People"))
+                .size(11)
+                .wrapping(iced::widget::text::Wrapping::None)
+                .style(ui_text(Tone::Text)),
+        ]
+        .spacing(2)
+        .align_x(Alignment::Center)
+        .into()
     };
     let control = button(body)
-        .padding(if compact { iced::Padding::from(6) } else { iced::Padding { top: 2.0, right: 10.0, bottom: 2.0, left: 10.0 } })
+        .padding(if compact {
+            iced::Padding::from(6)
+        } else {
+            iced::Padding { top: 4.0, right: 8.0, bottom: 4.0, left: 8.0 }
+        })
         .on_press(AppMessage::ToggleCallPanel(CallPanel::Participants))
-        .style(ui_button(Tone::Transparent, Tone::Hover, Tone::Text, 5.0));
+        .style(ui_button(Tone::Transparent, Tone::Hover, Tone::Text, 6.0));
     crate::hint(control, tr("Show participants"))
 }
 
@@ -1892,21 +2066,27 @@ fn media_control<'a>(
 ) -> Element<'a, AppMessage> {
     let toggle = crate::hint(
         button(control_glyph(icon))
-            .width(28)
-            .height(28)
+            .width(26)
+            .height(26)
             .padding(0)
             .on_press_maybe(action.clone())
             .style(ui_button(Tone::Transparent, Tone::Hover, Tone::Text, 5.0)),
         description,
     );
     let chevron = crate::hint(
-        button(crate::icon_tone(
-            crate::Icon::ChevronDown,
-            if open { Tone::Accent } else { Tone::Secondary },
-            11.0,
-        ))
+        button(
+            container(crate::icon_tone(
+                crate::Icon::ChevronDown,
+                if open { Tone::Accent } else { Tone::Secondary },
+                11.0,
+            ))
+            .width(Fill)
+            .height(Fill)
+            .align_x(Alignment::Center)
+            .align_y(Alignment::Center),
+        )
         .width(16)
-        .height(28)
+        .height(26)
         .padding(0)
         .on_press(AppMessage::ToggleCallPanel(panel))
         .style(ui_button(
@@ -1921,14 +2101,22 @@ fn media_control<'a>(
     if compact {
         return icons.into();
     }
-    let caption = button(text(label).size(11).style(ui_text(Tone::Text)))
-        .padding(0)
-        .on_press_maybe(action)
-        .style(ui_button(Tone::Transparent, Tone::Hover, Tone::Text, 4.0));
-    column![icons, caption]
-        .spacing(2)
-        .align_x(Alignment::Center)
-        .into()
+    let caption = button(
+        text(label)
+            .size(11)
+            .wrapping(iced::widget::text::Wrapping::None)
+            .style(ui_text(Tone::Text)),
+    )
+    .padding(0)
+    .on_press_maybe(action)
+    .style(ui_button(Tone::Transparent, Tone::Hover, Tone::Text, 4.0));
+    container(
+        column![icons, caption]
+            .spacing(2)
+            .align_x(Alignment::Center),
+    )
+    .padding(iced::Padding { top: 4.0, right: 8.0, bottom: 4.0, left: 8.0 })
+    .into()
 }
 
 fn elapsed_label(start: Option<std::time::Instant>) -> String {
@@ -2466,13 +2654,13 @@ fn raise_hand_control<'a>(
         .filter(|person| (person.hand_raised || (person.is_self && snapshot.hand_raised)) && !person.is_waiting)
         .count();
     let icon: Element<'a, AppMessage> = if raised {
-        crate::reaction_catalog::glyph(&crate::call_reactions::raise_hand_token(None), 22.0)
-            .unwrap_or_else(|| crate::icon_tone(crate::Icon::EmojiHands, Tone::Accent, 22.0))
+        crate::reaction_catalog::glyph(&crate::call_reactions::raise_hand_token(None), 20.0)
+            .unwrap_or_else(|| crate::icon_tone(crate::Icon::EmojiHands, Tone::Accent, 20.0))
     } else {
         crate::icon_tone(
             crate::Icon::EmojiHands,
             if available { Tone::Secondary } else { Tone::Muted },
-            22.0,
+            20.0,
         )
     };
     let glyph: Element<'a, AppMessage> = if raised_count == 0 {
@@ -2489,7 +2677,7 @@ fn raise_hand_control<'a>(
             .spacing(3)
             .align_y(Alignment::Center),
         )
-        .height(28)
+        .height(26)
         .align_x(Alignment::Center)
         .align_y(Alignment::Center)
         .into()
@@ -2498,10 +2686,16 @@ fn raise_hand_control<'a>(
     let body: Element<'a, AppMessage> = if compact {
         glyph
     } else {
-        column![glyph, text(label).size(11).style(ui_text(Tone::Text))]
-            .spacing(2)
-            .align_x(Alignment::Center)
-            .into()
+        column![
+            glyph,
+            text(label)
+                .size(11)
+                .wrapping(iced::widget::text::Wrapping::None)
+                .style(ui_text(Tone::Text)),
+        ]
+        .spacing(2)
+        .align_x(Alignment::Center)
+        .into()
     };
     let description = if !connected || !snapshot.can_raise_hand {
         tr("Raise hand unavailable in this call")
@@ -2514,7 +2708,7 @@ fn raise_hand_control<'a>(
         .padding(if compact {
             iced::Padding::from(6)
         } else {
-            iced::Padding { top: 2.0, right: 10.0, bottom: 2.0, left: 10.0 }
+            iced::Padding { top: 4.0, right: 8.0, bottom: 4.0, left: 8.0 }
         })
         .on_press_maybe(available.then_some(AppMessage::ToggleRaiseHand))
         .style(move |theme: &iced::Theme, status| {
@@ -2522,11 +2716,11 @@ fn raise_hand_control<'a>(
                 if raised { Tone::Selected } else { Tone::Transparent },
                 Tone::Hover,
                 Tone::Text,
-                5.0,
+                6.0,
             )(theme, status);
             if raised {
                 style.border = iced::Border::default()
-                    .rounded(5.0)
+                    .rounded(6.0)
                     .width(1.0)
                     .color(crate::appearance::rgb(0xe0a82e));
             }
@@ -2568,7 +2762,7 @@ fn native_view_at<'a>(
     let camera = media_control(
         crate::icon_tone(
             if snapshot.camera_enabled { crate::Icon::Camera } else { crate::Icon::CameraOff },
-            if snapshot.camera_enabled { Tone::Accent } else { Tone::Secondary }, 22.0,
+            if snapshot.camera_enabled { Tone::Accent } else { Tone::Secondary }, 20.0,
         ),
         tr("Camera"),
         if !connected && direct { tr("The camera turns on when the other person answers") }
@@ -2590,7 +2784,7 @@ fn native_view_at<'a>(
             } else {
                 Tone::Muted
             },
-            22.0,
+            20.0,
         ),
         tr("React"),
         if react_available {
@@ -2609,7 +2803,7 @@ fn native_view_at<'a>(
     );
     let chat_available = connected && snapshot.chat_target.is_some();
     let chat = call_control(crate::icon_tone(crate::Icon::Chat,
-            if join.call_panel == Some(CallPanel::Chat) { Tone::Accent } else if chat_available { Tone::Secondary } else { Tone::Muted }, 22.0),
+            if join.call_panel == Some(CallPanel::Chat) { Tone::Accent } else if chat_available { Tone::Secondary } else { Tone::Muted }, 20.0),
         "Chat", if snapshot.chat_target.is_none() { tr("Chat unavailable for this invitation") } else if direct { tr("Open call chat") } else { tr("Open meeting chat") },
         chat_available.then_some(AppMessage::ToggleCallPanel(CallPanel::Chat)),
         compact);
@@ -2620,43 +2814,54 @@ fn native_view_at<'a>(
             | crate::native_call::Phase::Ended
             | crate::native_call::Phase::Failed
     );
+    let leave_icon_pill = container(crate::icon_tone(
+        crate::Icon::CallEnd,
+        if call_ended { Tone::Text } else { Tone::OnPrimary },
+        18.0,
+    ))
+    .width(40)
+    .height(26)
+    .align_x(Alignment::Center)
+    .align_y(Alignment::Center)
+    .style(move |theme: &iced::Theme| {
+        if call_ended {
+            let mut style = ui_surface(Tone::Surface, false, 6.0)(theme);
+            style.border = iced::Border::default()
+                .rounded(6.0)
+                .width(1.0)
+                .color(crate::appearance::tone(theme, Tone::MenuBorder));
+            style
+        } else {
+            container::Style {
+                background: Some(crate::appearance::rgb(0xc4314b).into()),
+                border: iced::Border::default().rounded(6.0),
+                ..Default::default()
+            }
+        }
+    });
     let leave_body: Element<'a, AppMessage> = if compact {
-        crate::icon_tone(crate::Icon::Calls, if call_ended { Tone::Text } else { Tone::OnPrimary }, 18.0)
+        leave_icon_pill.into()
     } else {
-        row![
-            crate::icon_tone(crate::Icon::Calls, if call_ended { Tone::Text } else { Tone::OnPrimary }, 16.0),
-            text(leave_label).size(13).font(semibold()),
+        column![
+            leave_icon_pill,
+            text(leave_label)
+                .size(11)
+                .wrapping(iced::widget::text::Wrapping::None)
+                .style(ui_text(Tone::Text)),
         ]
-        .spacing(7)
-        .align_y(Alignment::Center)
+        .spacing(2)
+        .align_x(Alignment::Center)
         .into()
     };
     let leave = crate::hint(
         button(leave_body)
-            .padding(if compact { [8, 12] } else { [8, 16] })
+            .padding(if compact {
+                iced::Padding::from(4)
+            } else {
+                iced::Padding { top: 4.0, right: 8.0, bottom: 4.0, left: 8.0 }
+            })
             .on_press(leave_message)
-            .style(move |theme: &iced::Theme, status| {
-                if call_ended {
-                    let mut style = ui_button(Tone::Surface, Tone::Hover, Tone::Text, 4.0)(theme, status);
-                    style.border = iced::Border::default()
-                        .rounded(4.0)
-                        .width(1.0)
-                        .color(crate::appearance::tone(theme, Tone::MenuBorder));
-                    style
-                } else {
-                    let bg = match status {
-                        button::Status::Hovered => crate::appearance::rgb(0xa8283e),
-                        button::Status::Pressed => crate::appearance::rgb(0x8e2033),
-                        _ => crate::appearance::rgb(0xc4314b),
-                    };
-                    button::Style {
-                        background: Some(bg.into()),
-                        text_color: iced::Color::WHITE,
-                        border: iced::Border::default().rounded(4.0),
-                        ..Default::default()
-                    }
-                }
-            }),
+            .style(ui_button(Tone::Transparent, Tone::Hover, Tone::Text, 6.0)),
         leave_hint,
     );
     let mut heading = row![
@@ -2668,46 +2873,41 @@ fn native_view_at<'a>(
         heading = heading.push(text(crate::preview_line(&join.subject, chars)).size(12).font(semibold()).width(Fill)
             .wrapping(iced::widget::text::Wrapping::None).style(ui_text(Tone::Text)));
     }
-    let toolbar_divider = container(space::vertical())
-        .width(1)
-        .height(26)
-        .style(ui_surface(Tone::Border, false, 0.0));
+    let toolbar_divider = container(
+        container(space::vertical())
+            .width(1)
+            .height(28)
+            .style(ui_surface(Tone::Border, false, 0.0)),
+    )
+    .padding([0, 6]);
     let docked = state.call_window.is_none();
-    let dock_toggle = crate::hint(
-        button(text(if docked { tr("Pop out") } else { tr("Dock") }).size(12))
-            .padding([6, 10])
-            .on_press(AppMessage::ToggleCallWindowDock)
-            .style(|theme: &iced::Theme, status| {
-                let mut style = ui_button(Tone::Surface, Tone::Hover, Tone::Text, 4.0)(theme, status);
-                style.border = iced::Border::default()
-                    .rounded(4.0)
-                    .width(1.0)
-                    .color(crate::appearance::tone(theme, Tone::MenuBorder));
-                style
-            }),
+    let dock_toggle = call_control(
+        crate::icon_tone(crate::Icon::External, Tone::Secondary, 20.0),
+        if docked { tr("Pop out") } else { tr("Dock") },
         if docked {
             tr("Open call in a separate window")
         } else {
             tr("Dock call inside the main window")
         },
+        Some(AppMessage::ToggleCallWindowDock),
+        compact,
     );
     let toolbar = container(row![
         container(heading).width(Fill),
         row![
-            mic,
-            camera,
-            screen_control(snapshot, connected, compact),
-            toolbar_divider,
-            react,
-            raise_hand,
             chat,
             people,
+            raise_hand,
+            react,
+            dock_toggle,
+            toolbar_divider,
+            camera,
+            mic,
+            screen_control(snapshot, connected, compact),
+            leave,
         ]
-        .spacing(6)
+        .spacing(4)
         .align_y(Alignment::Center),
-        container(row![dock_toggle, leave].spacing(8).align_y(Alignment::Center))
-            .width(Fill)
-            .align_x(iced::alignment::Horizontal::Right),
     ].align_y(Alignment::Center).padding([6, 16]))
         .width(Fill).style(ui_surface(Tone::TopBar, true, 0.0));
 
@@ -2949,15 +3149,25 @@ mod signaling_feedback_tests {
             if index == 90 { person.is_waiting = true; }
             crowd.push(person);
         }
-        let rail = content_rail(&crowd, 0, 7);
-        assert_eq!(rail.pages, 7);
-        assert_eq!(rail.visible.len(), 14);
+        let rail = content_rail(&crowd, 0, 4);
+        assert_eq!(rail.pages, 13);
+        assert_eq!(rail.visible.len(), 8);
         assert_eq!(rail.self_index, Some(0));
         assert!(rail.visible.iter().all(|index| *index != 0 && !crowd[*index].is_waiting));
-        let last = content_rail(&crowd, 99, 7);
-        assert_eq!(last.page, 6);
-        assert_eq!(last.visible.len(), 13);
-        assert_eq!(rail_rows(900.0), 7);
+        let last = content_rail(&crowd, 99, 4);
+        assert_eq!(last.page, 12);
+        assert_eq!(last.visible.len(), 1);
+        assert_eq!(rail_rows(900.0), 4);
+        for (rail_w, stage_h) in [(364.0, 950.0), (364.0, 900.0), (320.0, 950.0), (236.0, 500.0)] {
+            let (sw, sh) = shared_self_tile_size(rail_w, stage_h);
+            assert_eq!(sw, rail_w, "self tile must match full width of the two columns above");
+            let ratio = sw / sh;
+            assert!(
+                (ratio - 16.0 / 9.0).abs() < 0.05,
+                "self tile {sw}x{sh} should keep 16:9 proportion, got ratio {ratio:.2}"
+            );
+            assert!(sh >= 112.0 && sh <= 210.0);
+        }
         assert!(stage_is_sharing(
             &Prejoin::new(1, "Reunião".into(), String::new()),
             &crate::native_call::Snapshot { roster: crowd.clone(), ..Default::default() },

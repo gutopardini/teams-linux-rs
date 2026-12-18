@@ -411,6 +411,22 @@ struct IncomingCallNotice {
     signal: call_join::IncomingCallSignal,
 }
 
+const MAX_MESSAGE_TOASTS: usize = 3;
+const MESSAGE_TOAST_TTL: Duration = Duration::from_secs(8);
+
+#[derive(Clone, Debug)]
+struct MessageToast {
+    id: u64,
+    chat_id: String,
+    sender: String,
+    sender_id: Option<String>,
+    is_group: bool,
+    preview: String,
+    reply_draft: String,
+    sending_reply: bool,
+    reaction_picker_open: bool,
+}
+
 #[derive(Clone)]
 struct MeetingStartedNotice {
     id: String,
@@ -671,7 +687,7 @@ enum AppMessage {
     KeepOnlineChanged(bool),
     TestDesktopNotification,
     TestMeetingSound(alert_sounds::Cue),
-    DesktopIncomingCallAction(u64,String),
+    DesktopIncomingCallAction(u64, String, String),
     SkinToneChanged(preferences::SkinTone),
     ResetReading,
     SetFontFamily(preferences::FontFamily),
@@ -921,6 +937,7 @@ enum AppMessage {
     MeetingChatSent(u64, u64, u64, u64, meeting::ChatTarget, chat_state::SendAttempt, Result<(TeamsSession, GraphMessage), String>),
     ReconnectMeetingSignaling,
     MeetingMicrophoneMuted(bool),
+    MeetingAudioMode(bool),
     NativeCallPulse(u64, call_lifecycle::CallKey),
     NativeCallMute(bool),
     NativeCallVolume(u8),
@@ -1047,6 +1064,15 @@ enum AppMessage {
     AnswerIncomingCall { id: String, with_video: bool },
     DeclineIncomingCall(String),
     IncomingCallDeclined(Result<(), String>),
+    OpenMessageToast(String),
+    DismissMessageToast(String),
+    ExpireMessageToast(u64),
+    MessageToastReplyChanged(String, String),
+    MessageToastSendReply(String),
+    MessageToastReplySent(u64, String, Result<(TeamsSession, GraphMessage), String>),
+    ToggleMessageToastReactions(String),
+    MessageToastReact(String, &'static str),
+    MessageToastReacted(u64, String, Result<(), String>),
     OpenInlineImage(String),
     CloseImageViewer,
     NavigateImage(i8),
@@ -2229,6 +2255,8 @@ struct TeamsApp {
     media: images::MediaCache,
     image_viewer: Option<ImageViewer>,
     incoming_call_notices: VecDeque<IncomingCallNotice>,
+    message_toasts: VecDeque<MessageToast>,
+    message_toast_sequence: u64,
     meeting_started_notices: VecDeque<MeetingStartedNotice>,
     active_chat_meetings: HashMap<String, ActiveChatMeeting>,
     call_observer: Option<call_observer::Client>,
@@ -3613,6 +3641,18 @@ fn image_gallery(messages: &[GraphMessage], selected_url: &str) -> Vec<images::I
     gallery
 }
 
+fn route_call_sink_event(
+    call_hub: &call_hub::CallHub,
+    events: &tokio::sync::mpsc::Sender<ost::event_hub::TrouterEvent>,
+    event: ost::event_hub::TrouterEvent,
+) {
+    if event.kind == ost::event_hub::TrouterEventKind::CallSignal && !call_hub.has_active_call() {
+        let _ = events.try_send(event);
+    } else {
+        call_hub.handle_event(event);
+    }
+}
+
 impl TeamsApp {
     fn stop_trouter(&mut self) {
         self.call_hub.invalidate();
@@ -3639,6 +3679,7 @@ impl TeamsApp {
         self.reaction_names_requested.clear();
         self.mention_composer=mention_composer::State::default();
         self.incoming_call_notices.clear();
+        self.message_toasts.clear();
         self.meeting_started_notices.clear();
         self.active_chat_meetings.clear();
         if let Some(observer) = self.call_observer.take() {
@@ -3679,7 +3720,64 @@ impl TeamsApp {
                 };
 
                 runtime.block_on(async move {
-                    let call_sink: ost::trouter::CallEventSink = std::sync::Arc::new(move |event| call_hub.handle_event(event));
+                    let call_hub_for_sink = call_hub.clone();
+                    let events_for_sink = events_tx.clone();
+                    let call_sink: ost::trouter::CallEventSink = std::sync::Arc::new(move |event| {
+                        route_call_sink_event(&call_hub_for_sink, &events_for_sink, event);
+                    });
+                    let call_hub_for_defer = call_hub.clone();
+                    let defer_renewal: ost::trouter::RenewalDeferCheck =
+                        std::sync::Arc::new(move || call_hub_for_defer.has_active_call());
+                    let session_for_token = session.clone();
+                    let token_provider: ost::trouter::TokenProvider =
+                        std::sync::Arc::new(move || session_for_token.skype_token().ok());
+                    let diagnostics: ost::trouter::DiagnosticSink =
+                        std::sync::Arc::new(|diag| {
+                            use ost::trouter::TrouterDiagnostic;
+                            match diag {
+                                TrouterDiagnostic::Connected { ttl_secs } => {
+                                    live_trace::record("trouter_connected_v1", ttl_secs, 0, 0);
+                                }
+                                TrouterDiagnostic::RenewalDeferred { uptime_secs } => {
+                                    live_trace::record(
+                                        "trouter_renewal_deferred_v1",
+                                        uptime_secs,
+                                        0,
+                                        0,
+                                    );
+                                }
+                                TrouterDiagnostic::WsReconnectAttempt { attempt, reason } => {
+                                    live_trace::record(
+                                        "trouter_ws_reconnect_v1",
+                                        0,
+                                        attempt,
+                                        reason as usize,
+                                    );
+                                }
+                                TrouterDiagnostic::WsRecovered {
+                                    attempts,
+                                    uptime_secs,
+                                } => {
+                                    live_trace::record(
+                                        "trouter_ws_recovered_v1",
+                                        uptime_secs,
+                                        attempts,
+                                        0,
+                                    );
+                                }
+                                TrouterDiagnostic::Disconnected {
+                                    reason,
+                                    uptime_secs,
+                                } => {
+                                    live_trace::record(
+                                        "trouter_disconnected_v1",
+                                        uptime_secs,
+                                        reason as usize,
+                                        0,
+                                    );
+                                }
+                            }
+                        });
                     let mut shutdown = cancel_rx;
                     let mut backoff = 1u64;
                     loop {
@@ -3688,14 +3786,23 @@ impl TeamsApp {
                         }
                         let attempt_started = Instant::now();
                         let failure = if let Ok(token) = session.skype_token() {
-                            ost::trouter::connect_with_call_sink(
+                            ost::trouter::connect_with_options(
                                 &token,
                                 events_tx.clone(),
                                 shutdown.clone(),
-                                Some(call_sink.clone()),
+                                ost::trouter::TrouterOptions {
+                                    call_sink: Some(call_sink.clone()),
+                                    defer_renewal: Some(defer_renewal.clone()),
+                                    token_provider: Some(token_provider.clone()),
+                                    diagnostics: Some(diagnostics.clone()),
+                                },
                             )
-                            .await.err().map(|error| ost::trouter::connection_failure_code(&error))
-                        } else { Some("credential") };
+                            .await
+                            .err()
+                            .map(|error| ost::trouter::connection_failure_code(&error))
+                        } else {
+                            Some("credential")
+                        };
                         if *shutdown.borrow() {
                             break;
                         }
@@ -5764,6 +5871,10 @@ impl TeamsApp {
         self.forget_draft_formatting(key);
         self.draft_selection = None;
         self.drafts.remove(key);
+        self.formatting_open = false;
+        self.draft_preview_open = false;
+        self.composer_menu = None;
+        self.composer_emoji_open = false;
         self.link_editor_open = false;
         self.link_target = None;
         self.link_url.clear();
@@ -5850,6 +5961,8 @@ impl TeamsApp {
             media: images::MediaCache::default(),
             image_viewer: None,
             incoming_call_notices: VecDeque::new(),
+            message_toasts: VecDeque::new(),
+            message_toast_sequence: 0,
             meeting_started_notices: VecDeque::new(),
             active_chat_meetings: HashMap::new(),
             call_observer: None,
@@ -6200,11 +6313,36 @@ impl TeamsApp {
         self.calendar_events = calendar::demo_events();
         self.calendar_loaded = true;
         if std::env::args().any(|arg| matches!(arg.as_str(),"--meeting-demo" | "--meeting-stream-demo" | "--meeting-cycle-demo")) {
-            let mut join = meeting::Prejoin::new(1, "Pré-entrada de demonstração · dados fictícios".into(), "https://teams.microsoft.com/meet/123456?p=fixture".into());
+            let mut join = meeting::Prejoin::new(1, "Daily de Engenharia".into(), "https://teams.microsoft.com/meet/123456?p=fixture".into());
             join.devices_loading = false;
+            join.details = self.calendar_events.first().cloned();
             join.frame = Some(image::Handle::from_rgba(video::WIDTH, video::HEIGHT, (0..video::WIDTH * video::HEIGHT).flat_map(|pixel| if pixel % video::WIDTH < video::WIDTH / 2 { [180,50,60,255] } else { [45,90,180,255] }).collect::<Vec<_>>()));
             if std::env::args().any(|arg| matches!(arg.as_str(), "--meeting-demo" | "--meeting-stream-demo")) { join.frame = None; }
             self.prejoin = Some(join);
+        }
+        if std::env::args().any(|arg| arg == "--incoming-call-demo") {
+            self.incoming_call_notices.push_back(IncomingCallNotice {
+                id: "demo-incoming-call-1".into(),
+                caller_id: Some("11111111-1111-1111-1111-111111111111".into()),
+                caller_name: "Ana Beatriz Souza".into(),
+                is_video: false,
+                alert_visible: true,
+                signal: call_join::IncomingCallSignal::default(),
+            });
+        }
+        if std::env::args().any(|arg| arg == "--message-toast-demo") {
+            self.message_toast_sequence = self.message_toast_sequence.wrapping_add(1);
+            self.message_toasts.push_back(MessageToast {
+                id: self.message_toast_sequence,
+                chat_id: "chat-mariana".into(),
+                sender: "Mariana Costa".into(),
+                sender_id: Some("22222222-2222-2222-2222-222222222222".into()),
+                is_group: false,
+                preview: "Vou enviar os números hoje à tarde para revisarmos juntos.".into(),
+                reply_draft: String::new(),
+                sending_reply: false,
+                reaction_picker_open: false,
+            });
         }
         if std::env::args().any(|arg| matches!(arg.as_str(), "--calendar-demo" | "--calendar-agenda-demo" | "--calendar-day-demo" | "--calendar-details-demo" | "--calendar-loading-demo" | "--calendar-meet-now-demo" | "--calendar-new-menu-demo")) { self.section = Section::Calendar; }
         if std::env::args().any(|arg| arg == "--calendar-loading-demo") { self.calendar_loading = true; }
@@ -10927,22 +11065,114 @@ impl TeamsApp {
         calls_ui::view(self, width)
     }
 
-    fn incoming_call_banners_view(&self, size: iced::Size) -> Element<'_, AppMessage> {
-        let mut banners = column![].spacing(10).width(Fill);
-        let mut visible = false;
+    fn incoming_call_cards(&self) -> Vec<Element<'_, AppMessage>> {
+        let mut cards = Vec::new();
         for notice in self.incoming_call_notices.iter().rev().filter(|notice| notice.alert_visible).take(3) {
-            visible = true;
-            let title = if notice.is_video { tr("Incoming video call") } else { tr("Incoming audio call") };
-            let icon = if notice.is_video { Icon::Camera } else { Icon::Calls };
             let caller = preview_line(&notice.caller_name, 64);
-            let decline_btn = hint(
+            let subtitle: std::borrow::Cow<'_, str> = notice
+                .signal
+                .subject
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .map(|s| std::borrow::Cow::Owned(preview_line(s, 52)))
+                .unwrap_or_else(|| std::borrow::Cow::Borrowed(tr("is calling you")));
+
+            let dismiss_btn = hint(
                 button(
-                    container(text("×").size(18).font(semibold()))
-                        .width(34)
+                    container(icon_tone(Icon::Dismiss, Tone::Secondary, 12.0))
+                        .width(24)
+                        .height(24)
+                        .align_x(Alignment::Center)
+                        .align_y(Alignment::Center),
+                )
+                .padding(0)
+                .on_press(AppMessage::DismissIncomingCall(notice.id.clone()))
+                .style(ui_button(Tone::Transparent, Tone::Hover, Tone::Secondary, 4.0)),
+                tr("Dismiss notification"),
+            );
+
+            let header = row![
+                icon_tone(Icon::Teams, Tone::Accent, 14.0),
+                text("Teams Linux")
+                    .size(12)
+                    .font(semibold())
+                    .style(ui_text(Tone::Secondary)),
+                space::horizontal(),
+                dismiss_btn,
+            ]
+            .spacing(6)
+            .align_y(Alignment::Center)
+            .width(Fill);
+
+            let accept_video_btn = container(hint(
+                button(
+                    container(icon_tint(Icon::Camera, 17.0, Color::WHITE))
+                        .width(Fill)
                         .height(34)
                         .align_x(Alignment::Center)
                         .align_y(Alignment::Center),
                 )
+                .width(Fill)
+                .padding(0)
+                .on_press(AppMessage::AnswerIncomingCall {
+                    id: notice.id.clone(),
+                    with_video: true,
+                })
+                .style(|_, status| button::Style {
+                    background: Some(Background::Color(match status {
+                        button::Status::Hovered | button::Status::Pressed => appearance::rgb(0x4f52b2),
+                        _ => appearance::rgb(0x5b5fc7),
+                    })),
+                    text_color: Color::WHITE,
+                    border: Border {
+                        radius: 4.0.into(),
+                        ..Border::default()
+                    },
+                    ..button::Style::default()
+                }),
+                tr("Accept with video"),
+            ))
+            .width(Fill);
+
+            let accept_audio_btn = container(hint(
+                button(
+                    container(icon_tint(Icon::Calls, 16.0, Color::WHITE))
+                        .width(Fill)
+                        .height(34)
+                        .align_x(Alignment::Center)
+                        .align_y(Alignment::Center),
+                )
+                .width(Fill)
+                .padding(0)
+                .on_press(AppMessage::AnswerIncomingCall {
+                    id: notice.id.clone(),
+                    with_video: false,
+                })
+                .style(|_, status| button::Style {
+                    background: Some(Background::Color(match status {
+                        button::Status::Hovered | button::Status::Pressed => appearance::rgb(0x4f52b2),
+                        _ => appearance::rgb(0x5b5fc7),
+                    })),
+                    text_color: Color::WHITE,
+                    border: Border {
+                        radius: 4.0.into(),
+                        ..Border::default()
+                    },
+                    ..button::Style::default()
+                }),
+                tr("Accept with audio"),
+            ))
+            .width(Fill);
+
+            let decline_btn = container(hint(
+                button(
+                    container(icon_tint(Icon::CallEnd, 18.0, Color::WHITE))
+                        .width(Fill)
+                        .height(34)
+                        .align_x(Alignment::Center)
+                        .align_y(Alignment::Center),
+                )
+                .width(Fill)
                 .padding(0)
                 .on_press(AppMessage::DeclineIncomingCall(notice.id.clone()))
                 .style(|_, status| button::Style {
@@ -10952,140 +11182,81 @@ impl TeamsApp {
                     })),
                     text_color: Color::WHITE,
                     border: Border {
-                        radius: 17.0.into(),
+                        radius: 4.0.into(),
                         ..Border::default()
                     },
                     ..button::Style::default()
                 }),
                 tr("Decline"),
-            );
-            let accept_audio_btn = hint(
-                button(
-                    row![
-                        icon_tint(Icon::Calls, 15.0, Color::WHITE),
-                        text(tr("Accept")).size(13).font(semibold()),
-                    ]
-                    .spacing(6)
-                    .align_y(Alignment::Center),
-                )
-                .padding([8, 14])
-                .on_press(AppMessage::AnswerIncomingCall {
-                    id: notice.id.clone(),
-                    with_video: false,
-                })
-                .style(|_, status| button::Style {
-                    background: Some(Background::Color(match status {
-                        button::Status::Hovered | button::Status::Pressed => appearance::rgb(0x0b6a0b),
-                        _ => appearance::rgb(0x107c10),
-                    })),
-                    text_color: Color::WHITE,
-                    border: Border {
-                        radius: 17.0.into(),
-                        ..Border::default()
-                    },
-                    ..button::Style::default()
-                }),
-                tr("Accept with audio"),
-            );
-            let mut action_row = row![space::horizontal(), decline_btn]
-                .spacing(8)
-                .align_y(Alignment::Center);
-            if notice.is_video {
-                let accept_video_btn = hint(
-                    button(
-                        container(
-                            icon_tint(Icon::Camera, 15.0, Color::WHITE),
-                        )
-                        .width(34)
-                        .height(34)
-                        .align_x(Alignment::Center)
-                        .align_y(Alignment::Center),
-                    )
-                    .padding(0)
-                    .on_press(AppMessage::AnswerIncomingCall {
-                        id: notice.id.clone(),
-                        with_video: true,
-                    })
-                    .style(|_, status| button::Style {
-                        background: Some(Background::Color(match status {
-                            button::Status::Hovered | button::Status::Pressed => appearance::rgb(0x4f52b2),
-                            _ => appearance::rgb(0x5b5fc7),
-                        })),
-                        text_color: Color::WHITE,
-                        border: Border {
-                            radius: 17.0.into(),
-                            ..Border::default()
-                        },
-                        ..button::Style::default()
-                    }),
-                    tr("Accept with video"),
-                );
-                action_row = action_row.push(accept_video_btn);
-            }
-            action_row = action_row.push(accept_audio_btn);
-            let mut caller_col = column![
-                text(caller)
-                    .size(15)
-                    .font(semibold())
-                    .style(ui_text(Tone::Text))
-                    .wrapping(text::Wrapping::WordOrGlyph)
-                    .width(Fill),
-            ]
-            .spacing(2)
+            ))
             .width(Fill);
-            if let Some(subject) = notice
-                .signal
-                .subject
-                .as_deref()
-                .filter(|s| !s.trim().is_empty())
-            {
-                caller_col = caller_col.push(
-                    text(preview_line(subject, 52))
-                        .size(12)
-                        .style(ui_text(Tone::Secondary))
+
+            let action_row = row![accept_video_btn, accept_audio_btn, decline_btn]
+                .spacing(8)
+                .width(Fill)
+                .align_y(Alignment::Center);
+
+            let caller_hero = column![
+                self.person_avatar(&notice.caller_name, notice.caller_id.as_deref(), 68.0),
+                column![
+                    text(caller)
+                        .size(15)
+                        .font(semibold())
+                        .style(ui_text(Tone::Text))
+                        .align_x(Alignment::Center)
                         .wrapping(text::Wrapping::WordOrGlyph)
                         .width(Fill),
-                );
-            }
-            let card = container(
-                column![
-                    row![
-                        icon_tone(icon, Tone::Accent, 14.0),
-                        text(title).size(12).font(semibold()).style(ui_text(Tone::Secondary)),
-                    ]
-                    .spacing(6)
-                    .align_y(Alignment::Center),
-                    row![
-                        self.person_avatar(&notice.caller_name, notice.caller_id.as_deref(), 44.0),
-                        caller_col,
-                    ]
-                    .spacing(12)
-                    .align_y(Alignment::Center),
-                    action_row,
+                    text(subtitle)
+                        .size(13)
+                        .style(ui_text(Tone::Secondary))
+                        .align_x(Alignment::Center)
+                        .wrapping(text::Wrapping::WordOrGlyph)
+                        .width(Fill),
                 ]
-                .spacing(10),
+                .spacing(2)
+                .width(Fill)
+                .align_x(Alignment::Center),
+            ]
+            .spacing(12)
+            .width(Fill)
+            .align_x(Alignment::Center);
+
+            let card = container(
+                column![header, caller_hero, action_row]
+                    .spacing(14)
+                    .width(Fill),
             )
             .width(Fill)
             .height(iced::Length::Shrink)
-            .padding([12, 14])
+            .padding(iced::Padding {
+                top: 10.0,
+                right: 14.0,
+                bottom: 14.0,
+                left: 14.0,
+            })
             .style(|theme| {
-                let mut style = ui_surface(Tone::Surface, true, 10.0)(theme);
+                let mut style = ui_surface(Tone::Surface, true, 8.0)(theme);
                 style.shadow = iced::Shadow {
-                    color: Color::from_rgba(0.0, 0.0, 0.0, 0.36),
-                    offset: iced::Vector::new(0.0, 6.0),
-                    blur_radius: 20.0,
+                    color: Color::from_rgba(0.0, 0.0, 0.0, 0.45),
+                    offset: iced::Vector::new(0.0, 8.0),
+                    blur_radius: 24.0,
                 };
                 style
             });
-            banners = banners.push(card);
+            cards.push(card.into());
         }
-        if !visible {
+        cards
+    }
+
+    fn incoming_call_banners_view(&self, size: iced::Size) -> Element<'_, AppMessage> {
+        let cards = self.incoming_call_cards();
+        if cards.is_empty() {
             return space::vertical().into();
         }
-        let panel = container(banners)
-            .width((size.width - 24.0).clamp(280.0, 336.0))
+        let panel = container(column(cards).spacing(10).width(Fill))
+            .width((size.width - 24.0).clamp(260.0, 288.0))
             .height(iced::Length::Shrink)
-            .max_height((size.height - appearance::metrics::TOP_BAR - 32.0).max(120.0));
+            .max_height((size.height - appearance::metrics::TOP_BAR - 32.0).max(160.0));
         container(panel)
             .width(Fill)
             .height(Fill)
@@ -11097,6 +11268,408 @@ impl TeamsApp {
                 ..Default::default()
             })
             .into()
+    }
+    fn needs_desktop_notification(&self) -> bool {
+        !self.demo_mode
+            && self.preferences.alerts.banners
+            && (!self.window_focused || self.main_window_hidden)
+    }
+
+    fn push_message_toast(
+        &mut self,
+        chat_id: String,
+        sender: String,
+        sender_id: Option<String>,
+        is_group: bool,
+        preview: String,
+    ) -> Task<AppMessage> {
+        self.message_toast_sequence = self.message_toast_sequence.wrapping_add(1);
+        let toast_id = self.message_toast_sequence;
+        if let Some(existing) = self.message_toasts.iter_mut().find(|t| t.chat_id == chat_id) {
+            existing.id = toast_id;
+            existing.sender = sender;
+            if sender_id.is_some() {
+                existing.sender_id = sender_id;
+            }
+            existing.is_group = is_group;
+            existing.preview = preview;
+        } else {
+            self.message_toasts.push_back(MessageToast {
+                id: toast_id,
+                chat_id,
+                sender,
+                sender_id,
+                is_group,
+                preview,
+                reply_draft: String::new(),
+                sending_reply: false,
+                reaction_picker_open: false,
+            });
+            while self.message_toasts.len() > MAX_MESSAGE_TOASTS {
+                self.message_toasts.pop_front();
+            }
+        }
+        if cfg!(test) {
+            return Task::none();
+        }
+        Task::perform(
+            async move {
+                futures_timer::Delay::new(MESSAGE_TOAST_TTL).await;
+            },
+            move |_| AppMessage::ExpireMessageToast(toast_id),
+        )
+    }
+
+    fn message_toast_cards(&self) -> Vec<Element<'_, AppMessage>> {
+        let mut cards = Vec::new();
+        for toast in self.message_toasts.iter().rev().take(MAX_MESSAGE_TOASTS) {
+            let chat_id = toast.chat_id.clone();
+            let sender = preview_line(&toast.sender, 48);
+            let preview = preview_line(&toast.preview, 110);
+
+            let avatar = if let Some(chat) = self.chats.iter().find(|c| c.id == toast.chat_id) {
+                self.chat_avatar(chat, 44.0)
+            } else {
+                self.person_avatar(&toast.sender, toast.sender_id.as_deref(), 44.0)
+            };
+
+            let react_btn = hint(
+                button(
+                    container(icon_tint(
+                        Icon::Reaction,
+                        15.0,
+                        Color::from_rgba(1.0, 1.0, 1.0, 0.92),
+                    ))
+                    .width(26)
+                    .height(26)
+                    .align_x(Alignment::Center)
+                    .align_y(Alignment::Center),
+                )
+                .padding(0)
+                .on_press(AppMessage::ToggleMessageToastReactions(chat_id.clone()))
+                .style(|_, status| button::Style {
+                    background: Some(Background::Color(match status {
+                        button::Status::Hovered | button::Status::Pressed => {
+                            Color::from_rgba(1.0, 1.0, 1.0, 0.16)
+                        }
+                        _ => Color::TRANSPARENT,
+                    })),
+                    text_color: Color::WHITE,
+                    border: Border {
+                        radius: 4.0.into(),
+                        ..Border::default()
+                    },
+                    ..button::Style::default()
+                }),
+                tr("Send a reaction"),
+            );
+
+            let dismiss_btn = hint(
+                button(
+                    container(icon_tint(
+                        Icon::Dismiss,
+                        12.0,
+                        Color::from_rgba(1.0, 1.0, 1.0, 0.92),
+                    ))
+                    .width(26)
+                    .height(26)
+                    .align_x(Alignment::Center)
+                    .align_y(Alignment::Center),
+                )
+                .padding(0)
+                .on_press(AppMessage::DismissMessageToast(chat_id.clone()))
+                .style(|_, status| button::Style {
+                    background: Some(Background::Color(match status {
+                        button::Status::Hovered | button::Status::Pressed => {
+                            Color::from_rgba(1.0, 1.0, 1.0, 0.16)
+                        }
+                        _ => Color::TRANSPARENT,
+                    })),
+                    text_color: Color::WHITE,
+                    border: Border {
+                        radius: 4.0.into(),
+                        ..Border::default()
+                    },
+                    ..button::Style::default()
+                }),
+                tr("Dismiss notification"),
+            );
+
+            let header = row![
+                icon_tint(Icon::Teams, 15.0, Color::WHITE),
+                text("Teams Linux")
+                    .size(12.5)
+                    .style(|_| text::Style {
+                        color: Some(Color::from_rgba(1.0, 1.0, 1.0, 0.92)),
+                    }),
+                space::horizontal(),
+                react_btn,
+                dismiss_btn,
+            ]
+            .spacing(6)
+            .align_y(Alignment::Center)
+            .width(Fill);
+
+            let body_btn = button(
+                row![
+                    avatar,
+                    column![
+                        text(sender)
+                            .size(14)
+                            .font(semibold())
+                            .style(|_| text::Style {
+                                color: Some(Color::WHITE),
+                            })
+                            .wrapping(text::Wrapping::WordOrGlyph)
+                            .width(Fill),
+                        text(preview)
+                            .size(13)
+                            .style(|_| text::Style {
+                                color: Some(Color::from_rgba(1.0, 1.0, 1.0, 0.90)),
+                            })
+                            .wrapping(text::Wrapping::WordOrGlyph)
+                            .width(Fill),
+                    ]
+                    .spacing(3)
+                    .width(Fill),
+                ]
+                .spacing(12)
+                .align_y(Alignment::Start)
+                .width(Fill),
+            )
+            .width(Fill)
+            .padding([2, 2])
+            .on_press(AppMessage::OpenMessageToast(chat_id.clone()))
+            .style(|_, status| button::Style {
+                background: Some(Background::Color(match status {
+                    button::Status::Hovered | button::Status::Pressed => {
+                        Color::from_rgba(1.0, 1.0, 1.0, 0.08)
+                    }
+                    _ => Color::TRANSPARENT,
+                })),
+                text_color: Color::WHITE,
+                border: Border {
+                    radius: 6.0.into(),
+                    ..Border::default()
+                },
+                ..button::Style::default()
+            });
+
+            let chat_id_for_input = chat_id.clone();
+            let can_send = !toast.reply_draft.trim().is_empty() && !toast.sending_reply;
+            let mut reply_input = text_input(tr("Send a quick reply"), &toast.reply_draft)
+                .on_input(move |value| AppMessage::MessageToastReplyChanged(chat_id_for_input.clone(), value))
+                .size(13)
+                .padding([6, 4])
+                .width(Fill)
+                .style(|_, _| text_input::Style {
+                    background: Background::Color(Color::TRANSPARENT),
+                    border: Border::default(),
+                    icon: Color::WHITE,
+                    placeholder: Color::from_rgba(1.0, 1.0, 1.0, 0.78),
+                    value: Color::WHITE,
+                    selection: Color::from_rgba(1.0, 1.0, 1.0, 0.25),
+                });
+            if can_send {
+                reply_input = reply_input.on_submit(AppMessage::MessageToastSendReply(chat_id.clone()));
+            }
+
+            let send_btn = button(
+                container(icon_tint(
+                    Icon::Send,
+                    15.0,
+                    if can_send {
+                        Color::WHITE
+                    } else {
+                        Color::from_rgba(1.0, 1.0, 1.0, 0.50)
+                    },
+                ))
+                .width(26)
+                .height(26)
+                .align_x(Alignment::Center)
+                .align_y(Alignment::Center),
+            )
+            .padding(0)
+            .on_press_maybe(can_send.then(|| AppMessage::MessageToastSendReply(chat_id.clone())))
+            .style(|_, status| button::Style {
+                background: Some(Background::Color(match status {
+                    button::Status::Hovered | button::Status::Pressed => {
+                        Color::from_rgba(1.0, 1.0, 1.0, 0.16)
+                    }
+                    _ => Color::TRANSPARENT,
+                })),
+                text_color: Color::WHITE,
+                border: Border {
+                    radius: 4.0.into(),
+                    ..Border::default()
+                },
+                ..button::Style::default()
+            });
+
+            let reply_bar = container(
+                row![reply_input, send_btn]
+                    .spacing(4)
+                    .align_y(Alignment::Center)
+                    .width(Fill),
+            )
+            .width(Fill)
+            .padding(iced::Padding {
+                top: 2.0,
+                right: 6.0,
+                bottom: 2.0,
+                left: 8.0,
+            })
+            .style(|_| container::Style {
+                background: Some(Background::Color(appearance::rgb(0x36375f))),
+                border: Border {
+                    color: Color::from_rgba(1.0, 1.0, 1.0, 0.10),
+                    width: 1.0,
+                    radius: 6.0.into(),
+                },
+                ..container::Style::default()
+            });
+
+            let mut content_col = column![header, body_btn].spacing(10).width(Fill);
+            if toast.reaction_picker_open {
+                let mut strip = row![].spacing(4).align_y(Alignment::Center);
+                for (emoji, _) in reactions::SUPPORTED {
+                    let emoji_static = *emoji;
+                    strip = strip.push(
+                        button(
+                            container(reaction_glyph(emoji_static, 18.0))
+                                .width(32)
+                                .height(30)
+                                .align_x(Alignment::Center)
+                                .align_y(Alignment::Center),
+                        )
+                        .padding(0)
+                        .on_press(AppMessage::MessageToastReact(chat_id.clone(), emoji_static))
+                        .style(|_, status| button::Style {
+                            background: Some(Background::Color(match status {
+                                button::Status::Hovered | button::Status::Pressed => {
+                                    Color::from_rgba(1.0, 1.0, 1.0, 0.18)
+                                }
+                                _ => Color::TRANSPARENT,
+                            })),
+                            border: Border {
+                                radius: 6.0.into(),
+                                ..Border::default()
+                            },
+                            ..button::Style::default()
+                        }),
+                    );
+                }
+                content_col = content_col.push(
+                    container(strip)
+                        .width(Fill)
+                        .padding([4, 6])
+                        .align_x(Alignment::Center)
+                        .style(|_| container::Style {
+                            background: Some(Background::Color(appearance::rgb(0x36375f))),
+                            border: Border {
+                                color: Color::from_rgba(1.0, 1.0, 1.0, 0.10),
+                                width: 1.0,
+                                radius: 6.0.into(),
+                            },
+                            ..container::Style::default()
+                        }),
+                );
+            }
+            content_col = content_col.push(reply_bar);
+
+            let card = container(content_col)
+                .width(Fill)
+                .height(iced::Length::Shrink)
+                .padding(iced::Padding {
+                    top: 10.0,
+                    right: 14.0,
+                    bottom: 12.0,
+                    left: 14.0,
+                })
+                .style(|_| container::Style {
+                    background: Some(Background::Color(appearance::rgb(0x464775))),
+                    border: Border {
+                        color: Color::from_rgba(1.0, 1.0, 1.0, 0.14),
+                        width: 1.0,
+                        radius: 10.0.into(),
+                    },
+                    shadow: iced::Shadow {
+                        color: Color::from_rgba(0.0, 0.0, 0.0, 0.42),
+                        offset: iced::Vector::new(0.0, 8.0),
+                        blur_radius: 24.0,
+                    },
+                    ..container::Style::default()
+                });
+            cards.push(card.into());
+        }
+        cards
+    }
+
+    fn message_toasts_view(&self, size: iced::Size) -> Element<'_, AppMessage> {
+        let cards = self.message_toast_cards();
+        if cards.is_empty() {
+            return space::vertical().into();
+        }
+        let panel = container(column(cards).spacing(10).width(Fill))
+            .width((size.width - 24.0).clamp(280.0, 324.0))
+            .height(iced::Length::Shrink)
+            .max_height((size.height - appearance::metrics::TOP_BAR - 32.0).max(160.0));
+        container(panel)
+            .width(Fill)
+            .height(Fill)
+            .align_right(Fill)
+            .align_bottom(Fill)
+            .padding(iced::Padding {
+                right: 20.0,
+                bottom: 20.0,
+                ..Default::default()
+            })
+            .into()
+    }
+
+    fn floating_notifications_view(&self, size: iced::Size) -> Element<'_, AppMessage> {
+        let has_calls = self.incoming_call_notices.iter().any(|notice| notice.alert_visible);
+        let has_messages = !self.message_toasts.is_empty();
+        if has_calls && !has_messages {
+            return self.incoming_call_banners_view(size);
+        }
+        if has_messages && !has_calls {
+            return self.message_toasts_view(size);
+        }
+        if !has_calls && !has_messages {
+            return space::vertical().into();
+        }
+        let mut stack_col = column![].spacing(10).align_x(Alignment::End);
+        for card in self.message_toast_cards() {
+            stack_col = stack_col.push(
+                container(card)
+                    .width((size.width - 24.0).clamp(280.0, 324.0))
+                    .height(iced::Length::Shrink),
+            );
+        }
+        let call_width = (size.width - 24.0).clamp(260.0, 288.0);
+        for card in self.incoming_call_cards() {
+            stack_col = stack_col.push(
+                container(card)
+                    .width(call_width)
+                    .height(iced::Length::Shrink),
+            );
+        }
+        container(
+            container(stack_col)
+                .height(iced::Length::Shrink)
+                .max_height((size.height - appearance::metrics::TOP_BAR - 32.0).max(180.0)),
+        )
+        .width(Fill)
+        .height(Fill)
+        .align_right(Fill)
+        .align_bottom(Fill)
+        .padding(iced::Padding {
+            right: 20.0,
+            bottom: 20.0,
+            ..Default::default()
+        })
+        .into()
     }
 }
 
@@ -12436,9 +13009,10 @@ fn desktop_notification_actions(state: &mut TeamsApp) -> Task<AppMessage> {
         state.desktop_meeting_notices.drain().into_iter()
             .map(|(id, action)| Task::done(AppMessage::DesktopMeetingAction(id, action)))
             .chain(state.desktop_message_notices.drain().into_iter()
-                .map(|(epoch, chat)| Task::done(AppMessage::DesktopMessageAction(epoch, chat))))
+                .filter(|(_, _, action)| action == "default")
+                .map(|(epoch, chat, _)| Task::done(AppMessage::DesktopMessageAction(epoch, chat))))
             .chain(state.desktop_call_notices.drain().into_iter()
-                .map(|(epoch,id)|Task::done(AppMessage::DesktopIncomingCallAction(epoch,id)))),
+                .map(|(epoch, id, action)| Task::done(AppMessage::DesktopIncomingCallAction(epoch, id, action)))),
     )
 }
 
@@ -12620,9 +13194,13 @@ fn resolve_meeting_started(state: &mut TeamsApp, now: chrono::DateTime<chrono::L
 
 fn dispatch_meeting_desktop_notices(state: &mut TeamsApp) {
     if state.demo_mode || !state.preferences.alerts.banners || state.native_call.is_some() || state.prejoin.is_some() { return; }
+    let in_app_visible = state.window_focused && !state.main_window_hidden;
     for notice in &mut state.meeting_started_notices {
         if notice.desktop_dispatched { continue; }
-        if notice.received_at.elapsed() > Duration::from_secs(180) { notice.desktop_dispatched = true; continue; }
+        if in_app_visible || notice.received_at.elapsed() > Duration::from_secs(180) {
+            notice.desktop_dispatched = true;
+            continue;
+        }
         let can_chat = state.prejoin.is_none() && state.chats.iter().any(|chat| chat.id == notice.thread_id && chat.hidden != Some(true));
         let title = if notice.subject.trim().is_empty() { tr("Meeting").to_owned() } else { preview_line(&notice.subject, 120) };
         notice.desktop_dispatched = state.desktop_meeting_notices.show(&notice.id, &title, can_chat, state.preferences.alerts.sounds);
@@ -12767,10 +13345,20 @@ fn apply_trouter_event(state: &mut TeamsApp, event: ost::event_hub::TrouterEvent
             if !remember_incoming_call_id(state, &notice.id) {
                 return;
             }
-            if !state.demo_mode && state.preferences.alerts.banners {
-                state.desktop_call_notices.show(state.session_epoch,desktop_notifications::MessageNotice {
-                    chat_id:notice.id.clone(),title:notice.caller_name.clone(),body:tr("Incoming call").into(),
-                    kind:desktop_notifications::Kind::IncomingCall,sound:state.preferences.alerts.sounds,
+            if state.needs_desktop_notification() {
+                let body = notice
+                    .signal
+                    .subject
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .map(|s| preview_line(s, 52))
+                    .unwrap_or_else(|| tr("is calling you").into());
+                state.desktop_call_notices.show(state.session_epoch, desktop_notifications::MessageNotice {
+                    chat_id: notice.id.clone(),
+                    title: notice.caller_name.clone(),
+                    body,
+                    kind: desktop_notifications::Kind::IncomingCall,
+                    sound: state.preferences.alerts.sounds,
                 });
             }
             state.incoming_call_notices.push_back(notice);
@@ -13216,6 +13804,8 @@ fn update_impl(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
         | AppMessage::ComposerSettled | AppMessage::ComposerLineBreak(_)
         | AppMessage::WindowResized(_) | AppMessage::MainWindowMaximized(_, _)
         | AppMessage::MainWindowAction(_, _)
+        | AppMessage::ExpireMessageToast(_) | AppMessage::DismissMessageToast(_)
+        | AppMessage::MessageToastReplyChanged(..) | AppMessage::ToggleMessageToastReactions(_)
     );
     let history_refresh = matches!(&message, AppMessage::RefreshedMessages(..));
     let list_viewport = matches!(&message, AppMessage::ChatListScrolled(..) | AppMessage::HistoryScrolled(_));
@@ -15484,6 +16074,148 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
             live_trace::record("call_incoming_decline_result", 0, usize::from(result.is_ok()), 0);
             Task::none()
         }
+        AppMessage::OpenMessageToast(chat_id) => {
+            state.message_toasts.retain(|toast| toast.chat_id != chat_id);
+            state.desktop_message_notices.close_chat(&chat_id);
+            if !state.chats.iter().any(|c| c.id == chat_id && c.hidden != Some(true)) {
+                return Task::none();
+            }
+            state.settings_open = false;
+            state.section = Section::Chats;
+            update_inner(state, AppMessage::SelectConversation(chat_id))
+        }
+        AppMessage::DismissMessageToast(chat_id) => {
+            state.message_toasts.retain(|toast| toast.chat_id != chat_id);
+            state.desktop_message_notices.close_chat(&chat_id);
+            Task::none()
+        }
+        AppMessage::ExpireMessageToast(toast_id) => {
+            state.message_toasts.retain(|toast| {
+                toast.id != toast_id
+                    || !toast.reply_draft.is_empty()
+                    || toast.sending_reply
+                    || toast.reaction_picker_open
+            });
+            Task::none()
+        }
+        AppMessage::MessageToastReplyChanged(chat_id, value) => {
+            if let Some(toast) = state.message_toasts.iter_mut().find(|t| t.chat_id == chat_id) {
+                toast.reply_draft = value;
+            }
+            Task::none()
+        }
+        AppMessage::MessageToastSendReply(chat_id) => {
+            let Some(toast) = state.message_toasts.iter_mut().find(|t| t.chat_id == chat_id) else {
+                return Task::none();
+            };
+            let content = toast.reply_draft.trim().to_owned();
+            if content.is_empty() || toast.sending_reply {
+                return Task::none();
+            }
+            if state.demo_mode {
+                state.message_toasts.retain(|t| t.chat_id != chat_id);
+                state.desktop_message_notices.close_chat(&chat_id);
+                if state.selected_chat.as_deref() == Some(chat_id.as_str()) {
+                    state.messages.push(GraphMessage {
+                        id: format!("demo-toast-reply-{}", state.messages.len()),
+                        author: state.user_name.clone(),
+                        body: content,
+                        time: "agora".into(),
+                        is_mine: true,
+                        ..Default::default()
+                    });
+                }
+                return Task::none();
+            }
+            let Some(session) = state.session.clone() else {
+                return Task::none();
+            };
+            toast.sending_reply = true;
+            let epoch = state.session_epoch;
+            let attempt = chat_state::SendAttempt::prepare(None, chat_id.clone(), content);
+            let request_chat_id = chat_id.clone();
+            Task::perform(
+                background::run(move || {
+                    graph::send_message_with_id(
+                        session,
+                        request_chat_id.as_str(),
+                        &attempt.content,
+                        &attempt.client_id,
+                    )
+                }),
+                move |result| AppMessage::MessageToastReplySent(epoch, chat_id, result),
+            )
+        }
+        AppMessage::MessageToastReplySent(epoch, chat_id, result) => {
+            if epoch != state.session_epoch {
+                return Task::none();
+            }
+            match result {
+                Ok((session, _)) => {
+                    state.session = Some(session);
+                    state.message_toasts.retain(|t| t.chat_id != chat_id);
+                    state.desktop_message_notices.close_chat(&chat_id);
+                    state.realtime_chat_dirty = true;
+                    state.realtime_history_targets.insert(chat_id);
+                }
+                Err(error) => {
+                    if let Some(toast) = state.message_toasts.iter_mut().find(|t| t.chat_id == chat_id) {
+                        toast.sending_reply = false;
+                    }
+                    state.status = error;
+                }
+            }
+            Task::none()
+        }
+        AppMessage::ToggleMessageToastReactions(chat_id) => {
+            if let Some(toast) = state.message_toasts.iter_mut().find(|t| t.chat_id == chat_id) {
+                toast.reaction_picker_open = !toast.reaction_picker_open;
+            }
+            Task::none()
+        }
+        AppMessage::MessageToastReact(chat_id, emoji) => {
+            state.message_toasts.retain(|t| t.chat_id != chat_id);
+            state.desktop_message_notices.close_chat(&chat_id);
+            if state.demo_mode {
+                return Task::none();
+            }
+            let Some(session) = state.session.clone() else {
+                return Task::none();
+            };
+            let epoch = state.session_epoch;
+            let user_id = state.user_id.clone();
+            let request_chat_id = chat_id.clone();
+            Task::perform(
+                background::run(move || {
+                    let (session, page) =
+                        graph::load_chat_page(session, &request_chat_id, &user_id, None)?;
+                    let Some(target) = page
+                        .messages
+                        .iter()
+                        .rev()
+                        .find(|message| !message.is_mine && !message.id.is_empty())
+                        .or_else(|| page.messages.last())
+                    else {
+                        return Ok(());
+                    };
+                    let _ = graph::mutate_chat_reaction(
+                        session,
+                        &request_chat_id,
+                        &target.id,
+                        emoji,
+                        false,
+                    )?;
+                    Ok(())
+                }),
+                move |result| AppMessage::MessageToastReacted(epoch, chat_id, result),
+            )
+        }
+        AppMessage::MessageToastReacted(epoch, chat_id, result) => {
+            if epoch == state.session_epoch && result.is_ok() {
+                state.realtime_history_targets.insert(chat_id);
+            }
+            Task::none()
+        }
         AppMessage::AnswerIncomingCall { id, with_video } => {
             live_trace::record("call_incoming_answer_click", 0, usize::from(with_video), 0);
             if state.native_call.is_some() {
@@ -16444,27 +17176,47 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
             if !focused && !state.demo_mode {state.app_menu.apply(app_menu::Action::Close);}
             if focused && state.shows_chat_conversation() && state.follow_tail && !state.settings_open {
                 if let Some(chat) = state.selected_chat.clone() {
+                    state.message_toasts.retain(|toast| toast.chat_id != chat);
                     state.desktop_message_notices.close_chat(&chat);
                     return mark_chat_read_task(state, &chat);
                 }
             }
             Task::none()
         }
-        AppMessage::DesktopIncomingCallAction(epoch,id)=>{
-            if epoch==state.session_epoch && state.session.is_some() && state.incoming_call_notices.iter().any(|n|n.id==id) {
-                state.desktop_call_notices.close_chat(&id);
-                if state.native_call.is_none() && state.prejoin.is_none() {
-                    state.settings_open=false;
-                    state.app_menu.apply(app_menu::Action::Close);
-                    state.section=Section::Calls;
+        AppMessage::DesktopIncomingCallAction(epoch, id, action) => {
+            if epoch == state.session_epoch
+                && state.session.is_some()
+                && state.incoming_call_notices.iter().any(|n| n.id == id)
+            {
+                match action.as_str() {
+                    "accept" => {
+                        let answer = update_inner(state, AppMessage::AnswerIncomingCall { id, with_video: false });
+                        return Task::batch([answer, focus_main_window(state)]);
+                    }
+                    "accept_video" => {
+                        let answer = update_inner(state, AppMessage::AnswerIncomingCall { id, with_video: true });
+                        return Task::batch([answer, focus_main_window(state)]);
+                    }
+                    "decline" => {
+                        return update_inner(state, AppMessage::DeclineIncomingCall(id));
+                    }
+                    _ => {
+                        state.desktop_call_notices.close_chat(&id);
+                        if state.native_call.is_none() && state.prejoin.is_none() {
+                            state.settings_open = false;
+                            state.app_menu.apply(app_menu::Action::Close);
+                            state.section = Section::Calls;
+                        }
+                        return focus_main_window(state);
+                    }
                 }
-                return focus_main_window(state);
             }
             Task::none()
         }
         AppMessage::DesktopMessageAction(epoch, chat) => {
             if epoch != state.session_epoch || state.session.is_none()
                 || !state.chats.iter().any(|c| c.id == chat && c.hidden != Some(true)) { return Task::none(); }
+            state.message_toasts.retain(|toast| toast.chat_id != chat);
             state.settings_open = false;
             state.section = Section::Chats;
             let action = update_inner(state, AppMessage::SelectConversation(chat));
@@ -16557,9 +17309,27 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
                     }
                     live_trace::record("desktop_notice_eligible",0,notices.len(),state.chats.len());
                     if !state.demo_mode && state.preferences.alerts.banners {
+                        let send_desktop = state.needs_desktop_notification();
                         for mut notice in notices {
-                            notice.sound=state.preferences.alerts.sounds;
-                            state.desktop_message_notices.show(epoch, notice);
+                            if send_desktop {
+                                notice.sound = state.preferences.alerts.sounds;
+                                state.desktop_message_notices.show(epoch, notice);
+                            } else {
+                                let chat_meta = state
+                                    .chats
+                                    .iter()
+                                    .find(|chat| chat.id == notice.chat_id)
+                                    .map(|chat| (chat.person_id.clone(), chat.is_group));
+                                let (sender_id, is_group) = chat_meta.unwrap_or((None, false));
+                                let expire_task = state.push_message_toast(
+                                    notice.chat_id.clone(),
+                                    notice.title.clone(),
+                                    sender_id,
+                                    is_group,
+                                    notice.body.clone(),
+                                );
+                                post_refresh_tasks.push(expire_task);
+                            }
                         }
                     }
                     if !post_refresh_tasks.is_empty() {
@@ -17364,7 +18134,7 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
         }
         AppMessage::AlertBannersChanged(value)=>{
             state.preferences.alerts.banners=value;
-            if !value {state.desktop_message_notices.reset();state.desktop_call_notices.reset();state.desktop_meeting_notices.cancel_all();}
+            if !value {state.message_toasts.clear();state.desktop_message_notices.reset();state.desktop_call_notices.reset();state.desktop_meeting_notices.cancel_all();}
             state.save_preferences()
         }
         AppMessage::AlertSoundsChanged(value)=>{state.preferences.alerts.sounds=value;state.save_preferences()}
@@ -17380,10 +18150,20 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
         }
         AppMessage::TestDesktopNotification=>{
             if !state.demo_mode && state.preferences.alerts.banners {
+                let title: String = tr("Teams Linux local test").into();
+                let body: String = tr("Notification banner and sound test.").into();
+                let toast_task = state.push_message_toast(
+                    "local-notification-test".into(),
+                    title.clone(),
+                    None,
+                    false,
+                    body.clone(),
+                );
                 state.desktop_message_notices.show(state.session_epoch,desktop_notifications::MessageNotice {
-                    chat_id:"local-notification-test".into(),title:tr("Teams Linux local test").into(),body:tr("Notification banner and sound test.").into(),
+                    chat_id:"local-notification-test".into(),title,body,
                     kind:desktop_notifications::Kind::Message,sound:state.preferences.alerts.sounds,
                 });
+                return toast_task;
             }
             Task::none()
         }
@@ -18968,7 +19748,23 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
         }
         AppMessage::MeetingMicrophoneMuted(muted) => {
             if state.native_call.is_none() {
-                if let Some(join) = &mut state.prejoin { join.microphone_muted = muted; }
+                if let Some(join) = &mut state.prejoin {
+                    join.microphone_muted = muted;
+                    if !muted {
+                        join.no_audio = false;
+                    }
+                }
+            }
+            Task::none()
+        }
+        AppMessage::MeetingAudioMode(no_audio) => {
+            if state.native_call.is_none() {
+                if let Some(join) = &mut state.prejoin {
+                    join.no_audio = no_audio;
+                    if no_audio {
+                        join.microphone_muted = true;
+                    }
+                }
             }
             Task::none()
         }
@@ -19042,7 +19838,10 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
                 Ok(mut client)=>{
                     // Keep PCM gated until the coordinator confirms an unmute.
                     // The watch command survives setup and applies on connection.
-                    client.set_muted(join.microphone_muted);
+                    client.set_muted(join.microphone_muted || join.no_audio);
+                    if join.no_audio {
+                        client.set_speaker_volume(0);
+                    }
                     state.native_call_snapshot=Some(client.snapshot());state.native_call=Some(client);
                     Task::batch([native_call_watch(state), focus_call_window(state)])
                 },
@@ -19399,6 +20198,7 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
             state.draft_discard_for = None;
             let group=state.chats.iter().any(|c|c.id==chat_id&&c.is_group);
             state.mention_composer.context(Some(chat_id.clone()),group);
+            state.message_toasts.retain(|toast| toast.chat_id != chat_id);
             state.desktop_message_notices.close_chat(&chat_id);
             if !state.demo_mode && state.selected_chat.as_deref() != Some(chat_id.as_str()) {
                 state.cache_active_conversation();
@@ -22286,9 +23086,15 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
                 }
                 state.chat_render_revision = state.chat_render_revision.wrapping_add(1);
                 state.chat_list_revision = state.chat_list_revision.wrapping_add(1);
+                let focus = if state.composer_uses_editor() {
+                    composer_frame::RICH_EDITOR
+                } else {
+                    composer_frame::TEXT_INPUT
+                };
                 return Task::batch([
                     scroll_to_latest(),
                     Task::done(AppMessage::ComposerSettled),
+                    iced::widget::operation::focus(focus),
                 ]);
             }
             if state.section == Section::Teams {
@@ -22344,6 +23150,11 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
                     ),
                     scroll_to_latest(),
                     Task::done(AppMessage::ComposerSettled),
+                    iced::widget::operation::focus(if state.composer_uses_editor() {
+                        composer_frame::RICH_EDITOR
+                    } else {
+                        composer_frame::TEXT_INPUT
+                    }),
                 ]);
             }
 
@@ -22414,6 +23225,11 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
                 ),
                 scroll_to_latest(),
                 Task::done(AppMessage::ComposerSettled),
+                iced::widget::operation::focus(if state.composer_uses_editor() {
+                    composer_frame::RICH_EDITOR
+                } else {
+                    composer_frame::TEXT_INPUT
+                }),
             ])
         }
         AppMessage::ComposerSettled => {
@@ -25566,14 +26382,13 @@ fn view_impl(state: &TeamsApp) -> Element<'_, AppMessage> {
             } else {
                 content
             };
-            if state.incoming_call_notices.iter().any(|notice| notice.alert_visible) {
-                stack![content, state.incoming_call_banners_view(size)]
-                    .width(Fill)
-                    .height(Fill)
-                    .into()
-            } else {
-                content
-            }
+            // Always keep the outer notification Stack mounted so appearing/expiring
+            // toasts never change the widget tag above `content` (which would rebuild
+            // the entire subtree and drop focus from the message composer).
+            stack![content, state.floating_notifications_view(size)]
+                .width(Fill)
+                .height(Fill)
+                .into()
         },
     );
     performance_ui::wrap(paste::shortcuts(
@@ -25946,12 +26761,117 @@ mod tests {
         state.incoming_call_notices.push_back(IncomingCallNotice{id:"fixture".into(),caller_id:None,caller_name:"Ana".into(),is_video:false,alert_visible:true,signal:call_join::IncomingCallSignal::default()});
         let selected=state.selected_chat.clone();state.draft="Rascunho".into();state.settings_open=true;
         let stale_epoch=state.session_epoch+1;
-        let _=update_inner(&mut state,AppMessage::DesktopIncomingCallAction(stale_epoch,"fixture".into()));
+        let _=update_inner(&mut state,AppMessage::DesktopIncomingCallAction(stale_epoch,"fixture".into(),"default".into()));
         assert_eq!(state.section,Section::Chats);assert!(state.settings_open);
         let epoch=state.session_epoch;
-        let _=update_inner(&mut state,AppMessage::DesktopIncomingCallAction(epoch,"fixture".into()));
+        let _=update_inner(&mut state,AppMessage::DesktopIncomingCallAction(epoch,"fixture".into(),"default".into()));
         assert_eq!(state.section,Section::Calls);assert!(!state.settings_open);
         assert_eq!(state.selected_chat,selected);assert_eq!(state.draft,"Rascunho");assert!(state.native_call.is_none());
+        let _=update_inner(&mut state,AppMessage::DesktopIncomingCallAction(epoch,"fixture".into(),"decline".into()));
+        assert!(state.incoming_call_notices.is_empty());
+    }
+
+    #[test]
+    fn call_sink_delivers_transport_connected_when_idle_and_forwards_idle_call_signal_to_ui() {
+        let hub = call_hub::CallHub::default();
+        let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+        let connected = ost::event_hub::TrouterEvent {
+            kind: ost::event_hub::TrouterEventKind::TransportConnected,
+            payload_json: serde_json::json!({
+                "messagingRoot": "https://fixture.trouter.skype.com/v4/s/session/",
+                "transportEndpointId": "fixture-endpoint",
+                "ttlSeconds": 3600
+            })
+            .to_string(),
+        };
+        route_call_sink_event(&hub, &tx, connected);
+        assert!(
+            hub.context().is_some(),
+            "TransportConnected must populate call_hub context even when idle so calls can join"
+        );
+        assert!(rx.try_recv().is_err());
+
+        let remote_end = ost::event_hub::TrouterEvent {
+            kind: ost::event_hub::TrouterEventKind::CallSignal,
+            payload_json: r#"{"body":{"callEnd":{"callId":"call-99"}}}"#.into(),
+        };
+        route_call_sink_event(&hub, &tx, remote_end);
+        let forwarded = rx.try_recv().expect("idle CallSignal should forward to UI");
+        assert_eq!(forwarded.kind, ost::event_hub::TrouterEventKind::CallSignal);
+    }
+
+    #[test]
+    fn message_toast_deduplicates_pauses_expiry_while_typing_and_clears_on_select() {
+        let mut state = TeamsApp::from_client_id(String::new());
+        state.demo_mode = true;
+        state.load_demo_data();
+        let _ = state.push_message_toast(
+            "chat-mariana".into(),
+            "Mariana Costa".into(),
+            None,
+            false,
+            "Primeira mensagem".into(),
+        );
+        assert_eq!(state.message_toasts.len(), 1);
+        let first_id = state.message_toasts[0].id;
+        let _ = state.push_message_toast(
+            "chat-mariana".into(),
+            "Mariana Costa".into(),
+            None,
+            false,
+            "Segunda mensagem".into(),
+        );
+        assert_eq!(state.message_toasts.len(), 1);
+        assert_eq!(state.message_toasts[0].preview, "Segunda mensagem");
+        let second_id = state.message_toasts[0].id;
+        assert_ne!(first_id, second_id);
+
+        // Stale timer from the first message does not dismiss the updated toast.
+        let _ = update_inner(&mut state, AppMessage::ExpireMessageToast(first_id));
+        assert_eq!(state.message_toasts.len(), 1);
+
+        // Typing a quick reply pauses auto-expiration.
+        let _ = update_inner(
+            &mut state,
+            AppMessage::MessageToastReplyChanged("chat-mariana".into(), "Já vou ver!".into()),
+        );
+        let _ = update_inner(&mut state, AppMessage::ExpireMessageToast(second_id));
+        assert_eq!(state.message_toasts.len(), 1);
+
+        // Sending quick reply in demo mode dismisses the toast.
+        let _ = update_inner(&mut state, AppMessage::MessageToastSendReply("chat-mariana".into()));
+        assert!(state.message_toasts.is_empty());
+
+        // Selecting the conversation also clears any visible toast for that chat.
+        let _ = state.push_message_toast(
+            "chat-mariana".into(),
+            "Mariana Costa".into(),
+            None,
+            false,
+            "Terceira mensagem".into(),
+        );
+        let _ = update_inner(&mut state, AppMessage::SelectConversation("chat-mariana".into()));
+        assert!(state.message_toasts.is_empty());
+    }
+
+    #[test]
+    fn desktop_notification_only_fires_when_window_is_unfocused_or_hidden() {
+        let mut state = TeamsApp::from_client_id("client-id".into());
+        state.preferences.alerts.banners = true;
+
+        state.window_focused = true;
+        state.main_window_hidden = false;
+        assert!(!state.needs_desktop_notification());
+
+        state.window_focused = false;
+        assert!(state.needs_desktop_notification());
+
+        state.window_focused = true;
+        state.main_window_hidden = true;
+        assert!(state.needs_desktop_notification());
+
+        state.preferences.alerts.banners = false;
+        assert!(!state.needs_desktop_notification());
     }
 
     #[test]
@@ -26057,7 +26977,7 @@ mod tests {
         state.draft="Rascunho".into();
         for action in [AppMessage::AlertBannersChanged(false),AppMessage::AlertSoundsChanged(false),AppMessage::MeetingSoundsChanged(false),AppMessage::ResetReading] {let _=update_inner(&mut state,action);}
         assert!(!state.preferences.alerts.banners && !state.preferences.alerts.sounds && !state.preferences.alerts.meeting_sounds);
-        for action in [AppMessage::AlertBannersChanged(true),AppMessage::MeetingSoundsChanged(true),AppMessage::TestDesktopNotification,AppMessage::TestMeetingSound(alert_sounds::Cue::Joined),AppMessage::DesktopIncomingCallAction(999,"stale".into())] {let _=update_inner(&mut state,action);}
+        for action in [AppMessage::AlertBannersChanged(true),AppMessage::MeetingSoundsChanged(true),AppMessage::TestDesktopNotification,AppMessage::TestMeetingSound(alert_sounds::Cue::Joined),AppMessage::DesktopIncomingCallAction(999,"stale".into(),"default".into())] {let _=update_inner(&mut state,action);}
         assert_eq!(state.draft,"Rascunho");assert!(!state.desktop_message_notices.has_worker());assert!(!state.desktop_call_notices.has_worker());
         assert!(state.native_call.is_none() && state.audio_test_busy.is_none());
         assert!(settings::Page::Notifications.matches("notificacoes sons"));
@@ -31757,6 +32677,32 @@ mod tests {
         assert_eq!(sent.quoted_body.as_deref(), Some("Original para citar"));
         assert!(state.reply_target.is_none());
         assert!(state.draft.is_empty());
+    }
+
+    #[test]
+    fn sending_formatted_message_clears_text_marks_and_collapses_formatting_bar() {
+        let mut state = TeamsApp::from_client_id(String::new());
+        state.demo_mode = true;
+        let key = state.draft_key().unwrap();
+        state.formatting_open = true;
+        state.draft_preview_open = true;
+        state.composer_emoji_open = true;
+        state.draft = "Texto em negrito".into();
+        state.composer_content = crate::composer_decorations::Content::with_text("Texto em negrito");
+        state.draft_selection = Some((key.clone(), 0, 5));
+        let _ = update_inner(&mut state, AppMessage::ApplyDraftMark(message_body::InlineMark::Bold));
+        assert!(state.active_formatting().has_mark(0, 5, message_body::InlineMark::Bold));
+
+        let _ = update_inner(&mut state, AppMessage::SendMessage);
+
+        assert!(state.draft.is_empty());
+        assert!(state.composer_content.text().is_empty());
+        assert!(!state.formatting_open);
+        assert!(!state.draft_preview_open);
+        assert!(!state.composer_emoji_open);
+        assert!(state.active_formatting().is_empty());
+        assert!(!state.draft_active_marks.contains_key(&key));
+        assert!(!state.composer_uses_editor());
     }
 
     #[test]

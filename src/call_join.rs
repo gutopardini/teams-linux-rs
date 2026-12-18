@@ -727,7 +727,11 @@ pub(crate) fn share_offer_payload(
             "sender": sender,
             "links": {"mediaAnswer": media_answer, "rejection": rejection},
             "clientContentForMediaController": {"controlVideoStreaming": control_video_streaming},
-            "mediaContent": {"contentType": "application/sdp-ngc-1.0", "blob": sdp}
+            "mediaContent": {
+                "contentType": "application/sdp-ngc-1.0",
+                "blob": sdp,
+                "mediaLegId": crate::call_context::native_id()
+            }
         }
     })
 }

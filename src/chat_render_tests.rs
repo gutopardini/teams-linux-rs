@@ -405,17 +405,181 @@ fn incoming_call_toast_stays_compact_in_bottom_right() {
     let node = element.as_widget_mut().layout(&mut tree, &renderer, &limits);
     let toast_bounds = node.children()[0].bounds();
     assert!(
-        toast_bounds.height > 90.0 && toast_bounds.height < 210.0,
+        toast_bounds.height > 150.0 && toast_bounds.height < 280.0,
         "incoming call toast must stay compact, got height={}",
         toast_bounds.height
     );
     assert!(
-        toast_bounds.y > 350.0,
+        toast_bounds.y > 300.0,
         "incoming call toast should anchor in the bottom-right corner, got y={}",
         toast_bounds.y
     );
     let rgba = capture(&mut renderer, &element, &tree, &node, &theme, size, 1.0);
     save_snapshot("incoming-call-toast.png", size, &rgba);
+}
+
+#[test]
+fn message_toast_stays_compact_in_bottom_right() {
+    let mut state = TeamsApp::from_client_id(String::new());
+    state.preferences.appearance = preferences::Appearance::Dark;
+    let _ = state.push_message_toast(
+        "chat-toast-1".into(),
+        "Mariana Costa".into(),
+        None,
+        false,
+        "Vou enviar os números hoje à tarde para revisarmos juntos.".into(),
+    );
+    let theme = teams_theme(state.preferences.appearance);
+    let size = Size::new(900, 600);
+    let mut element = state.message_toasts_view(Size::new(size.width as f32, size.height as f32));
+    let mut renderer = headless_renderer();
+    let mut tree = Tree::new(element.as_widget());
+    let limits = layout::Limits::new(Size::ZERO, Size::new(size.width as f32, size.height as f32));
+    let node = element.as_widget_mut().layout(&mut tree, &renderer, &limits);
+    let toast_bounds = node.children()[0].bounds();
+    assert!(
+        toast_bounds.height > 120.0 && toast_bounds.height < 230.0,
+        "message toast must stay compact, got height={}",
+        toast_bounds.height
+    );
+    assert!(
+        toast_bounds.y > 330.0,
+        "message toast should anchor in the bottom-right corner, got y={}",
+        toast_bounds.y
+    );
+    let rgba = capture(&mut renderer, &element, &tree, &node, &theme, size, 1.0);
+    save_snapshot("message-toast.png", size, &rgba);
+}
+
+#[test]
+fn message_toast_appearing_and_expiring_preserves_composer_focus() {
+    let renderer = headless_renderer();
+    let mut state = TeamsApp::from_client_id(String::new());
+    state.preferences.appearance = preferences::Appearance::Dark;
+    state.draft = "Olá".into();
+    state.composer_content = crate::composer_decorations::Content::with_text("Olá");
+    let size = Size::new(1280, 720);
+    let mut tree = Tree::empty();
+
+    let inspect_and_dispatch = |state: &mut TeamsApp,
+                                tree: &mut Tree,
+                                renderer: &iced::Renderer,
+                                event: Option<(iced::Event, mouse::Cursor)>|
+     -> (Rectangle, bool) {
+        let mut element = view_impl(state);
+        tree.diff(element.as_widget());
+        let limits = layout::Limits::new(Size::ZERO, Size::new(size.width as f32, size.height as f32));
+        let node = element.as_widget_mut().layout(tree, renderer, &limits);
+        let viewport = Rectangle::with_size(Size::new(size.width as f32, size.height as f32));
+        let mut messages = Vec::new();
+        if let Some((ev, cur)) = event {
+            let mut shell = iced::advanced::Shell::new(&mut messages);
+            element.as_widget_mut().update(
+                tree,
+                &ev,
+                Layout::new(&node),
+                cur,
+                renderer,
+                &mut iced::advanced::clipboard::Null,
+                &mut shell,
+                &viewport,
+            );
+        }
+        #[derive(Default)]
+        struct FindComposer(Option<(Rectangle, bool)>);
+        impl Operation for FindComposer {
+            fn focusable(
+                &mut self,
+                id: Option<&widget::Id>,
+                bounds: Rectangle,
+                focusable: &mut dyn widget::operation::Focusable,
+            ) {
+                if id == Some(&widget::Id::new("message-composer"))
+                    || id == Some(&widget::Id::new(composer_frame::RICH_EDITOR))
+                {
+                    self.0 = Some((bounds, focusable.is_focused()));
+                }
+            }
+            fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation)) {
+                visit(self);
+            }
+        }
+        let mut finder = FindComposer::default();
+        element.as_widget_mut().operate(tree, Layout::new(&node), renderer, &mut finder);
+        drop(element);
+        for message in messages {
+            let _ = update(state, message);
+        }
+        finder.0.expect("composer focusable state")
+    };
+
+    let (bounds, _) = inspect_and_dispatch(&mut state, &mut tree, &renderer, None);
+    let click_pt = iced::Point::new(bounds.x + 24.0, bounds.y + 18.0);
+    let (_, focused_before) = inspect_and_dispatch(
+        &mut state,
+        &mut tree,
+        &renderer,
+        Some((
+            iced::Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
+            mouse::Cursor::Available(click_pt),
+        )),
+    );
+    assert!(focused_before, "composer should be focused after clicking it");
+
+    // Incoming toast appears while typing: composer must keep focus!
+    let _ = state.push_message_toast(
+        "chat-mariana".into(),
+        "Mariana Costa".into(),
+        None,
+        false,
+        "Nova mensagem enquanto você digita".into(),
+    );
+    let toast_id = state.message_toasts[0].id;
+    let (_, focused_with_toast) = inspect_and_dispatch(&mut state, &mut tree, &renderer, None);
+    assert!(
+        focused_with_toast,
+        "showing a message toast must not steal or reset composer focus"
+    );
+
+    // Keystrokes while toast is visible must still go to the composer, not the toast.
+    let (_, focused_after_type) = inspect_and_dispatch(
+        &mut state,
+        &mut tree,
+        &renderer,
+        Some((
+            iced::Event::Keyboard(iced::keyboard::Event::KeyPressed {
+                key: iced::keyboard::Key::Character("!".into()),
+                modified_key: iced::keyboard::Key::Character("!".into()),
+                physical_key: iced::keyboard::key::Physical::Unidentified(
+                    iced::keyboard::key::NativeCode::Unidentified,
+                ),
+                location: iced::keyboard::Location::Standard,
+                modifiers: iced::keyboard::Modifiers::empty(),
+                text: Some("!".into()),
+                repeat: false,
+            }),
+            mouse::Cursor::Available(click_pt),
+        )),
+    );
+    assert!(focused_after_type, "composer must stay focused while typing with toast visible");
+    assert!(
+        state.draft.contains('!'),
+        "keystroke should land in the composer draft, got {:?}",
+        state.draft
+    );
+    assert!(
+        state.message_toasts[0].reply_draft.is_empty(),
+        "toast quick reply must not capture composer keystrokes"
+    );
+
+    // Toast expires: composer must still keep focus!
+    let _ = update_inner(&mut state, AppMessage::ExpireMessageToast(toast_id));
+    assert!(state.message_toasts.is_empty());
+    let (_, focused_after_expire) = inspect_and_dispatch(&mut state, &mut tree, &renderer, None);
+    assert!(
+        focused_after_expire,
+        "expiring a message toast must not drop composer focus"
+    );
 }
 
 #[test]

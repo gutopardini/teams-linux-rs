@@ -470,7 +470,7 @@ fn signal_rtp_line(
         .filter_map(|value| value.split(' ').next()?.parse().ok())
         .collect();
     let simulcast = source.has("simulcast");
-    let receive_only = source.direction() == Some("recvonly");
+    let receive_only = matches!(source.direction(), Some("recvonly" | "inactive"));
     // Official Teams VBSS (`b6`): a sending folded `applicationsharing-video`
     // carrier keeps `a=sendrecv` + its real SSRC and signals
     // `a=x-multi-stream:<N> <REAL_SSRC> 99` (3 numbers, no `x-ssrc-range`).
@@ -1057,19 +1057,31 @@ fn browser_rtp_line(
             .values("ptime")
             .map(|value| Attribute::new("ptime", value)),
     );
-    if let Some(direction) = teams_line.direction() {
-        // Respect RFC 3264 when a folded Teams carrier (e.g. mid:3 sendrecv)
-        // expands to both a recvonly sub-stream ("3-0") and a sendrecv carrier ("3").
-        let negotiated = match (offered.direction(), direction) {
-            (Some("recvonly"), "sendrecv") => "sendonly",
-            (Some("recvonly"), "recvonly") => "inactive",
-            (Some("sendonly"), "sendrecv") => "recvonly",
-            (Some("sendonly"), "sendonly") => "inactive",
-            (Some("inactive"), _) => "inactive",
-            _ => direction,
-        };
-        attributes.push(Attribute::flag(negotiated));
-    }
+    let session_direction = session
+        .attributes
+        .iter()
+        .find(|attribute| DIRECTIONS.contains(&attribute.name.as_str()))
+        .map(|attribute| attribute.name.as_str());
+    let direction = if teams_line.port == "0" {
+        teams_line.direction().unwrap_or("inactive")
+    } else {
+        teams_line
+            .direction()
+            .or(session_direction)
+            .unwrap_or("sendrecv")
+    };
+    // Respect RFC 3264 when a folded Teams carrier (e.g. mid:3 sendrecv or
+    // implicit RFC 4566 sendrecv) expands to both a recvonly sub-stream ("3-0")
+    // and a sendrecv carrier ("3").
+    let negotiated = match (offered.direction(), direction) {
+        (Some("recvonly"), "sendrecv") => "sendonly",
+        (Some("recvonly"), "recvonly") => "inactive",
+        (Some("sendonly"), "sendrecv") => "recvonly",
+        (Some("sendonly"), "sendonly") => "inactive",
+        (Some("inactive"), _) => "inactive",
+        _ => direction,
+    };
+    attributes.push(Attribute::flag(negotiated));
     if carries_candidates {
         attributes.extend(
             teams_line
@@ -1637,6 +1649,9 @@ fn browser_rtp_from_teams(
             }
             _ => attributes.push(attribute.clone()),
         }
+    }
+    if force_sendonly && source.direction().is_none() {
+        attributes.push(Attribute::flag("sendonly"));
     }
     attributes.extend(expanded_feedback);
     attributes.extend(transport_from_teams(source, session));
@@ -2246,6 +2261,39 @@ mod tests {
                 "1 1 UDP 54001663 52.114.0.1 3480 typ relay raddr 10.0.0.1 rport 3480",
                 "2 1 tcp 174455295 52.114.0.1 443 typ relay raddr 10.0.0.1 rport 443 tcptype passive",
             ]
+        );
+    }
+
+    #[test]
+    fn folded_share_answer_with_implicit_sendrecv_clamps_recvonly_substream_to_sendonly() {
+        let browser_offer = "v=0\r\no=- 1 2 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\na=group:BUNDLE 3-0 3\r\nm=video 9 UDP/TLS/RTP/SAVPF 102\r\nc=IN IP4 0.0.0.0\r\na=mid:3-0\r\na=recvonly\r\na=rtcp-mux\r\na=rtpmap:102 H264/90000\r\nm=video 9 UDP/TLS/RTP/SAVPF 102\r\nc=IN IP4 0.0.0.0\r\na=mid:3\r\na=sendrecv\r\na=rtcp-mux\r\na=rtpmap:102 H264/90000\r\na=ssrc:777 cname:abc\r\n";
+        let plan = OfferPlan {
+            screen_share_mids: vec!["3-0".into(), "3".into()],
+            fold_groups: vec![vec!["3-0".into(), "3".into()]],
+            ..Default::default()
+        };
+        let mut seq = 100u32;
+        let signaled = to_teams_offer(browser_offer, &plan, &mut || {
+            seq += 1;
+            seq
+        })
+        .unwrap();
+        // Teams MediaAnswer omits a=sendrecv on the active folded carrier (RFC 4566 default = sendrecv).
+        let teams_answer = "v=0\r\no=- 1 2 IN IP4 10.0.0.1\r\ns=session\r\nt=0 0\r\na=group:BUNDLE 3\r\nm=video 3478 RTP/SAVP 102\r\nc=IN IP4 10.0.0.1\r\na=rtpmap:102 H264/90000\r\na=mid:3\r\na=ice-ufrag:U\r\na=ice-pwd:P\r\na=fingerprint:sha-256 BB\r\na=setup:active\r\na=label:applicationsharing-video\r\na=x-multi-stream:2 1 1 1\r\n";
+        let browser_answer = to_browser_answer(teams_answer, &signaled, browser_offer).unwrap();
+        let parsed = parse(&browser_answer).unwrap();
+        assert_eq!(parsed.media.len(), 2);
+        assert_eq!(parsed.media[0].mid(), Some("3-0"));
+        assert_eq!(
+            parsed.media[0].direction(),
+            Some("sendonly"),
+            "offered recvonly sub-stream must be answered sendonly when Teams omits direction"
+        );
+        assert_eq!(parsed.media[1].mid(), Some("3"));
+        assert_eq!(
+            parsed.media[1].direction(),
+            Some("sendrecv"),
+            "offered sendrecv carrier must be answered sendrecv when Teams omits direction"
         );
     }
 }

@@ -91,12 +91,45 @@ fn update_source_ids(
     }
 }
 
+/// Live handle to the negotiated screen-share MIDs across renegotiations.
+#[derive(Clone)]
+pub struct ScreenShareMids(std::sync::Arc<std::sync::Mutex<sdp::OfferPlan>>);
+
+impl ScreenShareMids {
+    pub fn contains(&self, mid: &str) -> bool {
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .screen_share_mids
+            .iter()
+            .any(|m| m == mid)
+    }
+}
+
+fn update_screen_slot(
+    target: &std::sync::Mutex<Option<(String, u32)>>,
+    teams_sdp: &str,
+    lines: &[sdp::SignaledLine],
+) {
+    let Ok(streams) = sdp::stream_lines(teams_sdp, lines) else {
+        return;
+    };
+    let slot = streams
+        .iter()
+        .filter(|line| line.role == sdp::LineRole::ScreenShare)
+        .find_map(|line| Some((line.browser_mid.clone(), line.source_stream_id?)));
+    if slot.is_some() {
+        *target.lock().unwrap_or_else(|e| e.into_inner()) = slot;
+    }
+}
+
 /// A cloned signaling handle; dropping it does not own or close the call.
 #[derive(Clone)]
 pub struct Negotiator {
     peer: PeerConnection,
     plan: std::sync::Arc<std::sync::Mutex<sdp::OfferPlan>>,
     source_ids: std::sync::Arc<std::sync::Mutex<SourceIds>>,
+    screen_slot: std::sync::Arc<std::sync::Mutex<Option<(String, u32)>>>,
 }
 impl Negotiator {
     #[cfg(feature = "test-support")]
@@ -117,33 +150,54 @@ impl Negotiator {
             return Err(Error::Engine);
         }
         let remote = sdp::from_teams_offer(teams_offer)?;
+        let plan = remote.plan();
         let offer = SessionDescription::parse(&remote.browser_sdp, SdpType::Offer)
             .map_err(|_| Error::Engine)?;
-        self.peer
-            .set_remote_description(offer)
-            .await
-            .map_err(|_| Error::Engine)?;
-        let answer = self
-            .peer
-            .create_answer(AnswerOptions::default())
-            .await
-            .map_err(|_| Error::Engine)?;
+        // Expose incoming screen-share MIDs before set_remote_description so
+        // `on_track` callbacks fired synchronously during negotiation classify
+        // new presentation tracks as screen share immediately.
+        let prev_plan = {
+            let mut guard = self.plan.lock().unwrap_or_else(|e| e.into_inner());
+            let prev = guard.clone();
+            for mid in &plan.screen_share_mids {
+                if !guard.screen_share_mids.iter().any(|m| m == mid) {
+                    guard.screen_share_mids.push(mid.clone());
+                }
+            }
+            prev
+        };
+        if self.peer.set_remote_description(offer).await.is_err() {
+            *self.plan.lock().unwrap_or_else(|e| e.into_inner()) = prev_plan;
+            return Err(Error::Engine);
+        }
+        let answer = match self.peer.create_answer(AnswerOptions::default()).await {
+            Ok(answer) => answer,
+            Err(_) => {
+                *self.plan.lock().unwrap_or_else(|e| e.into_inner()) = prev_plan;
+                return Err(Error::Engine);
+            }
+        };
         let mut browser_answer = answer.to_string();
-        let plan = remote.plan();
         for mid in &plan.screen_share_mids {
             if keep_share == Some(mid.as_str()) {
                 continue;
             }
             browser_answer = sdp::stop_sending_on(&browser_answer, mid);
         }
-        let local = SessionDescription::parse(&browser_answer, SdpType::Answer)
-            .map_err(|_| Error::Engine)?;
-        self.peer
-            .set_local_description(local)
-            .await
-            .map_err(|_| Error::Engine)?;
+        let local = match SessionDescription::parse(&browser_answer, SdpType::Answer) {
+            Ok(local) => local,
+            Err(_) => {
+                *self.plan.lock().unwrap_or_else(|e| e.into_inner()) = prev_plan;
+                return Err(Error::Engine);
+            }
+        };
+        if self.peer.set_local_description(local).await.is_err() {
+            *self.plan.lock().unwrap_or_else(|e| e.into_inner()) = prev_plan;
+            return Err(Error::Engine);
+        }
         *self.plan.lock().unwrap_or_else(|e| e.into_inner()) = plan;
         update_source_ids(&self.source_ids, teams_offer, &remote.lines);
+        update_screen_slot(&self.screen_slot, teams_offer, &remote.lines);
         let mut numbers = || rand::thread_rng().gen_range(1..=u32::MAX - 100);
         Ok(sdp::to_teams_answer(&browser_answer, &remote, &mut numbers)?.sdp)
     }
@@ -157,6 +211,15 @@ struct PendingShareReoffer {
     prev_direction: Option<RtpTransceiverDirection>,
     added_transceiver: bool,
     stopping: bool,
+}
+
+struct PendingCameraReoffer {
+    offer: sdp::SignaledOffer,
+    browser_offer: String,
+    plan: sdp::OfferPlan,
+    prev_camera: Option<RtpTransceiver>,
+    prev_direction: Option<RtpTransceiverDirection>,
+    added_transceiver: bool,
 }
 
 #[derive(Debug, Default)]
@@ -213,6 +276,8 @@ pub struct Engine {
     camera: Option<RtpTransceiver>,
     camera_source: Option<NativeVideoSource>,
     camera_size: Option<(u32, u32)>,
+    camera_active: bool,
+    camera_preattached: bool,
     share: Option<RtpTransceiver>,
     share_source: Option<NativeVideoSource>,
     share_size: Option<(u32, u32)>,
@@ -224,7 +289,9 @@ pub struct Engine {
     browser_offer: String,
     plan: std::sync::Arc<std::sync::Mutex<sdp::OfferPlan>>,
     pending_share_reoffer: Option<PendingShareReoffer>,
+    pending_camera_reoffer: Option<PendingCameraReoffer>,
     screen_mid: String,
+    screen_slot: std::sync::Arc<std::sync::Mutex<Option<(String, u32)>>>,
     remote_plan: Option<ReceivePlan>,
     incoming: Option<mpsc::Receiver<IncomingTrack>>,
     candidates: Option<mpsc::Receiver<IceCandidate>>,
@@ -338,6 +405,27 @@ impl Engine {
             sending.clone(),
             receive_slots > 0,
         )?;
+        // On non-simulcast 1:1 offers, pre-attach a disabled video track before
+        // create_offer so libwebrtc puts its real permanent SSRC in the SDP
+        // (matching `a=x-ssrc-range` when the user enables camera mid-call).
+        let (camera_source, camera_preattached) = if receive_slots == 0 {
+            let source = NativeVideoSource::new(
+                VideoResolution {
+                    width: 1280,
+                    height: 720,
+                },
+                false,
+            );
+            let track = factory.create_video_track("camera", source.clone());
+            track.set_enabled(false);
+            camera
+                .sender()
+                .set_track(Some(MediaStreamTrack::Video(track)))
+                .map_err(|_| Error::Engine)?;
+            (Some(source), true)
+        } else {
+            (None, false)
+        };
         for _ in 0..receive_slots {
             add_video(
                 &peer.0,
@@ -386,8 +474,10 @@ impl Engine {
             audio_source,
             microphone_gate,
             camera: Some(camera),
-            camera_source: None,
+            camera_source,
             camera_size: None,
+            camera_active: false,
+            camera_preattached,
             share: Some(share),
             share_source: None,
             share_size: None,
@@ -399,7 +489,9 @@ impl Engine {
             browser_offer,
             plan: std::sync::Arc::new(std::sync::Mutex::new(plan)),
             pending_share_reoffer: None,
+            pending_camera_reoffer: None,
             screen_mid,
+            screen_slot: std::sync::Arc::new(std::sync::Mutex::new(None)),
             remote_plan: None,
             incoming: Some(incoming),
             candidates: Some(candidates),
@@ -495,6 +587,8 @@ impl Engine {
             .and_then(|line| line.browser_mids.last())
             .cloned();
         let mut camera = None;
+        let mut camera_source = None;
+        let mut camera_preattached = false;
         let mut share = None;
         let mut audio_attached = false;
 
@@ -525,9 +619,28 @@ impl Engine {
                         let dir = if is_folded {
                             RtpTransceiverDirection::RecvOnly
                         } else {
-                            // Keep negotiated current_direction=SendRecv (no track attached
-                            // until the user enables camera) so turning camera on mid-call
-                            // sends frames immediately via UpdateMediaDescriptions.
+                            // Pre-attach a disabled video track before create_answer so
+                            // libwebrtc advertises its real permanent SSRC in `a=ssrc` /
+                            // `a=x-ssrc-range`. Zero frames are pushed while disabled,
+                            // and enabling camera mid-call immediately sends with the
+                            // negotiated SSRC instead of an unannounced random SSRC.
+                            let source = NativeVideoSource::new(
+                                VideoResolution {
+                                    width: 1280,
+                                    height: 720,
+                                },
+                                false,
+                            );
+                            let track = factory.create_video_track("camera", source.clone());
+                            track.set_enabled(false);
+                            if transceiver
+                                .sender()
+                                .set_track(Some(MediaStreamTrack::Video(track)))
+                                .is_ok()
+                            {
+                                camera_source = Some(source);
+                                camera_preattached = true;
+                            }
                             let _ = accept_video;
                             RtpTransceiverDirection::SendRecv
                         };
@@ -626,8 +739,10 @@ impl Engine {
                 audio_source,
                 microphone_gate,
                 camera,
-                camera_source: None,
+                camera_source,
                 camera_size: None,
+                camera_active: false,
+                camera_preattached,
                 share,
                 share_source: None,
                 share_size: None,
@@ -639,7 +754,9 @@ impl Engine {
                 browser_offer: browser_answer,
                 plan: std::sync::Arc::new(std::sync::Mutex::new(remote_plan_meta)),
                 pending_share_reoffer: None,
+                pending_camera_reoffer: None,
                 screen_mid,
+                screen_slot: std::sync::Arc::new(std::sync::Mutex::new(receive_plan.screen.clone())),
                 remote_plan: Some(receive_plan),
                 incoming: Some(incoming),
                 candidates: Some(candidates),
@@ -664,6 +781,179 @@ impl Engine {
 
     pub fn camera_mid(&self) -> Option<String> {
         self.camera.as_ref().and_then(RtpTransceiver::mid)
+    }
+
+    pub fn camera_can_send(&self) -> bool {
+        let Some(camera) = &self.camera else {
+            return false;
+        };
+        if camera.mid().is_none() {
+            return false;
+        }
+        matches!(
+            camera.current_direction(),
+            Some(RtpTransceiverDirection::SendRecv | RtpTransceiverDirection::SendOnly)
+        )
+    }
+
+    /// Numeric code for libwebrtc's negotiated `camera.current_direction()`:
+    /// 0=none, 1=SendRecv, 2=RecvOnly, 3=SendOnly, 4=Inactive, 5=Stopped.
+    pub fn camera_direction_code(&self) -> usize {
+        match self.camera.as_ref().and_then(|c| c.current_direction()) {
+            Some(RtpTransceiverDirection::SendRecv) => 1,
+            Some(RtpTransceiverDirection::RecvOnly) => 2,
+            Some(RtpTransceiverDirection::SendOnly) => 3,
+            Some(RtpTransceiverDirection::Inactive) => 4,
+            Some(RtpTransceiverDirection::Stopped) => 5,
+            None => 0,
+        }
+    }
+
+    pub async fn prepare_camera_reoffer(&mut self, width: u32, height: u32) -> Result<String> {
+        if width == 0
+            || height == 0
+            || width > 4096
+            || height > 4096
+            || self.pending_camera_reoffer.is_some()
+            || self.pending_share_reoffer.is_some()
+        {
+            return Err(Error::Engine);
+        }
+        let sending = h264(self.factory.get_rtp_sender_capabilities(MediaType::Video).codecs);
+        let prev_camera = self.camera.clone();
+        let prev_direction = prev_camera.as_ref().map(RtpTransceiver::direction);
+        let (target_camera, added_transceiver) = if let Some(transceiver) = self.camera.clone() {
+            if !sending.is_empty() {
+                let _ = transceiver.set_codec_preferences(sending);
+            }
+            transceiver
+                .set_direction(RtpTransceiverDirection::SendRecv)
+                .map_err(|_| Error::Engine)?;
+            (transceiver, false)
+        } else {
+            let transceiver = add_video(
+                &self.peer.0,
+                RtpTransceiverDirection::SendRecv,
+                Some("camera"),
+                sending,
+                false,
+            )?;
+            (transceiver, true)
+        };
+        if self.camera_source.is_none() || target_camera.sender().track().is_none() {
+            let source = NativeVideoSource::new(VideoResolution { width, height }, false);
+            let track = self.factory.create_video_track("camera", source.clone());
+            target_camera
+                .sender()
+                .set_track(Some(MediaStreamTrack::Video(track)))
+                .map_err(|_| Error::Engine)?;
+            self.camera_source = Some(source);
+            self.camera_preattached = true;
+        } else if let Some(track) = target_camera.sender().track() {
+            track.set_enabled(true);
+        }
+        let browser = match self
+            .peer
+            .0
+            .create_offer(OfferOptions {
+                offer_to_receive_audio: true,
+                offer_to_receive_video: true,
+                ..OfferOptions::default()
+            })
+            .await
+        {
+            Ok(offer) => offer,
+            Err(_) => {
+                if let Some(dir) = prev_direction {
+                    let _ = target_camera.set_direction(dir);
+                }
+                return Err(Error::Engine);
+            }
+        };
+        let browser_offer = browser.to_string();
+        if self.peer.0.set_local_description(browser).await.is_err() {
+            if let Some(dir) = prev_direction {
+                let _ = target_camera.set_direction(dir);
+            }
+            return Err(Error::Engine);
+        }
+        let next_plan = self.plan.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let mut numbers = || rand::thread_rng().gen_range(1..=u32::MAX - 100);
+        let offer = match sdp::to_teams_offer(&browser_offer, &next_plan, &mut numbers) {
+            Ok(offer) => offer,
+            Err(error) => {
+                if let Some(dir) = prev_direction {
+                    let _ = target_camera.set_direction(dir);
+                }
+                if let Ok(rollback) = SessionDescription::parse("", SdpType::Rollback) {
+                    let _ = self.peer.0.set_local_description(rollback).await;
+                }
+                return Err(error);
+            }
+        };
+        let teams_sdp = offer.sdp.clone();
+        self.camera = Some(target_camera);
+        self.pending_camera_reoffer = Some(PendingCameraReoffer {
+            offer,
+            browser_offer,
+            plan: next_plan,
+            prev_camera,
+            prev_direction,
+            added_transceiver,
+        });
+        Ok(teams_sdp)
+    }
+
+    pub async fn apply_camera_reoffer_answer(&mut self, teams_sdp: &str) -> Result<()> {
+        if teams_sdp.len() > MAX_SDP_BYTES {
+            return Err(Error::Engine);
+        }
+        let pending = self.pending_camera_reoffer.take().ok_or(Error::Engine)?;
+        let answer_sdp =
+            match sdp::to_browser_answer(teams_sdp, &pending.offer, &pending.browser_offer) {
+                Ok(sdp) => sdp,
+                Err(error) => {
+                    self.pending_camera_reoffer = Some(pending);
+                    return Err(error);
+                }
+            };
+        let answer = match SessionDescription::parse(&answer_sdp, SdpType::Answer) {
+            Ok(answer) => answer,
+            Err(_) => {
+                self.pending_camera_reoffer = Some(pending);
+                return Err(Error::Engine);
+            }
+        };
+        if self.peer.0.set_remote_description(answer).await.is_err() {
+            self.pending_camera_reoffer = Some(pending);
+            return Err(Error::Engine);
+        }
+        self.offer = pending.offer;
+        self.browser_offer = pending.browser_offer;
+        *self.plan.lock().unwrap_or_else(|e| e.into_inner()) = pending.plan;
+        update_source_ids(&self.source_ids, teams_sdp, &self.offer.lines);
+        update_screen_slot(&self.screen_slot, teams_sdp, &self.offer.lines);
+        Ok(())
+    }
+
+    pub async fn rollback_camera_reoffer(&mut self) {
+        let Some(pending) = self.pending_camera_reoffer.take() else {
+            return;
+        };
+        if let Some(camera) = &self.camera {
+            if let Some(track) = camera.sender().track() {
+                track.set_enabled(false);
+            }
+            if pending.added_transceiver {
+                let _ = camera.set_direction(RtpTransceiverDirection::Inactive);
+            } else if let Some(dir) = pending.prev_direction {
+                let _ = camera.set_direction(dir);
+            }
+        }
+        if let Ok(rollback) = SessionDescription::parse("", SdpType::Rollback) {
+            let _ = self.peer.0.set_local_description(rollback).await;
+        }
+        self.camera = pending.prev_camera;
     }
 
     pub fn share_mid(&self) -> Option<String> {
@@ -916,6 +1206,7 @@ impl Engine {
         self.browser_offer = pending.browser_offer;
         *self.plan.lock().unwrap_or_else(|e| e.into_inner()) = pending.plan;
         update_source_ids(&self.source_ids, teams_sdp, &self.offer.lines);
+        update_screen_slot(&self.screen_slot, teams_sdp, &self.offer.lines);
         if !pending.stopping {
             if let Some(limits) = self.share_send_limits.clone() {
                 let _ = self.apply_share_limits(&limits);
@@ -1064,7 +1355,21 @@ impl Engine {
             peer: self.peer.0.clone(),
             plan: self.plan.clone(),
             source_ids: self.source_ids.clone(),
+            screen_slot: self.screen_slot.clone(),
         }
+    }
+
+    /// Live handle to the negotiated screen-share MIDs across renegotiations.
+    pub fn screen_share_mids(&self) -> ScreenShareMids {
+        ScreenShareMids(self.plan.clone())
+    }
+
+    /// Live screen-share receiving slot `(mid, source_stream_id)` updated across renegotiations.
+    pub fn current_screen_slot(&self) -> Option<(String, u32)> {
+        self.screen_slot
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     /// Mixer-assigned receiving slot, derived from the actual answer.
@@ -1119,6 +1424,7 @@ impl Engine {
             .await
             .map_err(|_| Error::Engine)?;
         update_source_ids(&self.source_ids, teams_sdp, &self.offer.lines);
+        update_screen_slot(&self.screen_slot, teams_sdp, &self.offer.lines);
         Ok(())
     }
 
@@ -1150,6 +1456,7 @@ impl Engine {
     pub async fn media_metrics(&self, screen_mid: &str) -> Result<(AudioMetrics, ScreenReceiveMetrics)> {
         let mut audio = AudioMetrics::default();
         let mut screen = ScreenReceiveMetrics::default();
+        let screen_mids = self.screen_share_mids();
         for stat in self.peer.0.get_stats().await.map_err(|_| Error::Engine)? {
             match stat {
                 libwebrtc::stats::RtcStats::InboundRtp(stream) if stream.stream.kind == "audio" => {
@@ -1177,11 +1484,19 @@ impl Engine {
                         .saturating_add(stream.sent.bytes_sent);
                 }
                 libwebrtc::stats::RtcStats::InboundRtp(stream)
-                    if stream.stream.kind == "video" && stream.inbound.mid == screen_mid =>
+                    if stream.stream.kind == "video"
+                        && ((!screen_mid.is_empty() && stream.inbound.mid == screen_mid)
+                            || screen_mids.contains(&stream.inbound.mid)) =>
                 {
-                    screen.packets = screen.packets.saturating_add(stream.received.packets_received);
-                    screen.frames_received = screen.frames_received.saturating_add(stream.inbound.frames_received);
-                    screen.frames_decoded = screen.frames_decoded.saturating_add(u64::from(stream.inbound.frames_decoded));
+                    screen.packets = screen
+                        .packets
+                        .saturating_add(stream.received.packets_received);
+                    screen.frames_received = screen
+                        .frames_received
+                        .saturating_add(stream.inbound.frames_received);
+                    screen.frames_decoded = screen
+                        .frames_decoded
+                        .saturating_add(u64::from(stream.inbound.frames_decoded));
                 }
                 _ => {}
             }
@@ -1190,7 +1505,9 @@ impl Engine {
     }
 
     pub async fn audio_metrics(&self) -> Result<AudioMetrics> {
-        self.media_metrics(self.screen_mid()).await.map(|(audio, _)| audio)
+        self.media_metrics(self.screen_mid())
+            .await
+            .map(|(audio, _)| audio)
     }
 
     pub fn set_microphone_enabled(&self, enabled: bool) -> bool {
@@ -1198,7 +1515,7 @@ impl Engine {
     }
 
     pub fn start_camera(&mut self, width: u32, height: u32) -> Result<NativeVideoSource> {
-        if self.camera_source.is_some()
+        if self.camera_active
             || self.camera.is_none()
             || width == 0
             || height == 0
@@ -1207,15 +1524,26 @@ impl Engine {
         {
             return Err(Error::Engine);
         }
-        let source = NativeVideoSource::new(VideoResolution { width, height }, false);
-        let track = self.factory.create_video_track("camera", source.clone());
         let camera = self.camera.as_ref().ok_or(Error::Engine)?;
         let _ = camera.set_direction(RtpTransceiverDirection::SendRecv);
-        camera
-            .sender()
-            .set_track(Some(MediaStreamTrack::Video(track)))
-            .map_err(|_| Error::Engine)?;
-        self.camera_source = Some(source.clone());
+        let source = if let Some(existing) = self.camera_source.clone()
+            && camera.sender().track().is_some()
+        {
+            if let Some(track) = camera.sender().track() {
+                track.set_enabled(true);
+            }
+            existing
+        } else {
+            let source = NativeVideoSource::new(VideoResolution { width, height }, false);
+            let track = self.factory.create_video_track("camera", source.clone());
+            camera
+                .sender()
+                .set_track(Some(MediaStreamTrack::Video(track)))
+                .map_err(|_| Error::Engine)?;
+            self.camera_source = Some(source.clone());
+            source
+        };
+        self.camera_active = true;
         self.camera_size = Some((width, height));
         if self.send_limits.is_some() {
             if self.apply_camera_limits().is_err() {
@@ -1258,7 +1586,7 @@ impl Engine {
                 let large_share = limits
                     .iter()
                     .any(|l| l.max_fs.is_some_and(|fs| fs > 3600));
-                !is_simulcast && (large_share || self.camera_source.is_none())
+                !is_simulcast && (large_share || !self.camera_active)
             }
         };
         if is_share {
@@ -1268,7 +1596,7 @@ impl Engine {
             }
         } else {
             self.send_limits = Some(limits);
-            if self.camera_source.is_some() {
+            if self.camera_active {
                 self.apply_camera_limits()?;
             }
         }
@@ -1343,7 +1671,9 @@ impl Engine {
         apply(1.0)
     }
 
-    /// Detach synchronously. A stale producer can no longer publish its frames.
+    /// Stop publishing camera frames synchronously. When the camera track was
+    /// pre-attached for initial SDP SSRC matching, disable it in place so later
+    /// toggles keep the negotiated SSRC.
     pub fn stop_camera(&mut self) -> Result<()> {
         if let Some(camera) = &self.camera {
             let sender = camera.sender();
@@ -1351,9 +1681,14 @@ impl Engine {
             if let Some(track) = sender.track() {
                 track.set_enabled(false);
             }
-            sender.set_track(None).map_err(|_| Error::Engine)?;
+            if !self.camera_preattached {
+                sender.set_track(None).map_err(|_| Error::Engine)?;
+                self.camera_source = None;
+            }
+        } else {
+            self.camera_source = None;
         }
-        self.camera_source = None;
+        self.camera_active = false;
         self.camera_size = None;
         Ok(())
     }

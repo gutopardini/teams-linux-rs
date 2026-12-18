@@ -625,27 +625,24 @@ fn incoming_invitations_banner(state: &TeamsApp) -> Element<'_, AppMessage> {
             .as_deref()
             .filter(|s| !s.trim().is_empty())
             .map(|s| preview_line(s, 64))
-            .unwrap_or_else(|| {
-                if notice.is_video {
-                    tr("Incoming video call").into()
-                } else {
-                    tr("Incoming audio call").into()
-                }
-            });
-        let decline_btn = button(
+            .unwrap_or_else(|| tr("is calling you").into());
+        let accept_video_btn = button(
             row![
-                text("×").size(15).font(semibold()),
-                text(tr("Decline")).size(12).font(semibold()),
+                icon_tint(Icon::Camera, 14.0, Color::WHITE),
+                text(tr("Video")).size(12).font(semibold()),
             ]
-            .spacing(5)
+            .spacing(6)
             .align_y(Alignment::Center),
         )
         .padding([7, 12])
-        .on_press(AppMessage::DeclineIncomingCall(notice.id.clone()))
+        .on_press(AppMessage::AnswerIncomingCall {
+            id: notice.id.clone(),
+            with_video: true,
+        })
         .style(|_, status| button::Style {
             background: Some(Background::Color(match status {
-                button::Status::Hovered | button::Status::Pressed => appearance::rgb(0xa8283e),
-                _ => appearance::rgb(0xc4314b),
+                button::Status::Hovered | button::Status::Pressed => appearance::rgb(0x4f52b2),
+                _ => appearance::rgb(0x5b5fc7),
             })),
             text_color: Color::WHITE,
             border: Border {
@@ -669,8 +666,8 @@ fn incoming_invitations_banner(state: &TeamsApp) -> Element<'_, AppMessage> {
         })
         .style(|_, status| button::Style {
             background: Some(Background::Color(match status {
-                button::Status::Hovered | button::Status::Pressed => appearance::rgb(0x0b6a0b),
-                _ => appearance::rgb(0x107c10),
+                button::Status::Hovered | button::Status::Pressed => appearance::rgb(0x4f52b2),
+                _ => appearance::rgb(0x5b5fc7),
             })),
             text_color: Color::WHITE,
             border: Border {
@@ -679,37 +676,31 @@ fn incoming_invitations_banner(state: &TeamsApp) -> Element<'_, AppMessage> {
             },
             ..button::Style::default()
         });
-        let mut actions = row![decline_btn, accept_audio_btn]
+        let decline_btn = button(
+            row![
+                icon_tint(Icon::CallEnd, 15.0, Color::WHITE),
+                text(tr("Decline")).size(12).font(semibold()),
+            ]
+            .spacing(6)
+            .align_y(Alignment::Center),
+        )
+        .padding([7, 12])
+        .on_press(AppMessage::DeclineIncomingCall(notice.id.clone()))
+        .style(|_, status| button::Style {
+            background: Some(Background::Color(match status {
+                button::Status::Hovered | button::Status::Pressed => appearance::rgb(0xa8283e),
+                _ => appearance::rgb(0xc4314b),
+            })),
+            text_color: Color::WHITE,
+            border: Border {
+                radius: 6.0.into(),
+                ..Border::default()
+            },
+            ..button::Style::default()
+        });
+        let actions = row![accept_video_btn, accept_audio_btn, decline_btn]
             .spacing(8)
             .align_y(Alignment::Center);
-        if notice.is_video {
-            let accept_video_btn = button(
-                row![
-                    icon_tint(Icon::Camera, 14.0, Color::WHITE),
-                    text(tr("Video")).size(12).font(semibold()),
-                ]
-                .spacing(6)
-                .align_y(Alignment::Center),
-            )
-            .padding([7, 12])
-            .on_press(AppMessage::AnswerIncomingCall {
-                id: notice.id.clone(),
-                with_video: true,
-            })
-            .style(|_, status| button::Style {
-                background: Some(Background::Color(match status {
-                    button::Status::Hovered | button::Status::Pressed => appearance::rgb(0x0b6a0b),
-                    _ => appearance::rgb(0x107c10),
-                })),
-                text_color: Color::WHITE,
-                border: Border {
-                    radius: 6.0.into(),
-                    ..Border::default()
-                },
-                ..button::Style::default()
-            });
-            actions = actions.push(accept_video_btn);
-        }
         cards = cards.push(
             container(
                 row![
