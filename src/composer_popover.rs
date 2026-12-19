@@ -21,11 +21,25 @@ pub fn view_with_close<'a>(base: impl Into<Element<'a,AppMessage>>, popup: Optio
     Element::new(Popover {base:base.into(),popup,placement,close})
 }
 
+pub fn view_below_right_with_close<'a>(
+    base: impl Into<Element<'a, AppMessage>>,
+    popup: Option<Element<'a, AppMessage>>,
+    close: AppMessage,
+) -> Element<'a, AppMessage> {
+    Element::new(Popover {
+        base: base.into(),
+        popup,
+        placement: Placement::BelowRight,
+        close,
+    })
+}
+
 #[derive(Clone, Copy)]
 enum Placement {
     Center,
     Right,
     AboveRight,
+    BelowRight,
 }
 
 struct Popover<'a> {
@@ -38,15 +52,24 @@ struct Popover<'a> {
 const VIEWPORT_MARGIN: f32 = 8.0;
 const ANCHOR_GAP: f32 = 6.0;
 
-fn position(anchor: Rectangle, size: Size, viewport: Rectangle, align_right: bool) -> Point {
+fn position(anchor: Rectangle, size: Size, viewport: Rectangle, placement: Placement) -> Point {
+    let align_right = !matches!(placement, Placement::Center);
     let preferred = if align_right { anchor.x + anchor.width - size.width }
         else { anchor.x + anchor.width / 2.0 - size.width / 2.0 };
     let left = viewport.x + VIEWPORT_MARGIN;
     let top = viewport.y + VIEWPORT_MARGIN;
+    let max_y = (viewport.y + viewport.height - size.height - VIEWPORT_MARGIN).max(top);
     let x = preferred.clamp(left, (viewport.x + viewport.width - size.width - VIEWPORT_MARGIN).max(left));
     let above = anchor.y - size.height - ANCHOR_GAP;
-    let y = if above >= top { above } else { anchor.y + anchor.height + ANCHOR_GAP };
-    Point::new(x, y.clamp(top, (viewport.y + viewport.height - size.height - VIEWPORT_MARGIN).max(top)))
+    let below = anchor.y + anchor.height + ANCHOR_GAP;
+    let y = if matches!(placement, Placement::BelowRight) {
+        if below <= max_y { below } else if above >= top { above } else { below }
+    } else if above >= top {
+        above
+    } else {
+        below
+    };
+    Point::new(x, y.clamp(top, max_y))
 }
 
 impl Widget<AppMessage, Theme, iced::Renderer> for Popover<'_> {
@@ -110,7 +133,7 @@ impl overlay::Overlay<AppMessage, Theme, iced::Renderer> for Menu<'_, '_> {
             height.max(1.0),
         );
         let mut node = self.popup.as_widget_mut().layout(self.tree, renderer, &layout::Limits::new(Size::ZERO, available));
-        let mut at=position(self.anchor,node.size(),self.viewport,!matches!(self.placement, Placement::Center));
+        let mut at=position(self.anchor,node.size(),self.viewport,self.placement);
         if matches!(self.close,AppMessage::CloseMentions){at.x=(self.anchor.x+16.).clamp(self.viewport.x+8.,(self.viewport.x+self.viewport.width-node.size().width-8.).max(self.viewport.x+8.));}
         node.move_to_mut(at);
         layout::Node::with_children(bounds, vec![node])
@@ -161,12 +184,16 @@ mod tests {
     fn menus_prefer_above_the_composer_and_stay_inside_small_windows() {
         let viewport = Rectangle::with_size(Size::new(880.0, 580.0));
         let size = Size::new(300.0, 230.0);
-        let at_bottom = position(Rectangle { x: 810.0, y: 480.0, width: 32.0, height: 32.0 }, size, viewport, false);
+        let at_bottom = position(Rectangle { x: 810.0, y: 480.0, width: 32.0, height: 32.0 }, size, viewport, Placement::Center);
         assert_eq!(at_bottom, Point::new(572.0, 244.0));
-        let at_top = position(Rectangle { x: 0.0, y: 0.0, width: 32.0, height: 32.0 }, size, viewport, false);
+        let at_top = position(Rectangle { x: 0.0, y: 0.0, width: 32.0, height: 32.0 }, size, viewport, Placement::Center);
         assert_eq!(at_top, Point::new(8.0, 38.0));
         let anchor = Rectangle { x: 400.0, y: 480.0, width: 32.0, height: 32.0 };
-        assert_eq!(position(anchor, size, viewport, false).x, 266.0);
-        assert_eq!(position(anchor, size, viewport, true).x, 132.0);
+        assert_eq!(position(anchor, size, viewport, Placement::Center).x, 266.0);
+        assert_eq!(position(anchor, size, viewport, Placement::Right).x, 132.0);
+        let top_rail = Rectangle { x: 640.0, y: 80.0, width: 170.0, height: 120.0 };
+        assert_eq!(position(top_rail, size, viewport, Placement::BelowRight), Point::new(510.0, 206.0));
+        let bottom_rail = Rectangle { x: 640.0, y: 420.0, width: 170.0, height: 120.0 };
+        assert_eq!(position(bottom_rail, size, viewport, Placement::BelowRight), Point::new(510.0, 184.0));
     }
 }

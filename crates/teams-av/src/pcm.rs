@@ -188,6 +188,7 @@ pub struct PcmBridge {
     failed: Arc<AtomicBool>,
     volume: Arc<AtomicU8>,
     microphone_level: Arc<AtomicU8>,
+    remote_audio_level: Arc<AtomicU8>,
 }
 
 // Map post-APM RMS from -55 dBFS to 0 dBFS onto a 0..=100 meter.
@@ -217,6 +218,7 @@ impl PcmBridge {
         let failed = Arc::new(AtomicBool::new(false));
         let volume = Arc::new(AtomicU8::new(100));
         let microphone_level = Arc::new(AtomicU8::new(0));
+        let remote_audio_level = Arc::new(AtomicU8::new(0));
         let frame_ready = Arc::new(Notify::new());
         let capture_stop = Arc::new(AtomicBool::new(false));
         // Full WebRTC APM (AEC3 + AGC2 + high-pass filter + noise suppression)
@@ -308,6 +310,7 @@ impl PcmBridge {
         let (commands, mut receive) = mpsc::unbounded_channel();
         let mixer_failed = failed.clone();
         let speaker_volume = volume.clone();
+        let mixer_remote_level = remote_audio_level.clone();
         let mixer_ready = frame_ready.clone();
         let mixer_apm = apm;
         let mixer = tokio::spawn(async move {
@@ -343,6 +346,12 @@ impl PcmBridge {
                         mixer_failed.store(true, Ordering::Release);
                         break;
                     }
+                    let level = pcm_level(&samples);
+                    let previous = mixer_remote_level.load(Ordering::Relaxed);
+                    mixer_remote_level.store(
+                        level.max(previous.saturating_sub(12)),
+                        Ordering::Relaxed,
+                    );
                     let gain = i32::from(speaker_volume.load(Ordering::Acquire).min(100));
                     let scaled: Vec<i16> = samples
                         .iter()
@@ -403,27 +412,33 @@ impl PcmBridge {
                         }
                     },
                     _ = mixer_ready.notified(), if held.is_none() && active > 0 => {},
-                    _ = idle_tick.tick(), if held.is_none() && active == 0 => {
-                        let mut silence = vec![0i16; PLAYBACK_SAMPLES];
-                        {
-                            let mut guard = mixer_apm
-                                .lock()
-                                .unwrap_or_else(|error| error.into_inner());
-                            let _ = guard.process_reverse_stream(
-                                &mut silence,
-                                PLAYBACK_RATE as i32,
-                                1,
-                            );
+                    _ = idle_tick.tick(), if held.is_none() && (active == 0 || mixer_remote_level.load(Ordering::Relaxed) > 0) => {
+                        let prev = mixer_remote_level.load(Ordering::Relaxed);
+                        if prev > 0 {
+                            mixer_remote_level.store(prev.saturating_sub(12), Ordering::Relaxed);
                         }
-                        output.extend_from_slice(&silence);
-                        if output.len() == PLAYBACK_SAMPLES * 2 {
-                            let frame = std::mem::replace(&mut output, Vec::with_capacity(PLAYBACK_SAMPLES * 2));
-                            match queue_speaker(&speaker, frame) {
-                                SpeakerQueue::Queued => {}
-                                SpeakerQueue::Retry(frame) => held = Some(frame),
-                                SpeakerQueue::Closed => {
-                                    mixer_failed.store(true, Ordering::Release);
-                                    break;
+                        if active == 0 {
+                            let mut silence = vec![0i16; PLAYBACK_SAMPLES];
+                            {
+                                let mut guard = mixer_apm
+                                    .lock()
+                                    .unwrap_or_else(|error| error.into_inner());
+                                let _ = guard.process_reverse_stream(
+                                    &mut silence,
+                                    PLAYBACK_RATE as i32,
+                                    1,
+                                );
+                            }
+                            output.extend_from_slice(&silence);
+                            if output.len() == PLAYBACK_SAMPLES * 2 {
+                                let frame = std::mem::replace(&mut output, Vec::with_capacity(PLAYBACK_SAMPLES * 2));
+                                match queue_speaker(&speaker, frame) {
+                                    SpeakerQueue::Queued => {}
+                                    SpeakerQueue::Retry(frame) => held = Some(frame),
+                                    SpeakerQueue::Closed => {
+                                        mixer_failed.store(true, Ordering::Release);
+                                        break;
+                                    }
                                 }
                             }
                         }
@@ -442,11 +457,16 @@ impl PcmBridge {
             failed,
             volume,
             microphone_level,
+            remote_audio_level,
         }
     }
 
     pub fn microphone_level_handle(&self) -> Arc<AtomicU8> {
         self.microphone_level.clone()
+    }
+
+    pub fn remote_audio_level_handle(&self) -> Arc<AtomicU8> {
+        self.remote_audio_level.clone()
     }
 
     pub fn add_remote_track(&mut self, track: RtcAudioTrack) -> Result<()> {

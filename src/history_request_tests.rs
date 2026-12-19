@@ -265,7 +265,7 @@ fn automatic_presence_callback_keeps_manual_status_and_ignores_old_epoch() {
     state.presence.set_demo_status(presence::Availability::DoNotDisturb, &state.user_id);
     let epoch = state.session_epoch;
     drop(update_inner(&mut state, AppMessage::AutomaticPresenceFinished(epoch,
-        Ok(desktop_presence::Report { registered: true, active: true, sent: true }))));
+        Ok(desktop_presence::Report { registered: true, active: true, call_state: None, sent: true }))));
     assert_eq!(state.presence.selected_own(Instant::now()), Some(presence::Availability::DoNotDisturb));
     drop(update_inner(&mut state, AppMessage::AutomaticPresenceFinished(epoch.wrapping_sub(1), Err("stale".into()))));
     assert!(state.automatic_presence.error.is_none());

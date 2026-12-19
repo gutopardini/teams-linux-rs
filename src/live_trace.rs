@@ -32,16 +32,19 @@ pub fn enable() -> std::io::Result<()> {
         .join("teams-linux-rs/performance");
     std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&root)?;
     let stamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
-    let path = root.join(format!("trace-{stamp}-{}.jsonl", std::process::id()));
+    let pid = std::process::id();
+    let path = root.join(format!("trace-{stamp}-{pid}.jsonl"));
+    let prev_path = root.join(format!("trace-{stamp}-{pid}.prev.jsonl"));
     let file = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&path)?;
     let (sender, receiver) = mpsc::sync_channel::<Sample>(512);
+    let writer_path = path.clone();
     std::thread::Builder::new().name("teams-perf-writer".into()).spawn(move || {
         let mut file = std::io::BufWriter::new(file);
         // Hash the running inode, not the replaceable release path. This also
         // identifies an older process whose executable is marked deleted.
         let identity = serde_json::json!({
             "phase": "build_identity_v1", "schema_version": 1,
-            "pid": std::process::id(), "package_version": env!("CARGO_PKG_VERSION"),
+            "pid": pid, "package_version": env!("CARGO_PKG_VERSION"),
             "executable_sha256": executable_sha256(),
             "source_digest": env!("TEAMS_SOURCE_DIGEST"),
             "build_revision": env!("TEAMS_BUILD_REVISION"),
@@ -53,7 +56,21 @@ pub fn enable() -> std::io::Result<()> {
         while let Ok(sample) = receiver.recv() {
             let Ok(mut line) = serde_json::to_vec(&sample) else { continue; };
             line.push(b'\n');
-            if bytes + line.len() > MAX_BYTES { let _ = file.flush(); break; }
+            if bytes + line.len() > MAX_BYTES {
+                let _ = file.flush();
+                drop(file);
+                if std::fs::rename(&writer_path, &prev_path).is_err() { return; }
+                let Ok(next) = std::fs::OpenOptions::new()
+                    .write(true)
+                    .create(true)
+                    .truncate(true)
+                    .mode(0o600)
+                    .open(&writer_path)
+                else { return; };
+                file = std::io::BufWriter::new(next);
+                if file.write_all(&header).and_then(|_| file.flush()).is_err() { return; }
+                bytes = header.len();
+            }
             if file.write_all(&line).and_then(|_| file.flush()).is_err() { break; }
             bytes += line.len();
         }

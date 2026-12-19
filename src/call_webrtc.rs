@@ -1,6 +1,6 @@
 //! Application-owned device bridge for the optional libwebrtc media engine.
 //! Signaling, session identity, and UI remain in the existing call coordinator.
-use crate::call_video::Control;
+use crate::{call_video::Control, video_surface::MAX_FRAME_TEXTURE_DIMENSION};
 use iced::futures::StreamExt;
 use std::{
     sync::{
@@ -10,7 +10,7 @@ use std::{
     time::Duration,
 };
 use teams_av::{
-    engine::Engine,
+    engine::{Engine, ReceivePlan},
     pcm::{MicrophoneGate, PcmBridge},
     rtc::{
         prelude::{
@@ -36,6 +36,7 @@ pub(crate) struct Session {
     manager: JoinHandle<()>,
     healthy: Arc<AtomicBool>,
     microphone_level: Arc<AtomicU8>,
+    remote_audio_level: Arc<AtomicU8>,
 }
 
 impl Session {
@@ -50,23 +51,11 @@ impl Session {
             return Err(());
         }
         let plan = engine.receive_plan(answer).map_err(|_| ())?;
-        let remote_camera_slots = plan.cameras;
-        let screen_slot = plan.screen;
-        let screen_mid = engine.screen_mid().to_owned();
         tokio::select! { biased;
             _ = cancel.changed() => return Err(()),
             result = engine.apply_answer(answer) => result.map_err(|_| ())?,
         }
-        Self::finish_connect(
-            engine,
-            remote_camera_slots,
-            screen_slot,
-            screen_mid,
-            io,
-            control,
-            cancel,
-        )
-        .await
+        Self::finish_connect(engine, plan, io, control, cancel).await
     }
 
     /// Connect an incoming call whose remote Teams offer and local answer have
@@ -81,26 +70,12 @@ impl Session {
             return Err(());
         }
         let plan = engine.initial_receive_plan().unwrap_or_default();
-        let remote_camera_slots = plan.cameras;
-        let screen_slot = plan.screen;
-        let screen_mid = engine.screen_mid().to_owned();
-        Self::finish_connect(
-            engine,
-            remote_camera_slots,
-            screen_slot,
-            screen_mid,
-            io,
-            control,
-            cancel,
-        )
-        .await
+        Self::finish_connect(engine, plan, io, control, cancel).await
     }
 
     async fn finish_connect(
         mut engine: Engine,
-        remote_camera_slots: Vec<(String, u32)>,
-        screen_slot: Option<(String, u32)>,
-        screen_mid: String,
+        plan: ReceivePlan,
         io: ost::calling::media::PcmAudioIo,
         control: Control,
         cancel: &mut watch::Receiver<bool>,
@@ -170,8 +145,15 @@ impl Session {
             }
         }
         let gate = engine.microphone_gate();
+        let screen_mids = engine.screen_share_mids();
+        let screen_mid = plan
+            .screen
+            .as_ref()
+            .map_or(engine.screen_mid(), |(mid, _)| mid.as_str())
+            .to_owned();
         let mut bridge = PcmBridge::start(gate.clone(), io.microphone, io.speaker);
         let microphone_level = bridge.microphone_level_handle();
+        let remote_audio_level = bridge.remote_audio_level_handle();
         let mut incoming = engine.take_incoming().ok_or(())?;
         let mut candidates = engine.take_candidates();
         let (volume, mut volume_rx) = watch::channel(100u8);
@@ -188,7 +170,10 @@ impl Session {
                     candidate = async { match &mut candidates { Some(source) => source.recv().await, None => std::future::pending().await } } => if candidate.is_none() { break; },
                     next = incoming.recv() => match next {
                         Some(incoming) => {
-                            let presentation = incoming.mid.as_deref() == Some(screen_mid.as_str());
+                            let initial_presentation = incoming.mid.as_deref().is_some_and(|m| {
+                                (!screen_mid.is_empty() && m == screen_mid.as_str())
+                                    || screen_mids.contains(m)
+                            });
                             match incoming.track {
                             MediaStreamTrack::Audio(track) => {
                                 if bridge.add_remote_track(track).is_err() { break; }
@@ -198,16 +183,22 @@ impl Session {
                                 if videos.len() >= 16 { break; }
                                 let output = output.clone();
                                 let mid = incoming.mid.clone();
+                                let screen_mid = screen_mid.clone();
+                                let screen_mids = screen_mids.clone();
                                 crate::live_trace::record(
                                     "call_webrtc_video_track",
                                     0,
-                                    usize::from(presentation),
+                                    usize::from(initial_presentation),
                                     mid.as_deref().and_then(|m| m.parse::<usize>().ok()).unwrap_or(0),
                                 );
                                 videos.push(tokio::spawn(async move {
                                     let mut stream = NativeVideoStream::new(track);
                                     while let Some(frame) = stream.next().await {
                                         if let Some(handle) = video_handle(frame) {
+                                            let presentation = mid.as_deref().is_some_and(|m| {
+                                                (!screen_mid.is_empty() && m == screen_mid.as_str())
+                                                    || screen_mids.contains(m)
+                                            });
                                             if presentation {
                                                 output.publish_screen_frame(handle);
                                             } else {
@@ -238,8 +229,8 @@ impl Session {
         Ok(Self {
             engine,
             gate,
-            remote_camera_slots,
-            screen_slot,
+            remote_camera_slots: plan.cameras,
+            screen_slot: plan.screen,
             control,
             camera_task: None,
             camera_stats_task: None,
@@ -248,11 +239,20 @@ impl Session {
             manager,
             healthy,
             microphone_level,
+            remote_audio_level,
         })
     }
 
     pub fn microphone_level(&self) -> u8 {
         self.microphone_level.load(Ordering::Relaxed)
+    }
+
+    pub fn remote_audio_level(&self) -> u8 {
+        self.remote_audio_level.load(Ordering::Relaxed)
+    }
+
+    pub fn audio_sources(&self) -> Vec<teams_av::rtc::rtp_receiver::RtpSource> {
+        self.engine.audio_sources()
     }
 
     pub fn microphone_gate(&self) -> MicrophoneGate {
@@ -271,7 +271,9 @@ impl Session {
         &self.remote_camera_slots
     }
     pub fn screen_slot(&self) -> Option<(String, u32)> {
-        self.screen_slot.clone()
+        self.engine
+            .current_screen_slot()
+            .or_else(|| self.screen_slot.clone())
     }
     pub fn handle_camera_control(&mut self, body: &serde_json::Value) -> Result<(), ()> {
         self.engine.handle_camera_control(body).map_err(|_| ())
@@ -287,8 +289,15 @@ impl Session {
             )
     }
     pub async fn trace_health(&self) {
-        if let Ok(Ok(stats)) =
-            tokio::time::timeout(Duration::from_millis(250), self.engine.audio_metrics()).await
+        let live_slot = self.screen_slot();
+        let screen_mid = live_slot
+            .as_ref()
+            .map_or(self.engine.screen_mid(), |(mid, _)| mid.as_str());
+        if let Ok(Ok((stats, screen))) = tokio::time::timeout(
+            Duration::from_millis(250),
+            self.engine.media_metrics(screen_mid),
+        )
+        .await
         {
             crate::live_trace::record(
                 "call_webrtc_audio_rx_v1",
@@ -308,7 +317,29 @@ impl Session {
                 0,
                 0,
             );
+            let sources = self.audio_sources();
+            let csrc_count = sources.iter().filter(|s| s.contributing).count();
+            let ssrc_level = sources
+                .iter()
+                .filter(|s| !s.contributing)
+                .filter_map(|s| s.audio_level)
+                .min()
+                .map_or(255, usize::from);
+            crate::live_trace::record(
+                "call_webrtc_audio_sources_v1",
+                u64::from(self.remote_audio_level()),
+                csrc_count,
+                ssrc_level,
+            );
             crate::live_trace::record("call_webrtc_audio_jitter_us_v1", stats.jitter_micros, 0, 0);
+            if !screen_mid.is_empty() || screen.packets > 0 {
+                crate::live_trace::record(
+                    "call_webrtc_screen_rx_v1",
+                    screen.packets,
+                    screen.frames_received.min(usize::MAX as u64) as usize,
+                    screen.frames_decoded.min(usize::MAX as u64) as usize,
+                );
+            }
         }
         if self.engine.sharing() {
             if let Some(sender) = self.engine.share_sender() {
@@ -368,21 +399,57 @@ impl Session {
                         control.network_sending(false);
                         continue;
                     };
-                    let packets = stats
-                        .into_iter()
-                        .filter_map(|stat| match stat {
-                            teams_av::rtc::stats::RtcStats::OutboundRtp(stream) => {
-                                Some(stream.sent.packets_sent)
-                            }
-                            _ => None,
-                        })
-                        .sum::<u64>();
+                    let mut packets = 0u64;
+                    let mut bytes = 0u64;
+                    let mut width = 0usize;
+                    let mut height = 0usize;
+                    for stat in stats {
+                        if let teams_av::rtc::stats::RtcStats::OutboundRtp(stream) = stat {
+                            packets = packets.saturating_add(stream.sent.packets_sent);
+                            bytes = bytes.saturating_add(stream.sent.bytes_sent);
+                            width = width.max(stream.outbound.frame_width as usize);
+                            height = height.max(stream.outbound.frame_height as usize);
+                        }
+                    }
+                    crate::live_trace::record(
+                        "call_webrtc_video_tx_v1",
+                        bytes,
+                        packets as usize,
+                        (width << 16) | (height & 0xffff),
+                    );
                     control.network_sending(previous.is_some_and(|old| packets > old));
                     previous = Some(packets);
                 }
             }));
         }
+        crate::live_trace::record(
+            "call_webrtc_camera_dir_v1",
+            0,
+            self.engine.camera_direction_code(),
+            usize::from(self.engine.camera_can_send()),
+        );
         Ok(())
+    }
+    pub fn camera_can_send(&self) -> bool {
+        self.engine.camera_can_send()
+    }
+    pub fn camera_direction_code(&self) -> usize {
+        self.engine.camera_direction_code()
+    }
+    pub async fn prepare_camera_reoffer(&mut self, width: u32, height: u32) -> Result<String, ()> {
+        self.engine
+            .prepare_camera_reoffer(width, height)
+            .await
+            .map_err(|_| ())
+    }
+    pub async fn apply_camera_reoffer_answer(&mut self, teams_sdp: &str) -> Result<(), ()> {
+        self.engine
+            .apply_camera_reoffer_answer(teams_sdp)
+            .await
+            .map_err(|_| ())
+    }
+    pub async fn rollback_camera_reoffer(&mut self) {
+        self.engine.rollback_camera_reoffer().await;
     }
     pub fn share_mid(&self) -> Option<String> {
         self.engine.share_mid()
@@ -886,11 +953,23 @@ fn rgba_to_i420(width: u32, height: u32, pixels: &[u8]) -> Option<I420Buffer> {
 fn video_handle(
     frame: teams_av::rtc::prelude::BoxVideoFrame,
 ) -> Option<iced::widget::image::Handle> {
-    let buffer = frame.buffer;
+    let mut buffer = frame.buffer;
     let (width, height) = (buffer.width(), buffer.height());
     if width == 0 || height == 0 || width > 4096 || height > 4096 {
         return None;
     }
+
+    let longest = width.max(height);
+    if longest > MAX_FRAME_TEXTURE_DIMENSION {
+        let scaled_width = (width * MAX_FRAME_TEXTURE_DIMENSION / longest).max(1);
+        let scaled_height = (height * MAX_FRAME_TEXTURE_DIMENSION / longest).max(1);
+        buffer = Box::new(
+            buffer
+                .to_i420()
+                .scale(scaled_width as i32, scaled_height as i32),
+        );
+    }
+    let (width, height) = (buffer.width(), buffer.height());
     let stride = width.checked_mul(4)?;
     let mut pixels = vec![0u8; (stride as usize).checked_mul(height as usize)?];
     buffer.to_argb(
@@ -908,6 +987,33 @@ fn video_handle(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn received_frames_fit_the_texture_limit_without_cropping() {
+        for ((width, height), expected) in [
+            ((1920, 1200), (1920, 1200)),
+            ((3840, 2160), (2048, 1152)),
+            ((1440, 2560), (1152, 2048)),
+        ] {
+            let mut buffer = I420Buffer::new(width, height);
+            let (y, u, v) = buffer.data_mut();
+            y.fill(140);
+            u.fill(128);
+            v.fill(128);
+            let handle =
+                video_handle(VideoFrame::new(VideoRotation::VideoRotation0, Box::new(buffer)))
+                    .expect("received frame");
+            let iced::widget::image::Handle::Rgba {
+                width, height, pixels, ..
+            } = handle else {
+                panic!("RGBA expected");
+            };
+            assert_eq!((width, height), expected);
+            assert_eq!(pixels.len(), (width * height * 4) as usize);
+            assert!(pixels[0] > 100 && pixels[3] == 255);
+        }
+    }
+
     #[test]
     fn camera_conversion_rejects_bad_sizes_and_keeps_color_planes_bounded() {
         assert!(rgba_to_i420(3, 2, &[0; 24]).is_none());

@@ -124,7 +124,8 @@ impl CallContext {
         Ok(Self {
             root,
             endpoint: wire.transport_endpoint_id,
-            deadline: Instant::now() + Duration::from_secs(wire.ttl_seconds.min(3600)),
+            deadline: Instant::now()
+                + Duration::from_secs(wire.ttl_seconds.min(ost::trouter::MAX_TRANSPORT_TTL_SECS)),
         })
     }
 
@@ -278,7 +279,6 @@ impl CallCallbacks {
     }
     pub fn is_current(&self, key: &CallKey, context: &CallContext) -> bool {
         key == &self.key
-            && self.transport.is_ready()
             && context.is_ready()
             && self.transport.root == context.root
             && self.transport.endpoint == context.endpoint
@@ -389,7 +389,32 @@ mod tests {
         assert!(!callbacks.is_current(&key(), &replacement));
         assert!(!format!("{callbacks:?}").contains("opaque"));
         assert!(!format!("{context:?}").contains("fixture"));
-        assert!(context.deadline.duration_since(Instant::now()) <= Duration::from_secs(3600));
+        assert!(context.deadline.duration_since(Instant::now()) > Duration::from_secs(3600));
+        assert!(
+            context.deadline.duration_since(Instant::now())
+                <= Duration::from_secs(ost::trouter::MAX_TRANSPORT_TTL_SECS)
+        );
+        let huge = CallContext::from_connected_event(
+            &serde_json::json!({
+                "messagingRoot": "https://fixture.trouter.skype.com/v4/opaque/",
+                "transportEndpointId": "fixture-endpoint",
+                "ttlSeconds": 589_000
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert!(
+            huge.deadline.duration_since(Instant::now())
+                <= Duration::from_secs(ost::trouter::MAX_TRANSPORT_TTL_SECS)
+        );
+        // Extending TTL in-place with the same root + endpoint keeps existing callbacks valid.
+        let mut stale_callbacks = callbacks.clone();
+        stale_callbacks.transport.deadline = Instant::now();
+        assert!(stale_callbacks.is_current(&key(), &huge));
+        // But an expired live context still invalidates callbacks.
+        let mut expired_live = huge.clone();
+        expired_live.deadline = Instant::now();
+        assert!(!stale_callbacks.is_current(&key(), &expired_live));
     }
     #[test]
     fn invalid_or_expired_connected_metadata_never_produces_native_call_readiness() {

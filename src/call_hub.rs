@@ -125,6 +125,8 @@ struct Subscriber {
     key: CallKey,
     callbacks: CallCallbacks,
     camera_callbacks: Option<(u64, CallCallbacks)>,
+    connected: bool,
+    pending_callbacks: Option<CallCallbacks>,
     mailbox: Arc<Mailbox>,
     stop: CallStop,
 }
@@ -181,6 +183,28 @@ impl CallHub {
             .filter(|context| context.is_ready())
             .cloned()
     }
+    pub fn has_active_call(&self) -> bool {
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .subscriber
+            .as_ref()
+            .is_some_and(|sub| sub.stop.reason() == StopReason::Running)
+    }
+    pub fn mark_connected(&self, key: &CallKey) {
+        let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(sub) = state.subscriber.as_mut().filter(|sub| &sub.key == key) {
+            sub.connected = true;
+        }
+    }
+    pub fn take_updated_callbacks(&self, key: &CallKey) -> Option<CallCallbacks> {
+        let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        state
+            .subscriber
+            .as_mut()
+            .filter(|sub| &sub.key == key && sub.stop.reason() == StopReason::Running)
+            .and_then(|sub| sub.pending_callbacks.take())
+    }
     pub fn invalidate(&self) {
         let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
         state.context = None;
@@ -221,6 +245,8 @@ impl CallHub {
             key,
             callbacks,
             camera_callbacks: None,
+            connected: false,
+            pending_callbacks: None,
             mailbox: mailbox.clone(),
             stop: stop.clone(),
         });
@@ -261,6 +287,8 @@ impl CallHub {
             key,
             callbacks,
             camera_callbacks: None,
+            connected: false,
+            pending_callbacks: None,
             mailbox: mailbox.clone(),
             stop: stop.clone(),
         });
@@ -301,17 +329,45 @@ impl CallHub {
     }
     pub fn handle_event(&self, event: TrouterEvent) {
         match event.kind {
-            TrouterEventKind::TransportDisconnected => self.invalidate(),
+            TrouterEventKind::TransportDisconnected => {
+                let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+                state.context = None;
+                // Only fail calls that are still dialing/joining (and thus waiting on
+                // Trouter for Acceptance). Once Connected, WebRTC media and HTTPS
+                // keepalive run independently and can ride out transient Trouter drops.
+                if state.subscriber.as_ref().is_some_and(|sub| !sub.connected) {
+                    if let Some(sub) = state.subscriber.take() {
+                        sub.stop.fail(StopReason::TransportLost);
+                    }
+                }
+                if let Some(observer) = state.observer.take() {
+                    observer.stop.fail(StopReason::TransportLost);
+                }
+            }
             TrouterEventKind::TransportConnected => {
                 let context = CallContext::from_connected_event(&event.payload_json);
                 let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
-                if state.subscriber.as_ref().is_some_and(|sub| {
-                    context
+                if let Some(sub) = state.subscriber.as_mut() {
+                    let current = context
                         .as_ref()
-                        .is_none_or(|ctx| !sub.callbacks.is_current(&sub.key, ctx))
-                }) {
-                    if let Some(sub) = state.subscriber.take() {
-                        sub.stop.fail(StopReason::TransportLost);
+                        .is_some_and(|ctx| sub.callbacks.is_current(&sub.key, ctx));
+                    if !current {
+                        if sub.connected {
+                            // Trouter reconnected with a new SURL/endpoint during an active call.
+                            // Re-bind fresh callbacks so the call loop can publish them via
+                            // callParticipantUpdate instead of dropping the call.
+                            if let Some(fresh) = context
+                                .as_ref()
+                                .and_then(|ctx| ctx.prepare_callbacks(sub.key.clone()))
+                            {
+                                sub.callbacks = fresh.clone();
+                                sub.camera_callbacks = None;
+                                sub.pending_callbacks = Some(fresh);
+                                crate::live_trace::record("call_hub_callbacks_rebound_v1", 0, 1, 0);
+                            }
+                        } else if let Some(sub) = state.subscriber.take() {
+                            sub.stop.fail(StopReason::TransportLost);
+                        }
                     }
                 }
                 if state.observer.as_ref().is_some_and(|obs| {
@@ -608,5 +664,76 @@ mod tests {
         deliver(&hub, &callbacks, CallbackKind::Acceptance);
         assert_eq!(replacement.mailbox.queue.lock().unwrap().events.len(), 1);
         assert_eq!(replacement.stop.reason(), StopReason::Running);
+    }
+
+    #[tokio::test]
+    async fn connected_call_survives_transient_trouter_disconnect_and_rebinds_on_new_surl() {
+        let (hub, key, original) = fixture();
+        let mut sub = hub.subscribe(key.clone(), original.clone()).unwrap();
+        assert!(hub.has_active_call());
+        hub.mark_connected(&key);
+
+        // Transient Trouter disconnect clears context without killing the connected call.
+        hub.handle_event(TrouterEvent {
+            kind: TrouterEventKind::TransportDisconnected,
+            payload_json: "{}".into(),
+        });
+        assert!(hub.context().is_none());
+        assert_eq!(sub.stop.reason(), StopReason::Running);
+        assert!(hub.has_active_call());
+
+        // Reconnect with the same SURL + endpoint keeps existing callbacks untouched.
+        hub.handle_event(TrouterEvent {
+            kind: TrouterEventKind::TransportConnected,
+            payload_json: serde_json::json!({
+                "messagingRoot": "https://fixture.trouter.skype.com/opaque/",
+                "transportEndpointId": "fixture-endpoint",
+                "ttlSeconds": 28800
+            })
+            .to_string(),
+        });
+        assert!(hub.take_updated_callbacks(&key).is_none());
+        deliver(&hub, &original, CallbackKind::RosterUpdate);
+        assert_eq!(sub.next().await.unwrap().kind, CallbackKind::RosterUpdate);
+
+        // Reconnect with a rotated SURL + endpoint rebinds callbacks instead of failing.
+        hub.handle_event(TrouterEvent {
+            kind: TrouterEventKind::TransportDisconnected,
+            payload_json: "{}".into(),
+        });
+        hub.handle_event(TrouterEvent {
+            kind: TrouterEventKind::TransportConnected,
+            payload_json: serde_json::json!({
+                "messagingRoot": "https://fixture.trouter.skype.com/rotated/",
+                "transportEndpointId": "rotated-endpoint",
+                "ttlSeconds": 28800
+            })
+            .to_string(),
+        });
+        assert_eq!(sub.stop.reason(), StopReason::Running);
+        let rebound = hub
+            .take_updated_callbacks(&key)
+            .expect("rotated SURL must publish rebound callbacks");
+        assert!(hub.take_updated_callbacks(&key).is_none());
+        deliver(&hub, &original, CallbackKind::CallEnd);
+        assert!(sub.try_next().is_none(), "stale callbacks must not route");
+        deliver(&hub, &rebound, CallbackKind::CallEnd);
+        assert_eq!(sub.next().await.unwrap().kind, CallbackKind::CallEnd);
+
+        // Explicit invalidate (sign-out / shutdown) still immediately stops connected calls.
+        hub.invalidate();
+        assert_eq!(sub.stop.reason(), StopReason::TransportLost);
+        assert!(!hub.has_active_call());
+    }
+
+    #[test]
+    fn dialing_call_still_fails_immediately_on_trouter_disconnect() {
+        let (hub, key, callbacks) = fixture();
+        let sub = hub.subscribe(key, callbacks).unwrap();
+        hub.handle_event(TrouterEvent {
+            kind: TrouterEventKind::TransportDisconnected,
+            payload_json: "{}".into(),
+        });
+        assert_eq!(sub.stop.reason(), StopReason::TransportLost);
     }
 }

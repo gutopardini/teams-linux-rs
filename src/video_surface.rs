@@ -5,6 +5,9 @@ use iced::widget::{image, shader};
 use iced::{Element, Rectangle, mouse, wgpu};
 use std::collections::HashMap;
 
+// Iced can create its device with wgpu's downlevel limits.
+pub(crate) const MAX_FRAME_TEXTURE_DIMENSION: u32 = 2048;
+
 pub fn view(stream: u64, frame: image::Handle, mirror: bool) -> Element<'static, AppMessage> {
     shader::Shader::new(Surface {
         stream,
@@ -341,8 +344,8 @@ impl shader::Primitive for VideoPrimitive {
 fn valid_frame(width: u32, height: u32, bytes: usize) -> bool {
     width > 0
         && height > 0
-        && width <= 1920
-        && height <= 1080
+        && width <= MAX_FRAME_TEXTURE_DIMENSION
+        && height <= MAX_FRAME_TEXTURE_DIMENSION
         && bytes == width as usize * height as usize * 4
 }
 fn fit_scale(width: u32, height: u32, target_width: f32, target_height: f32) -> (f32, f32) {
@@ -391,7 +394,10 @@ mod tests {
             info.name, info.backend, info.device_type
         );
         let (device, queue) = iced::futures::executor::block_on(
-            adapter.request_device(&wgpu::DeviceDescriptor::default()),
+            adapter.request_device(&wgpu::DeviceDescriptor {
+                required_limits: wgpu::Limits::downlevel_defaults(),
+                ..Default::default()
+            }),
         )
         .unwrap();
         let mut pipeline = VideoPipeline::new(&device, &queue, wgpu::TextureFormat::Rgba8UnormSrgb);
@@ -502,6 +508,21 @@ mod tests {
         assert_eq!(pixel(&pixels, 32), vec![0, 255, 0, 255]);
         assert_eq!(texture, pipeline.frames[&1].texture);
         drop(texture);
+
+        let shared_screen = VideoPrimitive {
+            stream: 2,
+            mirror: false,
+            cover: false,
+            frame: image::Handle::from_rgba(
+                1920,
+                1200,
+                [255, 128, 0, 255].repeat(1920 * 1200),
+            ),
+        };
+        let pixels = render(&shared_screen, &mut pipeline);
+        assert_eq!(pixel(&pixels, 32), vec![255, 128, 0, 255]);
+        assert_eq!(pixel(&pixels, 4), vec![0, 0, 0, 255]);
+
         pipeline.trim();
         pipeline.trim();
         assert!(pipeline.frames.is_empty());
@@ -520,6 +541,8 @@ mod tests {
     #[test]
     fn frame_limits_reject_truncated_and_oversized_allocations() {
         assert!(valid_frame(640, 480, 640 * 480 * 4));
+        assert!(valid_frame(1920, 1200, 1920 * 1200 * 4));
+        assert!(valid_frame(1152, 2048, 1152 * 2048 * 4));
         assert!(!valid_frame(640, 480, 640 * 480 * 4 - 1));
         assert!(!valid_frame(4000, 4000, 4000 * 4000 * 4));
     }

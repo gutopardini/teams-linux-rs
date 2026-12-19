@@ -71,6 +71,9 @@ typedef struct {
   uint64_t current_frame_encoding;
   uint64_t current_frame_display;
   uint64_t current_idr_display;
+  int pic_order_cnt_msb_ref;
+  int pic_order_cnt_lsb_ref;
+  bool rate_control_dirty;
 
   uint8_t* encoded_buffer;
   VA264Config config;
@@ -100,12 +103,22 @@ class VaapiH264EncoderWrapper {
               const uint8_t* u,
               const uint8_t* v,
               bool forceIDR,
-              std::vector<uint8_t>& output);
+              std::vector<uint8_t>& output,
+              int stride_y = 0,
+              int stride_u = 0,
+              int stride_v = 0,
+              bool* is_idr_out = nullptr);
 
   void UpdateRates(int frame_rate, int bitrate) {
     if (context_) {
-      context_->config.frame_rate = frame_rate;
-      context_->config.bitrate = bitrate;
+      int clamped_fps = frame_rate > 0 ? frame_rate : 15;
+      uint32_t clamped_bps = bitrate > 0 ? static_cast<uint32_t>(bitrate) : context_->config.bitrate;
+      if (context_->config.frame_rate != clamped_fps ||
+          context_->config.bitrate != clamped_bps) {
+        context_->config.frame_rate = clamped_fps;
+        context_->config.bitrate = clamped_bps;
+        context_->rate_control_dirty = true;
+      }
     }
   }
 
