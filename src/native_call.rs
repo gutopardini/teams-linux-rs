@@ -1922,13 +1922,33 @@ fn camera_source_request(mid: &str, stream_id: u32, source: Option<u32>, sequenc
 }
 
 #[cfg(feature = "libwebrtc-av")]
+fn control_error_trace_code(result: &Result<(), ControlError>) -> u64 {
+    match result {
+        Ok(()) => 0,
+        Err(ControlError::Http(code)) => u64::from(*code),
+        Err(ControlError::Network) => 1,
+        Err(ControlError::TimedOut) => 2,
+        Err(ControlError::InvalidOrigin) => 3,
+        Err(ControlError::InvalidRequest) => 4,
+        Err(ControlError::InvalidResponse) => 5,
+        Err(ControlError::TooLarge) => 6,
+    }
+}
+
+#[cfg(feature = "libwebrtc-av")]
+fn retry_backoff(attempts: u32) -> Duration {
+    Duration::from_secs(1u64.checked_shl(attempts.saturating_sub(1).min(4)).unwrap_or(16).min(15))
+}
+
+#[cfg(feature = "libwebrtc-av")]
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct RemoteVideoSlot {
     mid: String,
     stream_id: u32,
     applied: Option<(String, u32)>,
     desired: Option<(String, u32)>,
-    failed: Option<Option<(String, u32)>>,
+    retry_after: Option<tokio::time::Instant>,
+    attempts: u32,
 }
 
 #[cfg(feature = "libwebrtc-av")]
@@ -1959,7 +1979,8 @@ impl RemoteVideoSlots {
                 stream_id: *stream_id,
                 applied: None,
                 desired: None,
-                failed: None,
+                retry_after: None,
+                attempts: 0,
             })
             .collect();
     }
@@ -1971,7 +1992,8 @@ impl RemoteVideoSlots {
             if let Some(current) = &slot.desired {
                 if !active_sources.contains(current) {
                     slot.desired = None;
-                    slot.failed = None;
+                    slot.retry_after = None;
+                    slot.attempts = 0;
                     if let Some(control) = control {
                         control.set_remote_slot(&slot.mid, None);
                     }
@@ -1984,7 +2006,8 @@ impl RemoteVideoSlots {
             }
             if let Some(slot) = self.slots.iter_mut().find(|slot| slot.desired.is_none()) {
                 slot.desired = Some(source.clone());
-                slot.failed = None;
+                slot.retry_after = None;
+                slot.attempts = 0;
                 if let Some(control) = control {
                     control.set_remote_slot(&slot.mid, Some(source.0.clone()));
                 }
@@ -1993,9 +2016,10 @@ impl RemoteVideoSlots {
     }
 
     /// Prefer unsubscribing freed slots before subscribing new ones.
-    fn next_pending(&self) -> Option<(usize, String, u32, Option<(String, u32)>)> {
+    fn next_pending(&self, now: tokio::time::Instant) -> Option<(usize, String, u32, Option<(String, u32)>)> {
         let pending = |(index, slot): (usize, &RemoteVideoSlot)| {
-            (slot.applied != slot.desired && slot.failed.as_ref() != Some(&slot.desired))
+            let ready = slot.retry_after.is_none_or(|at| now >= at);
+            (slot.applied != slot.desired && ready && slot.attempts < 6)
                 .then(|| (index, slot.mid.clone(), slot.stream_id, slot.desired.clone()))
         };
         self.slots
@@ -2006,13 +2030,100 @@ impl RemoteVideoSlots {
             .or_else(|| self.slots.iter().enumerate().find_map(pending))
     }
 
-    fn finish(&mut self, index: usize, sent: Option<(String, u32)>, ok: bool) {
+    fn finish(&mut self, index: usize, sent: Option<(String, u32)>, ok: bool, now: tokio::time::Instant) {
         let Some(slot) = self.slots.get_mut(index) else { return; };
         if ok {
             slot.applied = sent;
-            slot.failed = None;
-        } else {
-            slot.failed = Some(sent);
+            slot.retry_after = None;
+            slot.attempts = 0;
+        } else if slot.desired == sent {
+            slot.attempts = slot.attempts.saturating_add(1);
+            slot.retry_after = Some(now + retry_backoff(slot.attempts));
+        }
+    }
+}
+
+#[cfg(feature = "libwebrtc-av")]
+#[derive(Debug, Default)]
+struct RemoteScreenSub {
+    /// Currently applied active subscription `(source_msi, (mid, stream_id))`, or `None` when unsubscribed.
+    applied: Option<(u32, (String, u32))>,
+    seen: Option<(Option<u32>, (String, u32))>,
+    retry_after: Option<tokio::time::Instant>,
+    attempts: u32,
+    /// When subscribed to `Some(msi)` and zero new screen frames have arrived
+    /// since subscribing, re-issue the source request after a short backoff in
+    /// case the mixer accepted the request before the sharer's stream was ready.
+    /// Cleared as soon as a single frame arrives so static screens are never disturbed.
+    awaiting_first_frame: Option<(u32, u64, tokio::time::Instant, u32)>,
+}
+
+#[cfg(feature = "libwebrtc-av")]
+impl RemoteScreenSub {
+    fn should_send(
+        &mut self,
+        desired: Option<u32>,
+        slot: &(String, u32),
+        frame_count: u64,
+        now: tokio::time::Instant,
+    ) -> bool {
+        let target = (desired, slot.clone());
+        if self.seen.as_ref() != Some(&target) {
+            self.seen = Some(target);
+            self.retry_after = None;
+            self.attempts = 0;
+            self.awaiting_first_frame = None;
+        }
+        if let Some((msi, baseline, check_at, resends)) = self.awaiting_first_frame {
+            if desired != Some(msi) || frame_count > baseline {
+                self.awaiting_first_frame = None;
+            } else if now >= check_at && resends < 6 {
+                return true;
+            }
+        }
+        let matches_applied = match (desired, &self.applied) {
+            (None, None) => true,
+            (Some(msi), Some((applied_msi, applied_slot))) => {
+                msi == *applied_msi && slot == applied_slot
+            }
+            _ => false,
+        };
+        if matches_applied {
+            return false;
+        }
+        self.retry_after.is_none_or(|at| now >= at)
+    }
+
+    fn finish(
+        &mut self,
+        sent: Option<u32>,
+        slot: (String, u32),
+        ok: bool,
+        frame_count: u64,
+        now: tokio::time::Instant,
+    ) {
+        let target = (sent, slot.clone());
+        if ok {
+            let previous_resends = match self.awaiting_first_frame {
+                Some((msi, baseline, _, resends))
+                    if sent == Some(msi) && frame_count == baseline =>
+                {
+                    resends.saturating_add(1)
+                }
+                _ => 0,
+            };
+            self.applied = sent.map(|msi| (msi, slot));
+            self.retry_after = None;
+            self.attempts = 0;
+            self.awaiting_first_frame = sent.map(|msi| {
+                let wait = Duration::from_secs(
+                    4u64.saturating_mul(u64::from(previous_resends + 1)).min(15),
+                );
+                (msi, frame_count, now + wait, previous_resends)
+            });
+        } else if self.seen.as_ref() == Some(&target) {
+            self.attempts = self.attempts.saturating_add(1);
+            self.retry_after = Some(now + retry_backoff(self.attempts));
         }
     }
 }
@@ -2272,13 +2383,13 @@ async fn active(
     #[cfg(feature = "libwebrtc-av")]
     let mut rtc_video_slots = RemoteVideoSlots::default();
     #[cfg(feature = "libwebrtc-av")]
-    let (mut rtc_source_inflight, mut rtc_source_sequence) =
-        (None::<(usize, Option<(String, u32)>)>, 0u32);
+    let mut apply_channel_sequence = 0u32;
     #[cfg(feature = "libwebrtc-av")]
-    let (mut rtc_screen_applied, mut rtc_screen_sent, mut rtc_screen_failed, mut rtc_screen_sequence) =
-        (Some(None::<u32>), None::<u32>, None::<Option<u32>>, 0u32);
+    let mut rtc_source_inflight = None::<(usize, Option<(String, u32)>)>;
     #[cfg(feature = "libwebrtc-av")]
-    let mut rtc_screen_seen: Option<Option<u32>> = None;
+    let mut rtc_screen_sub = RemoteScreenSub::default();
+    #[cfg(feature = "libwebrtc-av")]
+    let mut rtc_screen_inflight = None::<(Option<u32>, (String, u32))>;
     #[cfg(feature = "libwebrtc-av")]
     let mut share_pump: Option<crate::call_webrtc::ScreenPump> = None;
     #[cfg(feature = "libwebrtc-av")]
@@ -2309,13 +2420,13 @@ async fn active(
             let sources = roster.remote_video_sources();
             rtc_video_slots.reconcile(&sources, waiting.video_control.as_ref());
             if let (Some(url), Some((slot_index, mid, stream_id, desired))) =
-                (waiting.apply_channel_parameters.clone(), rtc_video_slots.next_pending())
+                (waiting.apply_channel_parameters.clone(), rtc_video_slots.next_pending(tokio::time::Instant::now()))
             {
-                let Some(next) = rtc_source_sequence.checked_add(1) else { return Err(Fault::Protocol); };
-                rtc_source_sequence = next;
+                let Some(next) = apply_channel_sequence.checked_add(1) else { return Err(Fault::Protocol); };
+                apply_channel_sequence = next;
                 let source_msi = desired.as_ref().map(|(_, msi)| *msi);
                 rtc_source_inflight = Some((slot_index, desired));
-                let payload = camera_source_request(&mid, stream_id, source_msi, rtc_source_sequence, false);
+                let payload = camera_source_request(&mid, stream_id, source_msi, apply_channel_sequence, false);
                 if let Ok(transport) = waiting.session.transport().for_calling_url(&url) {
                     rtc_source_job = Some(Box::pin(async move { transport.post_json(&url, &payload).await.map(|_| ()) }));
                 } else {
@@ -2326,15 +2437,15 @@ async fn active(
         #[cfg(feature = "libwebrtc-av")]
         if rtc_active && rtc_screen_job.is_none() {
             let desired = roster.first_remote_screen_source();
-            if rtc_screen_seen != Some(desired) { rtc_screen_seen = Some(desired); rtc_screen_failed = None; }
-            if rtc_screen_applied != Some(desired) && rtc_screen_failed != Some(desired) {
-                let slot = waiting.session.webrtc_mut(key).and_then(|session| session.screen_slot());
-                if let (Some(url), Some((mid, stream_id))) = (waiting.apply_channel_parameters.clone(), slot) {
-                    let Some(next) = rtc_screen_sequence.checked_add(1) else { return Err(Fault::Protocol); };
-                    rtc_screen_sequence = next;
-                    rtc_screen_sent = desired;
-                    let payload = camera_source_request(&mid, stream_id, desired, rtc_screen_sequence, true);
+            let slot = waiting.session.webrtc_mut(key).and_then(|session| session.screen_slot());
+            let frame_count = waiting.video_control.as_ref().map_or(0, |control| control.screen_frame_count());
+            if let (Some(url), Some(slot)) = (waiting.apply_channel_parameters.clone(), slot) {
+                if rtc_screen_sub.should_send(desired, &slot, frame_count, tokio::time::Instant::now()) {
+                    let Some(next) = apply_channel_sequence.checked_add(1) else { return Err(Fault::Protocol); };
+                    apply_channel_sequence = next;
+                    let payload = camera_source_request(&slot.0, slot.1, desired, apply_channel_sequence, true);
                     if let Ok(transport) = waiting.session.transport().for_calling_url(&url) {
+                        rtc_screen_inflight = Some((desired, slot));
                         rtc_screen_job = Some(Box::pin(async move { transport.post_json(&url, &payload).await.map(|_| ()) }));
                     }
                 }
@@ -2492,8 +2603,8 @@ async fn active(
                             share_size,
                         ) {
                             if let Ok(transport) = waiting.session.transport().for_calling_url(&url) {
-                                share_sequence = share_sequence.saturating_add(1);
-                                let payload = share_capabilities_request(&mid, share_sequence, width, height);
+                                apply_channel_sequence = apply_channel_sequence.saturating_add(1);
+                                let payload = share_capabilities_request(&mid, apply_channel_sequence, width, height);
                                 rtc_share_capability_job = Some(Box::pin(async move {
                                     transport.post_json(&url, &payload).await.map(|_| ())
                                 }));
@@ -2700,7 +2811,8 @@ async fn active(
                                 waiting.session.webrtc_mut(key).and_then(|session| session.camera_mid()),
                             ) {
                                 if let Ok(transport) = waiting.session.transport().for_calling_url(&url) {
-                                    let payload = camera_capabilities_request(&mid, rtc_sequence);
+                                    apply_channel_sequence = apply_channel_sequence.saturating_add(1);
+                                    let payload = camera_capabilities_request(&mid, apply_channel_sequence);
                                     rtc_capability_job = Some(Box::pin(async move {
                                         transport.post_json(&url, &payload).await.map(|_| ())
                                     }));
@@ -3168,7 +3280,8 @@ async fn active(
                                     if let (Some(url), Some(mid)) = (waiting.apply_channel_parameters.clone(),
                                         waiting.session.webrtc_mut(key).and_then(|session| session.camera_mid())) {
                                         if let Ok(transport) = waiting.session.transport().for_calling_url(&url) {
-                                            let payload = camera_capabilities_request(&mid, rtc_sequence);
+                                            apply_channel_sequence = apply_channel_sequence.saturating_add(1);
+                                            let payload = camera_capabilities_request(&mid, apply_channel_sequence);
                                             rtc_capability_job = Some(Box::pin(async move { transport.post_json(&url, &payload).await.map(|_| ()) }));
                                         }
                                     }
@@ -3195,8 +3308,8 @@ async fn active(
                 rtc_source_job=None;
                 #[cfg(feature = "libwebrtc-av")]
                 if let Some((slot_index, sent)) = rtc_source_inflight.take() {
-                    crate::live_trace::record("call_webrtc_video_source", 0, usize::from(sent.is_some()), usize::from(result.is_ok()));
-                    rtc_video_slots.finish(slot_index, sent, result.is_ok());
+                    crate::live_trace::record("call_webrtc_video_source", control_error_trace_code(&result), usize::from(sent.is_some()), usize::from(result.is_ok()));
+                    rtc_video_slots.finish(slot_index, sent, result.is_ok(), tokio::time::Instant::now());
                 }
                 #[cfg(not(feature = "libwebrtc-av"))]
                 let _ = result;
@@ -3204,10 +3317,10 @@ async fn active(
             result=request(&mut rtc_screen_job)=>{
                 rtc_screen_job=None;
                 #[cfg(feature = "libwebrtc-av")]
-                {
-                    crate::live_trace::record("call_webrtc_screen_source", 0, usize::from(rtc_screen_sent.is_some()), usize::from(result.is_ok()));
-                    if result.is_ok() { rtc_screen_applied=Some(rtc_screen_sent); rtc_screen_failed=None; }
-                    else { rtc_screen_failed=Some(rtc_screen_sent); }
+                if let Some((sent, slot)) = rtc_screen_inflight.take() {
+                    crate::live_trace::record("call_webrtc_screen_source", control_error_trace_code(&result), usize::from(sent.is_some()), usize::from(result.is_ok()));
+                    let frame_count = waiting.video_control.as_ref().map_or(0, |control| control.screen_frame_count());
+                    rtc_screen_sub.finish(sent, slot, result.is_ok(), frame_count, tokio::time::Instant::now());
                 }
                 #[cfg(not(feature = "libwebrtc-av"))]
                 let _ = result;
@@ -3236,7 +3349,8 @@ async fn active(
                                 share_size,
                             ) {
                                 if let Ok(transport) = waiting.session.transport().for_calling_url(&url) {
-                                    let payload = share_capabilities_request(&mid, share_sequence, width, height);
+                                    apply_channel_sequence = apply_channel_sequence.saturating_add(1);
+                                    let payload = share_capabilities_request(&mid, apply_channel_sequence, width, height);
                                     rtc_share_capability_job = Some(Box::pin(async move {
                                         transport.post_json(&url, &payload).await.map(|_| ())
                                     }));
@@ -4100,6 +4214,7 @@ mod tests {
     fn remote_video_slots_keep_sticky_assignments_and_route_frames_per_participant() {
         let control = crate::call_video::Control::default();
         let mut slots = RemoteVideoSlots::default();
+        let now = tokio::time::Instant::now();
         slots.sync_slots(&[("2".into(), 1002), ("3".into(), 1003), ("4".into(), 1004)]);
 
         let andre = ("8:orgid:alice".to_owned(), 201u32);
@@ -4107,13 +4222,13 @@ mod tests {
         let carol = ("8:orgid:carol".to_owned(), 403u32);
 
         slots.reconcile(&[andre.clone(), bruno.clone()], Some(&control));
-        let (idx0, mid0, sid0, want0) = slots.next_pending().expect("slot 0 pending");
+        let (idx0, mid0, sid0, want0) = slots.next_pending(now).expect("slot 0 pending");
         assert_eq!((idx0, mid0.as_str(), sid0, want0.as_ref()), (0, "2", 1002, Some(&andre)));
-        slots.finish(idx0, want0, true);
-        let (idx1, mid1, sid1, want1) = slots.next_pending().expect("slot 1 pending");
+        slots.finish(idx0, want0, true, now);
+        let (idx1, mid1, sid1, want1) = slots.next_pending(now).expect("slot 1 pending");
         assert_eq!((idx1, mid1.as_str(), sid1, want1.as_ref()), (1, "3", 1003, Some(&bruno)));
-        slots.finish(idx1, want1, true);
-        assert!(slots.next_pending().is_none());
+        slots.finish(idx1, want1, true, now);
+        assert!(slots.next_pending(now).is_none());
 
         let frame_a = iced::widget::image::Handle::from_rgba(1, 1, vec![255, 0, 0, 255]);
         let frame_g = iced::widget::image::Handle::from_rgba(1, 1, vec![0, 255, 0, 255]);
@@ -4132,10 +4247,62 @@ mod tests {
         assert!(!snapped_after.contains_key("8:orgid:carol"), "stale frame cleared before Carol sends");
         assert_eq!(snapped_after.get("8:orgid:bruno").unwrap().id(), frame_g.id());
 
-        let (idx_c, mid_c, _, want_c) = slots.next_pending().expect("slot 0 reassigned to Carol");
+        let (idx_c, mid_c, _, want_c) = slots.next_pending(now).expect("slot 0 reassigned to Carol");
         assert_eq!((idx_c, mid_c.as_str(), want_c.as_ref()), (0, "2", Some(&carol)));
-        slots.finish(idx_c, want_c, true);
-        assert!(slots.next_pending().is_none());
+        // A transient failure backs off and retries instead of giving up permanently.
+        slots.finish(idx_c, want_c.clone(), false, now);
+        assert!(slots.next_pending(now).is_none());
+        let (idx_retry, _, _, want_retry) = slots
+            .next_pending(now + Duration::from_secs(2))
+            .expect("slot 0 retries after backoff");
+        assert_eq!((idx_retry, want_retry.as_ref()), (0, Some(&carol)));
+        slots.finish(idx_retry, want_retry, true, now + Duration::from_secs(2));
+        assert!(slots.next_pending(now + Duration::from_secs(2)).is_none());
+    }
+
+    #[cfg(feature = "libwebrtc-av")]
+    #[test]
+    fn remote_screen_sub_retries_failures_stalled_first_frame_and_sharer_switches() {
+        let mut sub = RemoteScreenSub::default();
+        let slot1 = ("3-0".to_owned(), 1003u32);
+        let slot2 = ("5-0".to_owned(), 2005u32);
+        let t0 = tokio::time::Instant::now();
+
+        // Idle call with no active sharer does not send a spurious unsubscribe.
+        assert!(!sub.should_send(None, &slot1, 0, t0));
+
+        // Sharer A starts sharing -> immediate subscribe; transient HTTP failure backs off then retries.
+        assert!(sub.should_send(Some(500), &slot1, 10, t0));
+        sub.finish(Some(500), slot1.clone(), false, 10, t0);
+        assert!(!sub.should_send(Some(500), &slot1, 10, t0 + Duration::from_millis(500)));
+        assert!(sub.should_send(Some(500), &slot1, 10, t0 + Duration::from_secs(1)));
+
+        // Retry succeeds, but zero new frames arrive for 4s -> re-issue subscribe once.
+        let t1 = t0 + Duration::from_secs(1);
+        sub.finish(Some(500), slot1.clone(), true, 10, t1);
+        assert!(!sub.should_send(Some(500), &slot1, 10, t1 + Duration::from_secs(2)));
+        assert!(sub.should_send(Some(500), &slot1, 10, t1 + Duration::from_secs(4)));
+        let t2 = t1 + Duration::from_secs(4);
+        sub.finish(Some(500), slot1.clone(), true, 10, t2);
+
+        // Once a frame arrives (frame_count 10 -> 11), static screen stays quiet forever.
+        assert!(!sub.should_send(Some(500), &slot1, 11, t2 + Duration::from_secs(30)));
+
+        // Renegotiation changes the screen slot -> immediately re-subscribes on new slot.
+        let t3 = t2 + Duration::from_secs(31);
+        assert!(sub.should_send(Some(500), &slot2, 11, t3));
+        sub.finish(Some(500), slot2.clone(), true, 11, t3);
+
+        // Direct switch from Sharer A (500) to Sharer B (900) immediately subscribes even if A had failed.
+        let t4 = t3 + Duration::from_secs(1);
+        assert!(sub.should_send(Some(900), &slot2, 11, t4));
+        sub.finish(Some(900), slot2.clone(), true, 11, t4);
+
+        // Sharer B stops -> sends unsubscribe, then returns to idle.
+        let t5 = t4 + Duration::from_secs(2);
+        assert!(sub.should_send(None, &slot2, 12, t5));
+        sub.finish(None, slot2.clone(), true, 12, t5);
+        assert!(!sub.should_send(None, &slot2, 12, t5 + Duration::from_secs(10)));
     }
 
     #[test]

@@ -1088,7 +1088,7 @@ enum AppMessage {
     MessageToastSendReply(String),
     MessageToastReplySent(u64, String, Result<(TeamsSession, GraphMessage), String>),
     ToggleMessageToastReactions(String),
-    MessageToastReact(String, &'static str),
+    MessageToastReact(String, String),
     MessageToastReacted(u64, String, Result<(), String>),
     OpenInlineImage(String),
     CloseImageViewer,
@@ -7858,7 +7858,13 @@ impl TeamsApp {
             performance::history_built();
         }
         let reaction_names = self.identity_names();
-        let quick_reactions: std::sync::Arc<[String]> = self.preferences.quick_reactions.clone().into();
+        let quick_reactions: std::sync::Arc<[String]> = self
+            .preferences
+            .quick_reactions
+            .iter()
+            .map(|token| reaction_catalog::apply_skin_tone(token, self.preferences.skin_tone))
+            .collect::<Vec<_>>()
+            .into();
         let horizontal = if compact { 12.0 } else { appearance::metrics::HISTORY_GUTTER };
         let vertical = if compact { 12.0 } else { 20.0 };
         let mut history = column![].spacing(0).padding(iced::Padding {
@@ -11602,17 +11608,17 @@ impl TeamsApp {
             if toast.reaction_picker_open {
                 let mut strip = row![].spacing(4).align_y(Alignment::Center);
                 for (emoji, _) in reactions::SUPPORTED {
-                    let emoji_static = *emoji;
+                    let toned = reaction_catalog::apply_skin_tone(emoji, self.preferences.skin_tone);
                     strip = strip.push(
                         button(
-                            container(reaction_glyph(emoji_static, 18.0))
+                            container(reaction_glyph(&toned, 18.0))
                                 .width(32)
                                 .height(30)
                                 .align_x(Alignment::Center)
                                 .align_y(Alignment::Center),
                         )
                         .padding(0)
-                        .on_press(AppMessage::MessageToastReact(chat_id.clone(), emoji_static))
+                        .on_press(AppMessage::MessageToastReact(chat_id.clone(), toned))
                         .style(|_, status| button::Style {
                             background: Some(Background::Color(match status {
                                 button::Status::Hovered | button::Status::Pressed => {
@@ -16302,7 +16308,7 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
                         session,
                         &request_chat_id,
                         &target.id,
-                        emoji,
+                        &emoji,
                         false,
                     )?;
                     Ok(())

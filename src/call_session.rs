@@ -6,18 +6,20 @@
 //! Credentials, callback links and participant identity are deliberately opaque
 //! in Debug. No request in this module performs login or retries a claims grant.
 
-use crate::auth::calling::{CallingToken, CallingTokenType};
+use crate::auth::calling::{CallingToken, CallingTokenError, CallingTokenType};
 use crate::call_context::{CallCallbacks, CallbackKind};
 use crate::call_lifecycle::CallKey;
 use reqwest::header::{HeaderMap, HeaderValue};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime};
 use url::Url;
 
 const MAX_UPDATE_BYTES: usize = 64 * 1024;
 const MAX_LINK_BYTES: usize = 16 * 1024;
 const LEAVE_TIMEOUT: Duration = Duration::from_secs(5);
+const TOKEN_REFRESH_MARGIN: Duration = Duration::from_secs(300);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SessionError {
@@ -197,6 +199,80 @@ mod tests {
 
     fn session(base: &str, resources: CallResources) -> CallSession {
         CallSession::new(key(), participant(), transport(base), resources).unwrap()
+    }
+
+    #[test]
+    fn call_transport_refreshes_expired_token_on_401_and_shares_with_clones() {
+        crate::graph::runtime().unwrap().block_on(async {
+            let server = Server::http("127.0.0.1:0").unwrap();
+            let base = format!("http://{}", server.server_addr());
+            let worker = std::thread::spawn(move || {
+                // First request arrives with stale token -> 401
+                let req1 = server.recv_timeout(Duration::from_secs(3)).unwrap().unwrap();
+                let tok1 = req1
+                    .headers()
+                    .iter()
+                    .find(|h| h.field.equiv("x-skypetoken"))
+                    .map(|h| h.value.as_str().to_owned());
+                assert_eq!(tok1.as_deref(), Some("stale-skype-token"));
+                req1.respond(Response::empty(401)).unwrap();
+
+                // Immediate retry arrives with refreshed token -> 202
+                let req2 = server.recv_timeout(Duration::from_secs(3)).unwrap().unwrap();
+                let tok2 = req2
+                    .headers()
+                    .iter()
+                    .find(|h| h.field.equiv("x-skypetoken"))
+                    .map(|h| h.value.as_str().to_owned());
+                assert_eq!(tok2.as_deref(), Some("fresh-skype-token"));
+                req2.respond(Response::empty(202)).unwrap();
+
+                // Subsequent request on derived/cloned transport already uses fresh token -> 202
+                let req3 = server.recv_timeout(Duration::from_secs(3)).unwrap().unwrap();
+                let tok3 = req3
+                    .headers()
+                    .iter()
+                    .find(|h| h.field.equiv("x-skypetoken"))
+                    .map(|h| h.value.as_str().to_owned());
+                assert_eq!(tok3.as_deref(), Some("fresh-skype-token"));
+                req3.respond(Response::empty(202)).unwrap();
+            });
+
+            let renewals = Arc::new(AtomicUsize::new(0));
+            let renewals_ref = renewals.clone();
+            let initial = CallingToken::fixture(CallingTokenType::Skype, "stale-skype-token", 3600);
+            let transport = CallTransport::new(ServiceOrigin(Url::parse(&base).unwrap()), initial)
+                .unwrap()
+                .with_token_refresher(Arc::new(move |force_renew| {
+                    assert!(force_renew, "401 must trigger force_renew=true");
+                    renewals_ref.fetch_add(1, Ordering::SeqCst);
+                    Ok(CallingToken::fixture(
+                        CallingTokenType::Skype,
+                        "fresh-skype-token",
+                        3600,
+                    ))
+                }));
+            let derived = transport
+                .for_calling_url(&format!("{base}/applyChannelParameters"))
+                .unwrap();
+
+            assert!(
+                derived
+                    .post_json(&format!("{base}/applyChannelParameters"), &json!({"ok":true}))
+                    .await
+                    .unwrap()
+                    .is_null()
+            );
+            assert!(
+                transport
+                    .post_json(&format!("{base}/applyChannelParameters"), &json!({"ok":true}))
+                    .await
+                    .unwrap()
+                    .is_null()
+            );
+            assert_eq!(renewals.load(Ordering::SeqCst), 1);
+            worker.join().unwrap();
+        });
     }
 
     #[test]
@@ -946,10 +1022,52 @@ impl LocalParticipant {
     }
 }
 
+pub(crate) type TokenRefresher =
+    Arc<dyn Fn(bool) -> Result<CallingToken, CallingTokenError> + Send + Sync>;
+
+struct CachedCredential {
+    headers: HeaderMap,
+    expires_at: Option<Instant>,
+    expires_at_wall: Option<SystemTime>,
+}
+
+impl CachedCredential {
+    fn static_headers(headers: HeaderMap) -> Self {
+        Self {
+            headers,
+            expires_at: None,
+            expires_at_wall: None,
+        }
+    }
+
+    fn timed(headers: HeaderMap, expires_in_secs: u64) -> Self {
+        let ttl = Duration::from_secs(expires_in_secs);
+        Self {
+            headers,
+            expires_at: Some(Instant::now() + ttl),
+            expires_at_wall: Some(SystemTime::now() + ttl),
+        }
+    }
+
+    fn needs_refresh(&self) -> bool {
+        let mono_expired = self
+            .expires_at
+            .is_some_and(|exp| exp <= Instant::now() + TOKEN_REFRESH_MARGIN);
+        let wall_expired = self.expires_at_wall.is_some_and(|exp| {
+            SystemTime::now()
+                .checked_add(TOKEN_REFRESH_MARGIN)
+                .is_some_and(|cutoff| exp <= cutoff)
+        });
+        mono_expired || wall_expired
+    }
+}
+
 #[derive(Clone)]
 pub struct CallTransport {
     client: reqwest::Client,
-    headers: HeaderMap,
+    credential: Arc<Mutex<CachedCredential>>,
+    extra_headers: HeaderMap,
+    refresher: Option<TokenRefresher>,
     origin: ServiceOrigin,
     correlation_id: String,
 }
@@ -979,17 +1097,37 @@ fn credential_headers(kind: CallingTokenType, token: &str) -> Result<HeaderMap, 
 }
 
 impl CallTransport {
-    /// The join adapter must supply the service-negotiated token. This does not
-    /// choose a credential, substitute Graph, or renew authentication.
+    /// The join adapter must supply the service-negotiated token. Attach a
+    /// token refresher via `with_token_refresher` so long calls (>1h) renew
+    /// calling credentials proactively and on HTTP 401.
     #[allow(dead_code)] // Consumed when CALL-05 integrates authenticated join.
     pub(crate) fn new(origin: ServiceOrigin, token: CallingToken) -> Result<Self, SessionError> {
         if token.expires_in_secs == 0 {
             return Err(SessionError::InvalidCredential);
         }
-        Self::with_headers(
+        let headers = credential_headers(token.token_type, token.expose_to_transport())?;
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(Duration::from_secs(8))
+            .timeout(Duration::from_secs(20))
+            .build()
+            .map_err(|_| SessionError::Transport)?;
+        Ok(Self {
+            client,
+            credential: Arc::new(Mutex::new(CachedCredential::timed(
+                headers,
+                token.expires_in_secs,
+            ))),
+            extra_headers: HeaderMap::new(),
+            refresher: None,
             origin,
-            credential_headers(token.token_type, token.expose_to_transport())?,
-        )
+            correlation_id: crate::call_context::native_id(),
+        })
+    }
+
+    pub(crate) fn with_token_refresher(mut self, refresher: TokenRefresher) -> Self {
+        self.refresher = Some(refresher);
+        self
     }
 
     fn with_headers(origin: ServiceOrigin, headers: HeaderMap) -> Result<Self, SessionError> {
@@ -1001,7 +1139,9 @@ impl CallTransport {
             .map_err(|_| SessionError::Transport)?;
         Ok(Self {
             client,
-            headers,
+            credential: Arc::new(Mutex::new(CachedCredential::static_headers(headers))),
+            extra_headers: HeaderMap::new(),
+            refresher: None,
             origin,
             correlation_id: crate::call_context::native_id(),
         })
@@ -1033,10 +1173,62 @@ impl CallTransport {
                 }
                 let value =
                     HeaderValue::from_str(value).map_err(|_| ControlError::InvalidRequest)?;
-                self.headers.insert(name, value);
+                self.extra_headers.insert(name, value);
             }
         }
         Ok(self)
+    }
+
+    fn merged_headers(&self) -> HeaderMap {
+        let mut headers = self
+            .credential
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .headers
+            .clone();
+        for (name, value) in &self.extra_headers {
+            headers.insert(name, value.clone());
+        }
+        headers
+    }
+
+    async fn current_headers(&self) -> HeaderMap {
+        let needs_refresh = self.refresher.is_some()
+            && self
+                .credential
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .needs_refresh();
+        if needs_refresh {
+            let _ = self.refresh_credential(false).await;
+        }
+        self.merged_headers()
+    }
+
+    async fn refresh_credential(&self, force_renew: bool) -> bool {
+        let Some(refresher) = self.refresher.clone() else {
+            return false;
+        };
+        let renewed = tokio::task::spawn_blocking(move || refresher(force_renew)).await;
+        let Ok(Ok(token)) = renewed else {
+            crate::live_trace::record("call_token_refresh_v1", 0, usize::from(force_renew), 0);
+            return false;
+        };
+        if token.expires_in_secs == 0 {
+            crate::live_trace::record("call_token_refresh_v1", 0, usize::from(force_renew), 0);
+            return false;
+        }
+        let Ok(headers) = credential_headers(token.token_type, token.expose_to_transport()) else {
+            crate::live_trace::record("call_token_refresh_v1", 0, usize::from(force_renew), 0);
+            return false;
+        };
+        let ttl = Duration::from_secs(token.expires_in_secs);
+        let mut guard = self.credential.lock().unwrap_or_else(|e| e.into_inner());
+        guard.headers = headers;
+        guard.expires_at = Some(Instant::now() + ttl);
+        guard.expires_at_wall = Some(SystemTime::now() + ttl);
+        crate::live_trace::record("call_token_refresh_v1", 0, usize::from(force_renew), 1);
+        true
     }
 
     pub(crate) async fn post_json(
@@ -1069,34 +1261,47 @@ impl CallTransport {
         if bytes.len() > 1024 * 1024 {
             return Err(ControlError::TooLarge);
         }
-        let mut response = self
-            .client
-            .request(method, target)
-            .headers(self.headers.clone())
-            .header("content-type", "application/json")
-            .header("x-microsoft-skype-chain-id", &self.correlation_id)
-            .header(
-                "x-microsoft-skype-message-id",
-                crate::call_context::native_id(),
-            )
-            .header(
-                "x-microsoft-skype-client",
-                concat!(
-                    "TeamsLinux/0/",
-                    env!("CARGO_PKG_VERSION"),
-                    "/os=Linux;deviceType=Desktop/"
-                ),
-            )
-            .body(bytes)
-            .send()
-            .await
-            .map_err(|error| {
-                if error.is_timeout() {
-                    ControlError::TimedOut
-                } else {
-                    ControlError::Network
-                }
-            })?;
+        let mut headers = self.current_headers().await;
+        let mut retried_auth = false;
+        let mut response = loop {
+            let response = self
+                .client
+                .request(method.clone(), target.clone())
+                .headers(headers.clone())
+                .header("content-type", "application/json")
+                .header("x-microsoft-skype-chain-id", &self.correlation_id)
+                .header(
+                    "x-microsoft-skype-message-id",
+                    crate::call_context::native_id(),
+                )
+                .header(
+                    "x-microsoft-skype-client",
+                    concat!(
+                        "TeamsLinux/0/",
+                        env!("CARGO_PKG_VERSION"),
+                        "/os=Linux;deviceType=Desktop/"
+                    ),
+                )
+                .body(bytes.clone())
+                .send()
+                .await
+                .map_err(|error| {
+                    if error.is_timeout() {
+                        ControlError::TimedOut
+                    } else {
+                        ControlError::Network
+                    }
+                })?;
+            if response.status() == reqwest::StatusCode::UNAUTHORIZED
+                && !retried_auth
+                && self.refresh_credential(true).await
+            {
+                retried_auth = true;
+                headers = self.merged_headers();
+                continue;
+            }
+            break response;
+        };
         if !response.status().is_success() {
             return Err(ControlError::Http(response.status().as_u16()));
         }
@@ -1131,7 +1336,9 @@ impl CallTransport {
         };
         Ok(Self {
             client: self.client.clone(),
-            headers: self.headers.clone(),
+            credential: self.credential.clone(),
+            extra_headers: self.extra_headers.clone(),
+            refresher: self.refresher.clone(),
             origin,
             correlation_id: self.correlation_id.clone(),
         })
@@ -1164,17 +1371,32 @@ impl CallTransport {
                 "resultCategories": ["Success"]
             }
         });
-        let message_id = crate::call_context::native_id();
-        let request = self
-            .client
-            .post(link)
-            .headers(self.headers.clone())
-            .header("x-microsoft-skype-chain-id", &self.correlation_id)
-            .header("x-microsoft-skype-message-id", message_id)
-            .json(&payload)
-            .send();
-        match tokio::time::timeout(LEAVE_TIMEOUT, request).await {
+        let send_once = |headers: HeaderMap| {
+            let message_id = crate::call_context::native_id();
+            self.client
+                .post(link.clone())
+                .headers(headers)
+                .header("x-microsoft-skype-chain-id", &self.correlation_id)
+                .header("x-microsoft-skype-message-id", message_id)
+                .json(&payload)
+                .send()
+        };
+        let headers = self.current_headers().await;
+        match tokio::time::timeout(LEAVE_TIMEOUT, send_once(headers)).await {
             Ok(Ok(response)) if response.status().is_success() => LeaveOutcome::Confirmed,
+            Ok(Ok(response))
+                if response.status() == reqwest::StatusCode::UNAUTHORIZED
+                    && self.refresh_credential(true).await =>
+            {
+                let fresh = self.merged_headers();
+                match tokio::time::timeout(LEAVE_TIMEOUT, send_once(fresh)).await {
+                    Ok(Ok(response)) if response.status().is_success() => LeaveOutcome::Confirmed,
+                    Ok(Ok(response)) => LeaveOutcome::Rejected(response.status().as_u16()),
+                    Ok(Err(error)) if error.is_timeout() => LeaveOutcome::TimedOut,
+                    Ok(Err(_)) => LeaveOutcome::Unavailable,
+                    Err(_) => LeaveOutcome::TimedOut,
+                }
+            }
             Ok(Ok(response)) => LeaveOutcome::Rejected(response.status().as_u16()),
             Ok(Err(error)) if error.is_timeout() => LeaveOutcome::TimedOut,
             Ok(Err(_)) => LeaveOutcome::Unavailable,
