@@ -82,7 +82,7 @@ struct HandState {
 struct Person {
     id: String,
     label: String,
-    audio_msi: Option<u32>,
+    audio_msis: Vec<u32>,
     #[cfg(feature = "libwebrtc-av")]
     video_msi: Option<u32>,
     #[cfg(feature = "libwebrtc-av")]
@@ -262,6 +262,35 @@ impl Roster {
         }
         (participant_id.to_owned(), String::new())
     }
+    /// Resolves a Teams audio MSI (reported in RTP CSRC headers) to an active,
+    /// non-muted remote participant in the call.
+    pub(crate) fn participant_for_audio_msi(&self, msi: u32) -> Option<&str> {
+        self.people
+            .iter()
+            .find(|person| {
+                !person.is_self
+                    && !person.service
+                    && person.is_waiting != Some(true)
+                    && person.muted != Some(true)
+                    && person.audio_msis.contains(&msi)
+            })
+            .map(|person| person.id.as_str())
+    }
+
+    /// For 1:1 calls where audio packets carry only an SSRC (no CSRC list),
+    /// returns the sole in-call remote participant when they are not muted.
+    pub(crate) fn sole_remote_unmuted_participant(&self) -> Option<&str> {
+        let mut remotes = self
+            .people
+            .iter()
+            .filter(|person| !person.is_self && !person.service && person.is_waiting != Some(true));
+        let only = remotes.next()?;
+        if remotes.next().is_some() || only.muted == Some(true) {
+            return None;
+        }
+        Some(only.id.as_str())
+    }
+
     #[cfg(feature = "libwebrtc-av")]
     pub(crate) fn first_remote_video_source(&self) -> Option<u32> {
         self.people.iter().filter(|person| !person.is_self && person.video_on)
@@ -464,7 +493,7 @@ fn parse_person(id: &str, value: &Value, self_mri: &str) -> Person {
     let mut person = Person {
         id: id.to_owned(),
         label,
-        audio_msi: None,
+        audio_msis: Vec::new(),
         #[cfg(feature = "libwebrtc-av")]
         video_msi: None,
         #[cfg(feature = "libwebrtc-av")]
@@ -517,7 +546,11 @@ fn parse_person(id: &str, value: &Value, self_mri: &str) -> Person {
                 .unwrap_or(false);
             let sending = (direction.is_empty() || direction.starts_with("send")) && !server_muted;
             match kind.as_str() {
-                "audio" if person.audio_msi.is_none() => person.audio_msi = Some(msi),
+                "audio" | "main-audio" => {
+                    if !person.audio_msis.contains(&msi) {
+                        person.audio_msis.push(msi);
+                    }
+                }
                 "video" if !person.video_on || sending => {
                     person.video_on = sending;
                     #[cfg(feature = "libwebrtc-av")]
@@ -555,7 +588,9 @@ fn merge(current: &mut Person, incoming: Person, value: &Value, full: bool) {
     }
     let has_media = value.get("endpoints").is_some() || value.get("mediaStreams").is_some();
     if has_media {
-        current.audio_msi = incoming.audio_msi.or(current.audio_msi);
+        if full || !incoming.audio_msis.is_empty() {
+            current.audio_msis = incoming.audio_msis;
+        }
         current.video_on = incoming.video_on;
         #[cfg(feature = "libwebrtc-av")]
         { current.video_msi = incoming.video_msi; current.screen_msi = incoming.screen_msi; }
@@ -1305,5 +1340,110 @@ mod tests {
         let alice = roster.faces().into_iter().find(|face| face.participant_id == "8:orgid:alice").unwrap();
         assert!(alice.hand_raised);
         assert_eq!(alice.hand_rank, Some(1));
+    }
+
+    #[test]
+    fn audio_msi_resolves_only_in_call_unmuted_remote_participants() {
+        let mut roster = Roster::new("8:orgid:self".into());
+        roster.apply(&serde_json::json!({
+            "type": "Full",
+            "participants": {
+                "8:orgid:self": {
+                    "details": {"displayName": "Self"},
+                    "endpoints": {
+                        "ep0": {
+                            "call": {"mediaStreams": [{"type": "audio", "sourceId": 100}]},
+                            "endpointState": {"state": {"isMuted": false}}
+                        }
+                    }
+                },
+                "8:orgid:alice": {
+                    "details": {"displayName": "Alice"},
+                    "endpoints": {
+                        "ep1": {
+                            "call": {"mediaStreams": [{"type": "audio", "sourceId": 201}]},
+                            "endpointState": {"state": {"isMuted": false}}
+                        },
+                        "ep2": {
+                            "call": {"mediaStreams": [{"type": "audio", "sourceId": "202"}]},
+                            "endpointState": {"state": {"isMuted": false}}
+                        }
+                    }
+                },
+                "8:orgid:bob": {
+                    "details": {"displayName": "Bob"},
+                    "endpoints": {
+                        "ep3": {
+                            "call": {"mediaStreams": [{"type": "audio", "sourceId": 301}]},
+                            "endpointState": {"state": {"isMuted": true}}
+                        }
+                    }
+                },
+                "8:orgid:lobby": {
+                    "details": {"displayName": "Waiting"},
+                    "endpoints": {
+                        "ep4": {
+                            "lobby": {},
+                            "mediaStreams": [{"type": "audio", "sourceId": 401}]
+                        }
+                    }
+                },
+                "28:recorder": {
+                    "details": {"displayName": "Recorder", "hidden": true},
+                    "endpoints": {
+                        "ep5": {
+                            "call": {"mediaStreams": [{"type": "audio", "sourceId": 501}]}
+                        }
+                    }
+                }
+            }
+        }));
+        assert_eq!(roster.participant_for_audio_msi(100), None);
+        assert_eq!(roster.participant_for_audio_msi(201), Some("8:orgid:alice"));
+        assert_eq!(roster.participant_for_audio_msi(202), Some("8:orgid:alice"));
+        assert_eq!(roster.participant_for_audio_msi(301), None);
+        assert_eq!(roster.participant_for_audio_msi(401), None);
+        assert_eq!(roster.participant_for_audio_msi(501), None);
+        assert_eq!(roster.sole_remote_unmuted_participant(), None);
+
+        // Delta mute on Alice stops resolving her MSI immediately.
+        roster.apply(&serde_json::json!({
+            "type": "Delta",
+            "participants": {
+                "8:orgid:alice": {
+                    "endpoints": {
+                        "ep1": {"endpointState": {"state": {"isMuted": true}}}
+                    }
+                }
+            }
+        }));
+        assert_eq!(roster.participant_for_audio_msi(201), None);
+    }
+
+    #[test]
+    fn sole_remote_unmuted_participant_works_for_one_to_one_calls() {
+        let mut roster = Roster::new("8:orgid:self".into());
+        roster.apply(&serde_json::json!({
+            "type": "Full",
+            "participants": {
+                "8:orgid:self": {"details": {"displayName": "Self"}, "endpoints": {"e0": {"call": {}}}},
+                "8:orgid:peer": {
+                    "details": {"displayName": "Peer"},
+                    "endpoints": {"e1": {"call": {}, "endpointState": {"state": {"isMuted": false}}}}
+                },
+                "28:bot": {"details": {"hidden": true}, "endpoints": {"e2": {"call": {}}}}
+            }
+        }));
+        assert_eq!(roster.sole_remote_unmuted_participant(), Some("8:orgid:peer"));
+
+        roster.apply(&serde_json::json!({
+            "type": "Delta",
+            "participants": {
+                "8:orgid:peer": {
+                    "endpoints": {"e1": {"endpointState": {"state": {"isMuted": true}}}}
+                }
+            }
+        }));
+        assert_eq!(roster.sole_remote_unmuted_participant(), None);
     }
 }

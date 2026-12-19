@@ -36,6 +36,7 @@ pub(crate) struct Session {
     manager: JoinHandle<()>,
     healthy: Arc<AtomicBool>,
     microphone_level: Arc<AtomicU8>,
+    remote_audio_level: Arc<AtomicU8>,
 }
 
 impl Session {
@@ -152,6 +153,7 @@ impl Session {
             .to_owned();
         let mut bridge = PcmBridge::start(gate.clone(), io.microphone, io.speaker);
         let microphone_level = bridge.microphone_level_handle();
+        let remote_audio_level = bridge.remote_audio_level_handle();
         let mut incoming = engine.take_incoming().ok_or(())?;
         let mut candidates = engine.take_candidates();
         let (volume, mut volume_rx) = watch::channel(100u8);
@@ -237,11 +239,20 @@ impl Session {
             manager,
             healthy,
             microphone_level,
+            remote_audio_level,
         })
     }
 
     pub fn microphone_level(&self) -> u8 {
         self.microphone_level.load(Ordering::Relaxed)
+    }
+
+    pub fn remote_audio_level(&self) -> u8 {
+        self.remote_audio_level.load(Ordering::Relaxed)
+    }
+
+    pub fn audio_sources(&self) -> Vec<teams_av::rtc::rtp_receiver::RtpSource> {
+        self.engine.audio_sources()
     }
 
     pub fn microphone_gate(&self) -> MicrophoneGate {
@@ -305,6 +316,20 @@ impl Session {
                 u64::from(self.microphone_level()),
                 0,
                 0,
+            );
+            let sources = self.audio_sources();
+            let csrc_count = sources.iter().filter(|s| s.contributing).count();
+            let ssrc_level = sources
+                .iter()
+                .filter(|s| !s.contributing)
+                .filter_map(|s| s.audio_level)
+                .min()
+                .map_or(255, usize::from);
+            crate::live_trace::record(
+                "call_webrtc_audio_sources_v1",
+                u64::from(self.remote_audio_level()),
+                csrc_count,
+                ssrc_level,
             );
             crate::live_trace::record("call_webrtc_audio_jitter_us_v1", stats.jitter_micros, 0, 0);
             if !screen_mid.is_empty() || screen.packets > 0 {

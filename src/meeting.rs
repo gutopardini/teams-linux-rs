@@ -298,6 +298,11 @@ pub struct Prejoin {
     pub participant_hover: Option<ParticipantHoverCard>,
     /// Page of the side gallery while content is shared, or of a crowded grid.
     pub gallery_page: usize,
+    /// Slot-stable participant order for the gallery so speakers on later pages
+    /// are promoted onto page 1 without shuffling people already on page 1.
+    gallery_order: Vec<String>,
+    speaker_recency: std::collections::HashMap<String, u64>,
+    speaker_seq: u64,
     pub connected_at: Option<std::time::Instant>,
     pub chat: MeetingChat,
 }
@@ -373,10 +378,124 @@ impl Prejoin {
             participant_search: String::new(),
             participant_hover: None,
             gallery_page: 0,
+            gallery_order: Vec::new(),
+            speaker_recency: std::collections::HashMap::new(),
+            speaker_seq: 0,
             connected_at: None,
             chat: MeetingChat::default(),
         }
     }
+    pub fn clear_gallery_order(&mut self) {
+        self.gallery_order.clear();
+        self.speaker_recency.clear();
+        self.speaker_seq = 0;
+    }
+
+    /// Keeps a slot-stable order of in-call gallery participants and promotes
+    /// any currently speaking participant from a later page onto page 1
+    /// (swapping with the least-recently-active quiet tile on page 1) without
+    /// shuffling participants who are already visible on page 1.
+    pub fn sync_gallery_order(&mut self, snapshot: &crate::native_call::Snapshot) {
+        let page_size = if stage_is_sharing(self, snapshot) { 6 } else { 16 };
+        let roster_order = stage_order(&snapshot.roster);
+        let present_ids: Vec<&str> = roster_order
+            .iter()
+            .filter_map(|&index| {
+                let person = &snapshot.roster[index];
+                (gallery_face(person) && !person.is_waiting && !person.participant_id.is_empty())
+                    .then_some(person.participant_id.as_str())
+            })
+            .collect();
+
+        // Keep existing slots in place; drop participants who left or moved to lobby.
+        self.gallery_order.retain(|id| {
+            present_ids
+                .iter()
+                .any(|present| present.eq_ignore_ascii_case(id))
+        });
+        // Append newly arrived participants at the end in default stage order.
+        for id in &present_ids {
+            if !self
+                .gallery_order
+                .iter()
+                .any(|existing| existing.eq_ignore_ascii_case(id))
+            {
+                self.gallery_order.push((*id).to_owned());
+            }
+        }
+        self.speaker_recency.retain(|id, _| {
+            present_ids
+                .iter()
+                .any(|present| present.eq_ignore_ascii_case(id))
+        });
+
+        // Record recency for everyone currently speaking and promote off-page speakers.
+        let speaking_ids: Vec<String> = snapshot
+            .roster
+            .iter()
+            .filter(|person| {
+                gallery_face(person)
+                    && !person.is_waiting
+                    && !person.participant_id.is_empty()
+                    && person_is_speaking(person, snapshot)
+            })
+            .map(|person| person.participant_id.clone())
+            .collect();
+
+        for speaker_id in &speaking_ids {
+            self.speaker_seq = self.speaker_seq.wrapping_add(1);
+            let key = speaker_id.to_ascii_lowercase();
+            self.speaker_recency.insert(key, self.speaker_seq);
+        }
+
+        if self.gallery_order.len() <= page_size {
+            return;
+        }
+
+        for speaker_id in &speaking_ids {
+            let Some(pos) = self
+                .gallery_order
+                .iter()
+                .position(|id| id.eq_ignore_ascii_case(speaker_id))
+            else {
+                continue;
+            };
+            if pos < page_size {
+                continue;
+            }
+            // Choose the least-recently-active quiet tile on page 1, preferring
+            // slots closer to the end of page 1 to keep top-left slots calm.
+            let victim = (0..page_size)
+                .min_by_key(|&slot| {
+                    let id = &self.gallery_order[slot];
+                    let person = snapshot
+                        .roster
+                        .iter()
+                        .find(|p| p.participant_id.eq_ignore_ascii_case(id));
+                    let is_speaking = person.is_some_and(|p| person_is_speaking(p, snapshot));
+                    let has_video = person.is_some_and(|p| p.video_on);
+                    let hand_raised = person.is_some_and(|p| {
+                        p.hand_raised || (p.is_self && snapshot.hand_raised)
+                    });
+                    let recency = self
+                        .speaker_recency
+                        .get(&id.to_ascii_lowercase())
+                        .copied()
+                        .unwrap_or(0);
+                    (
+                        is_speaking,
+                        has_video,
+                        hand_raised,
+                        recency,
+                        std::cmp::Reverse(slot),
+                    )
+                });
+            if let Some(victim) = victim {
+                self.gallery_order.swap(victim, pos);
+            }
+        }
+    }
+
     pub fn invitation(&self) -> Result<JoinLink, String> {
         self.chat_target.clone().map(Ok).unwrap_or_else(|| JoinLink::parse(&self.input))
     }
@@ -1781,6 +1900,138 @@ fn raised_hand_badge(
         .into()
 }
 
+fn person_is_speaking(
+    person: &crate::call_roster::RosterFace,
+    snapshot: &crate::native_call::Snapshot,
+) -> bool {
+    if person.is_waiting || person.service {
+        return false;
+    }
+    if person.is_self {
+        return !snapshot.muted && snapshot.microphone_level >= 22;
+    }
+    if person.muted == Some(true) || person.participant_id.is_empty() {
+        return false;
+    }
+    snapshot
+        .active_speakers
+        .iter()
+        .any(|id| id.eq_ignore_ascii_case(&person.participant_id))
+}
+
+fn tile_idle_border(theme: &iced::Theme, radius: f32) -> iced::Border {
+    let bg = theme.palette().background;
+    let dark = bg.r + bg.g + bg.b < 1.5;
+    let color = if dark {
+        crate::appearance::tone(theme, Tone::Border).scale_alpha(0.65)
+    } else {
+        crate::appearance::tone(theme, Tone::Border)
+    };
+    iced::Border::default().rounded(radius).width(1.0).color(color)
+}
+
+fn tile_ambient_colors(
+    state: &TeamsApp,
+    person: &crate::call_roster::RosterFace,
+    name: &str,
+) -> ([u8; 3], [u8; 3]) {
+    let from_photo = if person.is_self {
+        state.avatars.ambient_colors(&state.user_id)
+    } else if person.participant_id.starts_with("8:") {
+        state.avatars.ambient_colors(&person.participant_id)
+    } else {
+        None
+    };
+    if let Some(colors) = from_photo {
+        return colors;
+    }
+    let (bg, fg) = crate::avatar_colors(name);
+    let to_rgb = |c: iced::Color| [
+        (c.r * 255.0).clamp(0.0, 255.0).round() as u8,
+        (c.g * 255.0).clamp(0.0, 255.0).round() as u8,
+        (c.b * 255.0).clamp(0.0, 255.0).round() as u8,
+    ];
+    (to_rgb(bg), to_rgb(fg))
+}
+
+fn mix_color(base: iced::Color, tint: [u8; 3], amount: f32) -> iced::Color {
+    let tr = f32::from(tint[0]) / 255.0;
+    let tg = f32::from(tint[1]) / 255.0;
+    let tb = f32::from(tint[2]) / 255.0;
+    // Softly cap extreme whites so bright photo backgrounds stay moody in dark mode.
+    let luma = 0.2126 * tr + 0.7152 * tg + 0.0722 * tb;
+    let scale = if luma > 0.72 { 0.72 / luma } else { 1.0 };
+    let r = tr * scale;
+    let g = tg * scale;
+    let b = tb * scale;
+    iced::Color::from_rgb(
+        base.r + (r - base.r) * amount,
+        base.g + (g - base.g) * amount,
+        base.b + (b - base.b) * amount,
+    )
+}
+
+fn tile_ambient_surface(
+    primary: [u8; 3],
+    secondary: [u8; 3],
+    radius: f32,
+) -> impl Fn(&iced::Theme) -> container::Style {
+    move |theme: &iced::Theme| {
+        let bg = theme.palette().background;
+        let dark = bg.r + bg.g + bg.b < 1.5;
+        let (base, top_mix, mid_mix) = if dark {
+            (crate::appearance::rgb(0x202020), 0.24, 0.14)
+        } else {
+            (crate::appearance::tone(theme, Tone::Surface), 0.11, 0.06)
+        };
+        let top = mix_color(base, primary, top_mix);
+        let mid = mix_color(base, secondary, mid_mix);
+        let bottom = if dark {
+            crate::appearance::rgb(0x1d1d1d)
+        } else {
+            base
+        };
+        let gradient = iced::gradient::Linear::new(iced::Radians(2.55))
+            .add_stop(0.0, top)
+            .add_stop(0.48, mid)
+            .add_stop(1.0, bottom);
+        container::Style {
+            background: Some(iced::Background::Gradient(iced::Gradient::Linear(gradient))),
+            border: iced::Border::default().rounded(radius),
+            ..Default::default()
+        }
+    }
+}
+
+fn ordered_stage_indices(
+    join: &Prejoin,
+    roster: &[crate::call_roster::RosterFace],
+) -> Vec<usize> {
+    let default_order = stage_order(roster);
+    if join.gallery_order.is_empty() {
+        return default_order;
+    }
+    let mut result = Vec::with_capacity(default_order.len());
+    let mut used = vec![false; roster.len()];
+    for id in &join.gallery_order {
+        if let Some(index) = default_order.iter().copied().find(|&idx| {
+            !used[idx]
+                && !roster[idx].is_waiting
+                && !roster[idx].participant_id.is_empty()
+                && roster[idx].participant_id.eq_ignore_ascii_case(id)
+        }) {
+            used[index] = true;
+            result.push(index);
+        }
+    }
+    for index in default_order {
+        if !used[index] {
+            result.push(index);
+        }
+    }
+    result
+}
+
 fn person_card<'a>(
     state: &'a TeamsApp,
     join: &'a Prejoin,
@@ -1817,13 +2068,18 @@ fn person_card<'a>(
     let title_pill = container(title)
         .padding([3, 8])
         .style(tile_pill_style(has_video));
+    let hand_raised = person.hand_raised || (person.is_self && snapshot.hand_raised);
+    let speaking = person_is_speaking(person, snapshot);
+    let border_w = if speaking { 2.5 } else if hand_raised { 2.0 } else { 1.0 };
+    let pad = if speaking { 3 } else if hand_raised { 2 } else { 1 };
+    let inner_radius = if speaking { 6.0 } else if hand_raised { 6.5 } else { 7.5 };
     let picture: Element<'a, AppMessage> = if let Some((stream, frame, mirror)) = camera {
         container(crate::video_surface::view_cover(stream, frame, mirror))
             .width(Fill)
             .height(Fill)
             .into()
     } else {
-        face_avatar(state, person, avatar_size).into()
+        with_participant_hover(state, join, person, face_avatar(state, person, avatar_size))
     };
     let face = container(picture)
         .width(Fill)
@@ -1851,9 +2107,6 @@ fn person_card<'a>(
         .align_left(Fill)
         .align_bottom(Fill)
         .padding(iced::Padding { left: 8.0, bottom: 8.0, right: 8.0, ..Default::default() });
-    let hand_raised = person.hand_raised || (person.is_self && snapshot.hand_raised);
-    let speaking = person.is_self && !snapshot.muted && snapshot.microphone_level >= 22;
-    let highlighted = hand_raised || speaking;
     let mut layers = stack![face, label];
     if hand_raised {
         let position = raised_hand_position(&snapshot.roster, &person.participant_id);
@@ -1874,33 +2127,41 @@ fn person_card<'a>(
             .padding(8);
         layers = layers.push(rx_overlay);
     }
+    let (ambient_primary, ambient_secondary) = tile_ambient_colors(state, person, &name);
     let inner = container(layers)
         .width(Fill)
         .height(Fill)
         .clip(true)
-        .style(ui_surface(Tone::Surface, false, if highlighted { 8.0 } else { 10.0 }));
-    let tile: Element<'a, AppMessage> = container(inner)
+        .style(move |theme: &iced::Theme| {
+            if has_video {
+                ui_surface(Tone::Surface, false, inner_radius)(theme)
+            } else {
+                tile_ambient_surface(ambient_primary, ambient_secondary, inner_radius)(theme)
+            }
+        });
+    container(inner)
         .width(width)
         .height(height)
-        .padding(if highlighted { 2 } else { 0 })
+        .padding(pad)
         .clip(true)
         .style(move |theme: &iced::Theme| {
-            let mut style = ui_surface(Tone::Surface, false, 10.0)(theme);
-            if hand_raised {
+            let mut style = ui_surface(Tone::Surface, false, 8.0)(theme);
+            if speaking {
                 style.border = iced::Border::default()
-                    .rounded(10.0)
-                    .width(2.0)
-                    .color(crate::appearance::rgb(0xe0a82e));
-            } else if speaking {
-                style.border = iced::Border::default()
-                    .rounded(10.0)
-                    .width(2.0)
+                    .rounded(8.0)
+                    .width(border_w)
                     .color(crate::appearance::tone(theme, Tone::Accent));
+            } else if hand_raised {
+                style.border = iced::Border::default()
+                    .rounded(8.0)
+                    .width(border_w)
+                    .color(crate::appearance::rgb(0xe0a82e));
+            } else {
+                style.border = tile_idle_border(theme, 8.0);
             }
             style
         })
-        .into();
-    with_participant_hover(state, join, person, tile)
+        .into()
 }
 
 const RAIL_COLUMNS: usize = 2;
@@ -1915,9 +2176,19 @@ struct ContentRail {
 /// People already in the call, excluding the lobby. You stay out of the
 /// paged grid so the self tile can stay pinned under the page control.
 fn content_rail(roster: &[crate::call_roster::RosterFace], requested_page: usize, rows: usize) -> ContentRail {
+    content_rail_ordered(roster, &(0..roster.len()).collect::<Vec<_>>(), requested_page, rows)
+}
+
+fn content_rail_ordered(
+    roster: &[crate::call_roster::RosterFace],
+    order: &[usize],
+    requested_page: usize,
+    rows: usize,
+) -> ContentRail {
     let mut others = Vec::new();
     let mut self_index = None;
-    for (index, person) in roster.iter().enumerate() {
+    for &index in order {
+        let person = &roster[index];
         if person.is_waiting || !gallery_face(person) {
             continue;
         }
@@ -1962,9 +2233,9 @@ fn crowded_gallery_plan(count: usize, requested_page: usize, height: f32) -> (us
     (columns, rows, page, pages)
 }
 
-fn gallery_pager<'a>(page: usize, pages: usize) -> Element<'a, AppMessage> {
+fn gallery_pager_inline<'a>(page: usize, pages: usize) -> Element<'a, AppMessage> {
     if pages <= 1 {
-        return space::vertical().height(0).into();
+        return space::horizontal().width(0).into();
     }
     let previous = (page > 0).then_some(AppMessage::MeetingGalleryStep(-1));
     let next = (page + 1 < pages).then_some(AppMessage::MeetingGalleryStep(1));
@@ -1976,18 +2247,24 @@ fn gallery_pager<'a>(page: usize, pages: usize) -> Element<'a, AppMessage> {
         .padding(4)
         .on_press_maybe(next)
         .style(ui_button(Tone::Transparent, Tone::Hover, Tone::Text, 4.0));
-    container(
-        row![
-            step,
-            text(format!("{}/{}", page + 1, pages)).size(13).style(ui_text(Tone::Secondary)),
-            forward,
-        ]
-        .spacing(6)
-        .align_y(Alignment::Center),
-    )
-    .width(Fill)
-    .align_x(Alignment::Center)
+    row![
+        step,
+        text(format!("{}/{}", page + 1, pages)).size(13).style(ui_text(Tone::Secondary)),
+        forward,
+    ]
+    .spacing(6)
+    .align_y(Alignment::Center)
     .into()
+}
+
+fn gallery_pager<'a>(page: usize, pages: usize) -> Element<'a, AppMessage> {
+    if pages <= 1 {
+        return space::vertical().height(0).into();
+    }
+    container(gallery_pager_inline(page, pages))
+        .width(Fill)
+        .align_x(Alignment::Center)
+        .into()
 }
 
 fn rail_tile<'a>(
@@ -2003,13 +2280,18 @@ fn rail_tile<'a>(
     let name = tile_name(person, &state.user_name);
     let camera = participant_camera(join, snapshot, person, index);
     let has_video = camera.is_some();
+    let hand_raised = person.hand_raised || (person.is_self && snapshot.hand_raised);
+    let speaking = person_is_speaking(person, snapshot);
+    let pad = if speaking { 3 } else if hand_raised { 2 } else { 1 };
+    let border_w = if speaking { 2.5 } else if hand_raised { 2.0 } else { 1.0 };
+    let inner_radius = if speaking { 6.0 } else if hand_raised { 6.5 } else { 7.5 };
     let picture: Element<'a, AppMessage> = if let Some((stream, frame, mirror)) = camera {
         container(crate::video_surface::view_cover(stream, frame, mirror))
             .width(Fill)
             .height(Fill)
             .into()
     } else {
-        container(face_avatar(state, person, avatar))
+        container(with_participant_hover(state, join, person, face_avatar(state, person, avatar)))
             .width(Fill)
             .height(Fill)
             .center_x(Fill)
@@ -2046,9 +2328,6 @@ fn rail_tile<'a>(
         .align_left(Fill)
         .align_bottom(Fill)
         .padding(6);
-    let hand_raised = person.hand_raised || (person.is_self && snapshot.hand_raised);
-    let speaking = person.is_self && !snapshot.muted && snapshot.microphone_level >= 22;
-    let highlighted = hand_raised || speaking;
     let mut layers = stack![picture, overlay];
     if hand_raised {
         let position = raised_hand_position(&snapshot.roster, &person.participant_id);
@@ -2069,33 +2348,41 @@ fn rail_tile<'a>(
             .padding(5);
         layers = layers.push(rx_overlay);
     }
+    let (ambient_primary, ambient_secondary) = tile_ambient_colors(state, person, &name);
     let inner = container(layers)
         .width(Fill)
         .height(Fill)
         .clip(true)
-        .style(ui_surface(Tone::Surface, false, if highlighted { 8.0 } else { 10.0 }));
-    let tile: Element<'a, AppMessage> = container(inner)
+        .style(move |theme: &iced::Theme| {
+            if has_video {
+                ui_surface(Tone::Surface, false, inner_radius)(theme)
+            } else {
+                tile_ambient_surface(ambient_primary, ambient_secondary, inner_radius)(theme)
+            }
+        });
+    container(inner)
         .width(width)
         .height(height)
-        .padding(if highlighted { 2 } else { 0 })
+        .padding(pad)
         .clip(true)
         .style(move |theme: &iced::Theme| {
-            let mut style = ui_surface(Tone::Surface, false, 10.0)(theme);
-            if hand_raised {
+            let mut style = ui_surface(Tone::Surface, false, 8.0)(theme);
+            if speaking {
                 style.border = iced::Border::default()
-                    .rounded(10.0)
-                    .width(2.0)
-                    .color(crate::appearance::rgb(0xe0a82e));
-            } else if speaking {
-                style.border = iced::Border::default()
-                    .rounded(10.0)
-                    .width(2.0)
+                    .rounded(8.0)
+                    .width(border_w)
                     .color(crate::appearance::tone(theme, Tone::Accent));
+            } else if hand_raised {
+                style.border = iced::Border::default()
+                    .rounded(8.0)
+                    .width(border_w)
+                    .color(crate::appearance::rgb(0xe0a82e));
+            } else {
+                style.border = tile_idle_border(theme, 8.0);
             }
             style
         })
-        .into();
-    with_participant_hover(state, join, person, tile)
+        .into()
 }
 
 fn shared_content<'a>(
@@ -2160,7 +2447,8 @@ fn shared_stage<'a>(
     stage_h: f32,
 ) -> Element<'a, AppMessage> {
     let rows = rail_rows(stage_h);
-    let rail = content_rail(&snapshot.roster, join.gallery_page, rows);
+    let order = ordered_stage_indices(join, &snapshot.roster);
+    let rail = content_rail_ordered(&snapshot.roster, &order, join.gallery_page, rows);
     let has_others = !rail.visible.is_empty();
     let rail_width = if has_others {
         (usable_width * 0.28).clamp(220.0, 380.0)
@@ -2216,14 +2504,15 @@ fn crowded_gallery<'a>(
     usable_width: f32,
     stage_h: f32,
 ) -> Element<'a, AppMessage> {
-    let order = stage_order(&snapshot.roster);
+    let order = ordered_stage_indices(join, &snapshot.roster);
     let present: Vec<usize> = order.into_iter().filter(|index| {
         let person = &snapshot.roster[*index];
         gallery_face(person) && !person.is_waiting
     }).collect();
     let (cols, rows, page, pages) = crowded_gallery_plan(present.len(), join.gallery_page, stage_h);
-    let start = page * cols * rows;
-    let shown: Vec<usize> = present.into_iter().skip(start).take(cols * rows).collect();
+    let page_size = cols * rows;
+    let start = page * page_size;
+    let shown: Vec<usize> = present.into_iter().skip(start).take(page_size).collect();
     let gap = 6.0;
     let pad = 6.0;
     let pager_h = if pages > 1 { 34.0 } else { 0.0 };
@@ -2260,7 +2549,7 @@ fn people_gallery<'a>(
     usable_width: f32,
     usable_height: f32,
 ) -> Element<'a, AppMessage> {
-    let order = stage_order(&snapshot.roster);
+    let order = ordered_stage_indices(join, &snapshot.roster);
     let shown: Vec<usize> = order.into_iter().filter(|index| gallery_face(&snapshot.roster[*index])).take(12).collect();
     let (cols, rows) = gallery_grid(shown.len(), usable_width, usable_height);
     let gap = 6.0;
@@ -2318,7 +2607,7 @@ fn microphone_icon(level: u8, muted: bool) -> Element<'static, AppMessage> {
         .into()
 }
 
-fn is_direct_call(join: &Prejoin) -> bool {
+pub(crate) fn is_direct_call(join: &Prejoin) -> bool {
     join.chat_target.as_ref().is_some_and(|target| target.callee().is_some())
 }
 
@@ -2733,13 +3022,32 @@ fn participants_panel<'a>(state: &'a TeamsApp, join: &'a Prejoin, snapshot: &'a 
                 badges.push(tr("Hand raised").to_owned());
             }
         }
+        let speaking = person_is_speaking(person, snapshot);
+        if speaking { badges.push(tr("Speaking").to_owned()); }
         if waiting { badges.push(tr("Waiting in the lobby").to_owned()); }
         else if admission_candidate { badges.push(tr("No media. Check whether they are in the lobby").to_owned()); }
         if person.muted == Some(true) { badges.push(tr("microphone off").to_owned()); }
         if person.video_on { badges.push(tr("camera on").to_owned()); }
         if person.screen_on { badges.push(tr("sharing screen").to_owned()); }
-        let avatar = if person.is_self { state.person_avatar(&state.user_name,Some(&state.user_id),36.0) }
+        let base_avatar = if person.is_self { state.person_avatar(&state.user_name,Some(&state.user_id),36.0) }
             else { crate::avatar(&name,36.0) };
+        let avatar: Element<'_, AppMessage> = if speaking {
+            container(base_avatar)
+                .width(42)
+                .height(42)
+                .center_x(42)
+                .center_y(42)
+                .style(|theme: &iced::Theme| container::Style {
+                    border: iced::Border::default()
+                        .rounded(21.0)
+                        .width(2.0)
+                        .color(crate::appearance::tone(theme, Tone::Accent)),
+                    ..Default::default()
+                })
+                .into()
+        } else {
+            base_avatar
+        };
         let mut details = column![crate::hint(text(crate::preview_line(&name, 30)).size(14).style(ui_text(Tone::Text)), name)].spacing(2);
         if !badges.is_empty() { details = details.push(text(badges.join(" · ")).size(12).style(ui_text(Tone::Secondary))); }
         let can_admit = admission_available(state, snapshot, person);
@@ -3813,6 +4121,55 @@ mod signaling_feedback_tests {
             roster: vec![face("Alex Example", true, false, Some(true)), remote],
             ..Default::default()
         };
+        drop(native_view_at(&state, &join, &snapshot, iced::Size::new(1440.0, 860.0)));
+    }
+
+    #[test]
+    fn speaking_highlights_remote_speakers_and_promotes_off_page_speakers_without_shuffling_page_one() {
+        let mut state = TeamsApp::from_client_id(String::new());
+        state.user_name = "Alex Example".into();
+        let mut roster = vec![face("Alex Example", true, false, Some(true))];
+        for index in 0..20 {
+            let muted = Some(index % 3 == 0);
+            roster.push(face(&format!("Person {index}"), false, false, muted));
+        }
+        let mut snapshot = crate::native_call::Snapshot {
+            phase: crate::native_call::Phase::Connected,
+            muted: true,
+            microphone_level: 0,
+            roster: roster.clone(),
+            active_speakers: vec![
+                "8:orgid:Person 1".into(),  // unmuted, already on page 1 (slot 1)
+                "8:orgid:Person 3".into(),  // muted -> must not show as speaking or be promoted
+                "8:orgid:Person 17".into(), // unmuted, initially on page 2
+            ],
+            ..Default::default()
+        };
+        assert!(!person_is_speaking(&roster[0], &snapshot));
+        assert!(person_is_speaking(&roster[2], &snapshot));  // Person 1
+        assert!(!person_is_speaking(&roster[4], &snapshot)); // Person 3 (muted)
+        assert!(person_is_speaking(&roster[18], &snapshot)); // Person 17
+
+        let mut join = Prejoin::new(16, "Large Sync".into(), String::new());
+        join.sync_gallery_order(&snapshot);
+        let ordered = ordered_stage_indices(&join, &snapshot.roster);
+        let page_one: Vec<&str> = ordered
+            .iter()
+            .take(16)
+            .map(|&idx| snapshot.roster[idx].participant_id.as_str())
+            .collect();
+        // Person 1 stays in slot 1 (no shuffling on page 1), while Person 17 is promoted onto page 1.
+        assert_eq!(page_one[1], "8:orgid:Person 1");
+        assert!(page_one.contains(&"8:orgid:Person 17"));
+        assert!(!page_one.contains(&"8:orgid:Person 18"));
+
+        // When Person 17 stops speaking, they remain in their promoted slot on page 1.
+        let promoted_slot = page_one.iter().position(|&id| id == "8:orgid:Person 17").unwrap();
+        snapshot.active_speakers.clear();
+        join.sync_gallery_order(&snapshot);
+        let after = ordered_stage_indices(&join, &snapshot.roster);
+        assert_eq!(snapshot.roster[after[promoted_slot]].participant_id, "8:orgid:Person 17");
+
         drop(native_view_at(&state, &join, &snapshot, iced::Size::new(1440.0, 860.0)));
     }
 }

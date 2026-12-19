@@ -77,6 +77,7 @@ struct Entry {
     asset: Asset,
     composite: Option<Handle>,
     circular: Option<Handle>,
+    ambient: Option<([u8; 3], [u8; 3])>,
     error: Option<String>,
     fresh_until: Instant,
     used: Instant,
@@ -95,6 +96,11 @@ impl Cache {
         entry.circular.as_ref().or_else(|| match &entry.asset {
             Asset::Photo(photo) => photo.as_ref(), _ => None,
         })
+    }
+
+    pub fn ambient_colors(&self, identity: &str) -> Option<([u8; 3], [u8; 3])> {
+        let entry = self.entries.get(&photo_target(identity)?)?;
+        entry.ambient
     }
 
     fn raw_person_photo(&self, identity: &str) -> Option<&Handle> {
@@ -205,6 +211,12 @@ impl Cache {
                     Asset::Group(group) => group.photo.as_ref().and_then(circle_crop),
                     _ => None,
                 };
+                let ambient = match &asset {
+                    Asset::Photo(Some(photo)) if matches!(&target, Target::Person(_)) => {
+                        extract_ambient_colors(photo)
+                    }
+                    _ => None,
+                };
                 let present = matches!(&asset, Asset::Photo(Some(_)) | Asset::Peer(Some(_)));
                 let (ttl, error) = match &asset {
                     Asset::Group(group) => (
@@ -219,6 +231,7 @@ impl Cache {
                         asset,
                         composite: None,
                         circular,
+                        ambient,
                         error,
                         used: now,
                         observed_group_hint,
@@ -236,6 +249,7 @@ impl Cache {
                     asset: empty,
                     composite: None,
                     circular: None,
+                    ambient: None,
                     error: None,
                     fresh_until: now,
                     used: now,
@@ -612,6 +626,65 @@ fn trusted_photo_redirect(current: &url::Url, location: &str, graph_host: &str) 
 
 /// Cache one antialiased circular display texture. The square source remains
 /// available for mosaics; no masking or image decoding happens during view().
+/// Samples two soft ambient RGB colors from a person's avatar photo so audio-only
+/// meeting tiles can render a subtle color-matched backdrop like official Teams.
+fn extract_ambient_colors(photo: &Handle) -> Option<([u8; 3], [u8; 3])> {
+    let Handle::Rgba { width, height, pixels, .. } = photo else { return None; };
+    if *width == 0 || *height == 0 || *width > 2048 || *height > 2048 { return None; }
+    let w = *width as usize;
+    let h = *height as usize;
+    if pixels.len() != w.checked_mul(h)?.checked_mul(4)? { return None; }
+    let stride = (w.max(h) / 32).max(1);
+    let cx = w as f32 / 2.0;
+    let cy = h as f32 / 2.0;
+    let r2 = (cx.min(cy)).powi(2);
+
+    let mut acc = [[0.0f64; 4]; 2];
+    for y in (0..h).step_by(stride) {
+        let dy = y as f32 + 0.5 - cy;
+        for x in (0..w).step_by(stride) {
+            let dx = x as f32 + 0.5 - cx;
+            if dx * dx + dy * dy > r2 {
+                continue;
+            }
+            let p = &pixels[(y * w + x) * 4..][..4];
+            if p[3] < 64 {
+                continue;
+            }
+            let r = f64::from(p[0]);
+            let g = f64::from(p[1]);
+            let b = f64::from(p[2]);
+            let max_c = r.max(g).max(b);
+            let min_c = r.min(g).min(b);
+            let sat = if max_c > 1.0 { (max_c - min_c) / max_c } else { 0.0 };
+            // Gently boost chroma so ambient glow reflects real photo hues without going neon.
+            let weight = 0.35 + sat * 1.45;
+            let bucket = usize::from(x * 2 >= w);
+            acc[bucket][0] += r * weight;
+            acc[bucket][1] += g * weight;
+            acc[bucket][2] += b * weight;
+            acc[bucket][3] += weight;
+        }
+    }
+    let finish = |slot: [f64; 4]| -> Option<[u8; 3]> {
+        if slot[3] <= 0.0 {
+            return None;
+        }
+        Some([
+            (slot[0] / slot[3]).clamp(0.0, 255.0).round() as u8,
+            (slot[1] / slot[3]).clamp(0.0, 255.0).round() as u8,
+            (slot[2] / slot[3]).clamp(0.0, 255.0).round() as u8,
+        ])
+    };
+    let left = finish(acc[0]);
+    let right = finish(acc[1]);
+    match (left, right) {
+        (Some(a), Some(b)) => Some((a, b)),
+        (Some(a), None) | (None, Some(a)) => Some((a, a)),
+        (None, None) => None,
+    }
+}
+
 fn circle_crop(photo: &Handle) -> Option<Handle> {
     let Handle::Rgba { width, height, pixels, .. } = photo else { return None; };
     if *width == 0 || *height == 0 || *width > 2048 || *height > 2048 { return None; }

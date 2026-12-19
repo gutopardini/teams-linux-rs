@@ -4066,11 +4066,35 @@ impl TeamsApp {
         Task::none()
     }
 
+    fn current_call_presence(&self) -> Option<presence::CallPresence> {
+        let snapshot = self
+            .native_call_snapshot
+            .as_ref()
+            .filter(|s| s.phase == native_call::Phase::Connected)?;
+        if snapshot.screen_sharing {
+            Some(presence::CallPresence::Presenting)
+        } else if self.prejoin.as_ref().is_some_and(meeting::is_direct_call) {
+            Some(presence::CallPresence::InACall)
+        } else {
+            Some(presence::CallPresence::InAMeeting)
+        }
+    }
+
+    fn sync_call_presence(&mut self) -> Task<AppMessage> {
+        let call_state = self.current_call_presence();
+        if self.presence.set_own_call_presence(call_state) {
+            self.automatic_presence.force_next_probe();
+            return self.automatic_presence_task();
+        }
+        Task::none()
+    }
+
     fn automatic_presence_task(&mut self) -> Task<AppMessage> {
         if self.closing_window { return Task::none(); }
         if self.demo_mode { return Task::none(); }
         let Some(session) = self.session.clone() else { return Task::none(); };
-        let Some(probe) = self.automatic_presence.begin(Instant::now(), self.preferences.keep_online) else { return Task::none(); };
+        let call_state = self.current_call_presence();
+        let Some(probe) = self.automatic_presence.begin(Instant::now(), self.preferences.keep_online, call_state) else { return Task::none(); };
         let epoch = self.session_epoch;
         Task::perform(desktop_presence::probe(session, probe), move |result| AppMessage::AutomaticPresenceFinished(epoch, result))
     }
@@ -7064,7 +7088,7 @@ impl TeamsApp {
             ];
             self.selected_activity_id = Some("demo-act-1".into());
         }
-        if self.demo_mode && std::env::args().any(|arg|matches!(arg.as_str(),"--native-call-demo" | "--native-call-unmute-demo" | "--native-call-ended-demo" | "--native-call-speaking-demo" | "--native-call-video-demo" | "--native-call-gallery-demo" | "--call-audio-panel-demo" | "--call-camera-panel-demo" | "--call-people-panel-demo" | "--call-chat-panel-demo" | "--call-reactions-demo")) {
+        if self.demo_mode && std::env::args().any(|arg|matches!(arg.as_str(),"--native-call-demo" | "--native-call-unmute-demo" | "--native-call-ended-demo" | "--native-call-speaking-demo" | "--native-call-video-demo" | "--native-call-gallery-demo" | "--native-call-crowded-demo" | "--call-audio-panel-demo" | "--call-camera-panel-demo" | "--call-people-panel-demo" | "--call-chat-panel-demo" | "--call-reactions-demo")) {
             self.prejoin=Some(meeting::Prejoin::new(7,tr("Demo meeting").into(),"https://teams.microsoft.com/meet/123456?p=fixture".into()));
             let join = self.prejoin.as_mut().unwrap();
             join.devices_loading=false;
@@ -7138,6 +7162,33 @@ impl TeamsApp {
                     });
                 }
             }
+            if std::env::args().any(|arg| arg == "--native-call-crowded-demo") {
+                let join = self.prejoin.as_mut().unwrap();
+                join.subject = tr("Large meeting").into();
+                for index in 0..22 {
+                    snapshot.roster.push(call_roster::RosterFace {
+                        participant_id: format!("8:orgid:fixture-{index}"),
+                        label: format!("Person {index}"),
+                        video_on: false,
+                        screen_on: false,
+                        muted: Some(index % 4 != 2),
+                        is_self: false,
+                        is_waiting: false,
+                        admission_known: true,
+                        has_endpoints: true,
+                        hand_raised: false,
+                        hand_rank: None,
+                        hand_skin_tone: None,
+                        meeting_role: call_roster::MeetingRole::Attendee,
+                        service: false,
+                    });
+                }
+                snapshot.active_speakers = vec![
+                    "8:orgid:fixture-2".into(),
+                    "8:orgid:fixture-18".into(),
+                ];
+                join.sync_gallery_order(snapshot);
+            }
             if std::env::args().any(|arg| arg == "--call-people-panel-demo") {
                 snapshot.roster.push(call_roster::RosterFace {participant_id:"8:orgid:fixture-waiting".into(),label:"Ana Paula".into(),video_on:false,screen_on:false,muted:None,is_self:false,is_waiting:true,admission_known:true,has_endpoints:false,hand_raised:false,hand_rank:None,hand_skin_tone:None,meeting_role:call_roster::MeetingRole::Attendee, service:false});
                 snapshot.roster.push(call_roster::RosterFace {participant_id:"8:orgid:fixture-bruno".into(),label:"Bruno Costa".into(),video_on:false,screen_on:false,muted:Some(true),is_self:false,is_waiting:false,admission_known:true,has_endpoints:true,hand_raised:false,hand_rank:None,hand_skin_tone:None,meeting_role:call_roster::MeetingRole::Attendee, service:false});
@@ -7160,6 +7211,7 @@ impl TeamsApp {
                 let snapshot=self.native_call_snapshot.as_mut().unwrap();
                 snapshot.mute_pending=true;snapshot.requested_muted=false;
             }
+            let _ = self.sync_call_presence();
         }
     }
 
@@ -19059,12 +19111,13 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
             if state.native_call.is_none() { state.native_call_snapshot = None; }
             state.prejoin = None;
             state.call_stage_visible = false;
+            let presence_task = state.sync_call_presence();
             let close = state
                 .call_window
                 .take()
                 .map(iced::window::close)
                 .unwrap_or_else(Task::none);
-            Task::batch([close, iced::widget::operation::focus("message-composer")])
+            Task::batch([close, presence_task, iced::widget::operation::focus("message-composer")])
         }
         AppMessage::MeetingEscapeOn(id) => {
             if state.call_window == Some(id) {
@@ -20235,7 +20288,7 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
             let Some(session)=state.session.clone()else{join.error=Some(native_call::Fault::Session.message().into());return Task::none();};
             if let Some(device)=join.selected_camera.clone(){link.camera=Some((device,join.preview.is_some()));}
             link.background_blur = state.preferences.background_blur;
-            join.chat.end_session(); join.call_panel=None; join.participant_hover=None; join.connected_at=None;
+            join.chat.end_session(); join.call_panel=None; join.participant_hover=None; join.connected_at=None; join.clear_gallery_order();
             join.stop_camera();join.frame=None;join.remote_frames.clear();join.error=None;
             let key=call_lifecycle::CallKey{generation:join.id,id:format!("native-meeting:{}",call_context::native_id())};
             match native_call::Client::start(session,state.call_hub.clone(),key,link,&state.user_id,&state.user_name,
@@ -20263,7 +20316,10 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
             }
             if let Some(target) = &snapshot.chat_target { sync_meeting_chat_target(state, key.generation, target.clone()); }
             if snapshot.phase == native_call::Phase::Connected {
-                if let Some(join) = &mut state.prejoin { join.connected_at.get_or_insert_with(Instant::now); }
+                if let Some(join) = &mut state.prejoin {
+                    join.connected_at.get_or_insert_with(Instant::now);
+                    join.sync_gallery_order(&snapshot);
+                }
             }
             live_trace::record("call_ui_phase",0,snapshot.phase as usize,0);
             let terminal=snapshot.phase.terminal();
@@ -20271,20 +20327,21 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
                 if let Some(join)=state.prejoin.as_mut().filter(|join|join.id==key.generation){
                     join.error=snapshot.fault.map(|fault|fault.user_message());
                     join.frame=None; join.remote_frames.clear(); join.screen_frame=None; join.local_frame=None;
-                    join.chat.end_session(); join.call_panel=None; join.participant_hover=None; join.connected_at=None;
+                    join.chat.end_session(); join.call_panel=None; join.participant_hover=None; join.connected_at=None; join.clear_gallery_order();
                 }
                 state.native_call=None;
             }
             state.native_call_snapshot=Some(snapshot);
+            let presence_task = state.sync_call_presence();
             let avatar_task = state.avatar_tasks();
             if state.native_call_snapshot.as_ref().is_some_and(|s| s.phase == native_call::Phase::Ended) {
-                update_inner(state, AppMessage::CloseMeeting)
+                Task::batch([presence_task, update_inner(state, AppMessage::CloseMeeting)])
             } else if terminal {
-                Task::none()
+                presence_task
             } else if phase_changed {
-                Task::batch([native_call_watch(state), focus_call_window(state), avatar_task])
+                Task::batch([native_call_watch(state), focus_call_window(state), avatar_task, presence_task])
             } else {
-                Task::batch([native_call_watch(state), avatar_task])
+                Task::batch([native_call_watch(state), avatar_task, presence_task])
             }
         }
         AppMessage::ToggleScreenShare => {
@@ -20293,6 +20350,7 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
                 if !enabled {
                     if let Some(client) = &state.native_call { client.set_screen_sharing(false); }
                     if let Some(snapshot) = &mut state.native_call_snapshot { snapshot.screen_sharing = false; }
+                    return state.sync_call_presence();
                 } else if let Some(win_id) = state.call_window.or(state.main_window) {
                     return iced::window::run(win_id, |window| {
                         use iced::window::raw_window_handle::{RawDisplayHandle, RawWindowHandle};
@@ -20370,7 +20428,7 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
             if let Some(snapshot)=&mut state.native_call_snapshot{snapshot.phase=native_call::Phase::Ending;snapshot.camera_enabled=false;snapshot.screen_sharing=false;}
             if let Some(join)=&mut state.prejoin{join.local_frame=None;}
             state.realtime_call_history_dirty = true;
-            Task::none()
+            state.sync_call_presence()
         }
         AppMessage::RefreshMeetingCameras => {
             let Some(join) = &mut state.prejoin else { return Task::none(); };
