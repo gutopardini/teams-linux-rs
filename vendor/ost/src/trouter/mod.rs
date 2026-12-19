@@ -145,10 +145,10 @@ async fn connect_and_run_inner() -> Result<DisconnectReason> {
     let re_register_interval = Duration::from_secs(registrar_ttl_secs.saturating_sub(30));
     let mut re_register_deadline = Box::pin(time::sleep(re_register_interval));
 
-    // Force full reconnect after 1 hour to refresh the session.
-    // The session TTL is typically ~589000s but rotating more frequently
-    // keeps tokens and registrations fresh.
-    let session_max_age = Duration::from_secs(3600);
+    // Force full reconnect after 8 hours to refresh the session.
+    // The session TTL is typically ~589000s; 8h avoids mid-call hourly drops
+    // while still rotating tokens and registrations regularly.
+    let session_max_age = Duration::from_secs(MAX_TRANSPORT_TTL_SECS);
     let mut session_deadline = Box::pin(time::sleep(session_max_age));
 
     // Stability threshold: reset backoff after 60s of successful connection.
@@ -237,6 +237,17 @@ async fn connect_and_run_inner() -> Result<DisconnectReason> {
     }
 }
 
+/// Maximum voluntary lifetime for one Trouter session before rotating (8 hours).
+/// Microsoft Trouter sessions are typically issued with multi-day TTLs (~589,000s),
+/// while Skype tokens last ~24h. Capping at 8h avoids hourly mid-call disruptions
+/// while still periodically rotating sessions when idle.
+pub const MAX_TRANSPORT_TTL_SECS: u64 = 28_800;
+
+const RENEWAL_DEFER_POLL_SECS: u64 = 60;
+const MIN_SERVER_TTL_FOR_DEFER_SECS: u64 = 300;
+const MIN_SERVER_TTL_FOR_IN_PLACE_RECONNECT_SECS: u64 = 60;
+const IN_PLACE_RECONNECT_DELAYS_MS: [u64; 3] = [0, 1_000, 3_000];
+
 /// Run one cancellable Trouter session embedded in an application session.
 ///
 /// The caller owns token refresh and reconnection so it can use its own
@@ -244,6 +255,58 @@ async fn connect_and_run_inner() -> Result<DisconnectReason> {
 /// channel; this path never writes to the process-global event hub and never
 /// auto-answers incoming calls.
 pub type CallEventSink = std::sync::Arc<dyn Fn(crate::event_hub::TrouterEvent) + Send + Sync>;
+pub type RenewalDeferCheck = std::sync::Arc<dyn Fn() -> bool + Send + Sync>;
+pub type TokenProvider = std::sync::Arc<dyn Fn() -> Option<String> + Send + Sync>;
+pub type DiagnosticSink = std::sync::Arc<dyn Fn(TrouterDiagnostic) + Send + Sync>;
+
+/// Closed numeric classification for Trouter disconnect/reconnect triggers.
+/// Safe to emit into numeric performance traces without exposing URLs or PII.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(usize)]
+pub enum TrouterDisconnectReason {
+    Shutdown = 0,
+    RenewalAge = 1,
+    WsClosed = 2,
+    WsRecvError = 3,
+    HeartbeatTimeout = 4,
+    HeartbeatError = 5,
+    InPlaceReconnectFailed = 6,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TrouterDiagnostic {
+    Connected { ttl_secs: u64 },
+    RenewalDeferred { uptime_secs: u64 },
+    WsReconnectAttempt { attempt: usize, reason: TrouterDisconnectReason },
+    WsRecovered { attempts: usize, uptime_secs: u64 },
+    Disconnected { reason: TrouterDisconnectReason, uptime_secs: u64 },
+}
+
+#[derive(Default)]
+pub struct TrouterOptions {
+    pub call_sink: Option<CallEventSink>,
+    pub defer_renewal: Option<RenewalDeferCheck>,
+    pub token_provider: Option<TokenProvider>,
+    pub diagnostics: Option<DiagnosticSink>,
+}
+
+fn emit_diagnostic(sink: &Option<DiagnosticSink>, event: TrouterDiagnostic) {
+    if let Some(sink) = sink {
+        sink(event);
+    }
+}
+
+fn deferred_renewal_ttl(server_ttl: u64, elapsed: Duration) -> Option<u64> {
+    let left = remaining_transport_ttl(server_ttl, elapsed);
+    (left > MIN_SERVER_TTL_FOR_DEFER_SECS).then(|| left.min(MAX_TRANSPORT_TTL_SECS))
+}
+
+fn fresh_token(fallback: &str, provider: Option<&TokenProvider>) -> String {
+    provider
+        .and_then(|get| get())
+        .filter(|tok| !tok.is_empty())
+        .unwrap_or_else(|| fallback.to_owned())
+}
 
 #[derive(Clone, Copy, Debug)]
 enum ConnectStage {
@@ -317,17 +380,130 @@ pub async fn connect_with_token(
 pub async fn connect_with_call_sink(
     skype_token: &str,
     events: mpsc::Sender<crate::event_hub::TrouterEvent>,
-    mut shutdown: watch::Receiver<bool>,
+    shutdown: watch::Receiver<bool>,
     call_sink: Option<CallEventSink>,
 ) -> Result<()> {
-    let mut lifetime = CallSinkLifetime { sink: call_sink, connected: false };
+    connect_with_options(
+        skype_token,
+        events,
+        shutdown,
+        TrouterOptions {
+            call_sink,
+            ..Default::default()
+        },
+    )
+    .await
+}
+
+async fn reconnect_ws_in_place(
+    http: &reqwest::Client,
+    session: &session::SessionResponse,
+    epid: &str,
+    fallback_token: &str,
+    token_provider: Option<&TokenProvider>,
+    registrations: Option<&registrar::RegistrationSet>,
+    shutdown: &mut watch::Receiver<bool>,
+    diagnostics: &Option<DiagnosticSink>,
+    trigger: TrouterDisconnectReason,
+) -> Option<(websocket::TrouterSocket, String, usize)> {
+    for (index, delay_ms) in IN_PLACE_RECONNECT_DELAYS_MS.iter().enumerate() {
+        if *delay_ms > 0
+            && cancellable(shutdown, time::sleep(Duration::from_millis(*delay_ms)))
+                .await
+                .is_none()
+        {
+            return None;
+        }
+        if *shutdown.borrow() {
+            return None;
+        }
+        let attempt = index + 1;
+        emit_diagnostic(
+            diagnostics,
+            TrouterDiagnostic::WsReconnectAttempt {
+                attempt,
+                reason: trigger,
+            },
+        );
+        let token = fresh_token(fallback_token, token_provider);
+        let Some(session_id_res) = cancellable(
+            shutdown,
+            time::timeout(
+                Duration::from_secs(10),
+                session::get_session_id(http, session, &token, epid),
+            ),
+        )
+        .await
+        else {
+            return None;
+        };
+        let Ok(Ok(session_id)) = session_id_res else {
+            continue;
+        };
+        let Some(socket_res) = cancellable(
+            shutdown,
+            time::timeout(
+                Duration::from_secs(10),
+                websocket::TrouterSocket::connect(session, &session_id, epid),
+            ),
+        )
+        .await
+        else {
+            return None;
+        };
+        let Ok(Ok(mut ws)) = socket_res else {
+            continue;
+        };
+        let Some(handshake_res) = cancellable(
+            shutdown,
+            time::timeout(Duration::from_secs(10), ws.recv_frame()),
+        )
+        .await
+        else {
+            return None;
+        };
+        let Ok(Ok(Some(frame))) = handshake_res else {
+            continue;
+        };
+        if !frame.starts_with("1::") {
+            continue;
+        }
+        let activity = serde_json::json!({
+            "name": "user.activity",
+            "args": [{"state": "active", "cv": format!("{}.0.1", uuid::Uuid::new_v4().simple())}],
+        });
+        let _ = time::timeout(
+            Duration::from_secs(5),
+            ws.send_text(&format!("5:1+::{}", activity)),
+        )
+        .await;
+        if let Some(regs) = registrations {
+            let _ = time::timeout(
+                Duration::from_secs(10),
+                registrar::refresh(http, &token, &session.surl, regs),
+            )
+            .await;
+        }
+        return Some((ws, token, attempt));
+    }
+    None
+}
+
+pub async fn connect_with_options(
+    skype_token: &str,
+    events: mpsc::Sender<crate::event_hub::TrouterEvent>,
+    mut shutdown: watch::Receiver<bool>,
+    options: TrouterOptions,
+) -> Result<()> {
+    let mut lifetime = CallSinkLifetime { sink: options.call_sink, connected: false };
     let http = crate::api::client::shared_http();
+    let mut active_token = skype_token.to_owned();
 
     let Some(negotiated) = cancellable(
         &mut shutdown,
         time::timeout(
             Duration::from_secs(30),
-            session::negotiate(&http, skype_token),
+            session::negotiate(&http, &active_token),
         ),
     )
     .await
@@ -342,7 +518,7 @@ pub async fn connect_with_call_sink(
         &mut shutdown,
         time::timeout(
             Duration::from_secs(30),
-            session::get_session_id(&http, &session, skype_token, &epid),
+            session::get_session_id(&http, &session, &active_token, &epid),
         ),
     )
     .await
@@ -385,15 +561,17 @@ pub async fn connect_with_call_sink(
     // Failure must escape to the host's reconnect loop. Keeping an unregistered
     // socket alive used to leave call readiness absent for the full session.
     let registrations = Some(register_embedded(
-        &http, skype_token, session.registrar_url.as_deref(), &session.surl, &epid,
+        &http, &active_token, session.registrar_url.as_deref(), &session.surl, &epid,
     ).await?);
-    let remaining = remaining_transport_ttl(session.ttl, negotiated_at.elapsed()).min(3600);
+    let remaining = remaining_transport_ttl(session.ttl, negotiated_at.elapsed())
+        .min(MAX_TRANSPORT_TTL_SECS);
     if remaining == 0 {
         if let Some(registrations) = &registrations {
-            let _ = registrar::unregister(&http, skype_token, registrations).await;
+            let _ = registrar::unregister(&http, &active_token, registrations).await;
         }
         return Err(anyhow::anyhow!("Trouter metadata expired during setup").context(ConnectStage::Metadata));
     }
+    let connected_at = Instant::now();
     if registrations.is_some() {
         // Reuse this authenticated channel for future call callbacks. Do not
         // start another Trouter connection for each call or expose connectparams.
@@ -401,10 +579,11 @@ pub async fn connect_with_call_sink(
         lifetime.connected = true;
         if let Some(sink) = &lifetime.sink { sink(event.clone()); }
         let _ = events.send(event).await;
+        emit_diagnostic(&options.diagnostics, TrouterDiagnostic::Connected { ttl_secs: remaining });
     }
     if *shutdown.borrow() {
         if let Some(registrations) = &registrations {
-            let _ = registrar::unregister(&http, skype_token, registrations).await;
+            let _ = registrar::unregister(&http, &active_token, registrations).await;
         }
         return Ok(());
     }
@@ -431,11 +610,15 @@ pub async fn connect_with_call_sink(
     let mut re_register_deadline = Box::pin(time::sleep(re_register_interval));
     let mut session_deadline = Box::pin(time::sleep(Duration::from_secs(remaining)));
     let mut cdl_reregistered = false;
+    let mut disconnect_reason = TrouterDisconnectReason::Shutdown;
 
     let result = async {
         loop {
-            tokio::select! {
-                _ = shutdown.changed() => return Ok(()),
+            let ws_failure: Option<(TrouterDisconnectReason, anyhow::Error)> = tokio::select! {
+                _ = shutdown.changed() => {
+                    disconnect_reason = TrouterDisconnectReason::Shutdown;
+                    return Ok(());
+                }
                 frame = ws.recv_frame() => {
                     match frame {
                         Ok(Some(text)) => {
@@ -447,41 +630,133 @@ pub async fn connect_with_call_sink(
                                 )
                                 .await;
                                 if let Some(registrar_url) = session.registrar_url.as_deref() {
+                                    active_token = fresh_token(&active_token, options.token_provider.as_ref());
                                     if let Err(error) = registrar::register_cdl(
-                                        &http, skype_token, registrar_url, &session.surl, &epid,
+                                        &http, &active_token, registrar_url, &session.surl, &epid,
                                         "TeamsCDLWebWorker_1.9",
                                     ).await {
                                         tracing::warn!("CDL re-registration failed: {error:#}");
                                     }
                                 }
                             }
-                            handle_frame_with_call_sink(&text, &http, skype_token, Some(&events), lifetime.sink.as_ref()).await;
+                            handle_frame_with_call_sink(&text, &http, &active_token, Some(&events), lifetime.sink.as_ref()).await;
+                            None
                         }
-                        Ok(None) => anyhow::bail!("Trouter WebSocket closed by server"),
-                        Err(error) => return Err(error.context("Trouter WebSocket receive failed")),
+                        Ok(None) => Some((
+                            TrouterDisconnectReason::WsClosed,
+                            anyhow::anyhow!("Trouter WebSocket closed by server"),
+                        )),
+                        Err(error) => Some((
+                            TrouterDisconnectReason::WsRecvError,
+                            error.context("Trouter WebSocket receive failed"),
+                        )),
                     }
                 }
                 _ = heartbeat.tick() => {
-                    time::timeout(Duration::from_secs(10), ws.send_text("2::"))
-                        .await
-                        .context("Trouter heartbeat timed out")??;
+                    match time::timeout(Duration::from_secs(10), ws.send_text("2::")).await {
+                        Ok(Ok(())) => None,
+                        Ok(Err(error)) => Some((
+                            TrouterDisconnectReason::HeartbeatError,
+                            error.context("Trouter heartbeat send failed"),
+                        )),
+                        Err(_) => Some((
+                            TrouterDisconnectReason::HeartbeatTimeout,
+                            anyhow::anyhow!("Trouter heartbeat timed out"),
+                        )),
+                    }
                 }
                 _ = &mut re_register_deadline => {
                     if let Some(registrations) = &registrations {
+                        active_token = fresh_token(&active_token, options.token_provider.as_ref());
                         if let Err(error) = registrar::refresh(
-                            &http, skype_token, &session.surl, registrations
+                            &http, &active_token, &session.surl, registrations
                         ).await {
                             tracing::warn!("Trouter re-registration failed: {error:#}");
                         }
                     }
                     re_register_deadline = Box::pin(time::sleep(re_register_interval));
+                    None
                 }
-                _ = &mut session_deadline => anyhow::bail!("Trouter session reached its renewal age"),
+                _ = &mut session_deadline => {
+                    let uptime_secs = connected_at.elapsed().as_secs();
+                    let should_defer = options
+                        .defer_renewal
+                        .as_ref()
+                        .is_some_and(|check| check());
+                    if should_defer {
+                        if let Some(refreshed_ttl) = deferred_renewal_ttl(session.ttl, negotiated_at.elapsed()) {
+                            emit_diagnostic(
+                                &options.diagnostics,
+                                TrouterDiagnostic::RenewalDeferred { uptime_secs },
+                            );
+                            let event = connected_transport_event(&session.surl, &epid, refreshed_ttl);
+                            if let Some(sink) = &lifetime.sink {
+                                sink(event.clone());
+                            }
+                            let _ = events.send(event).await;
+                            session_deadline = Box::pin(time::sleep(Duration::from_secs(RENEWAL_DEFER_POLL_SECS)));
+                            continue;
+                        }
+                    }
+                    disconnect_reason = TrouterDisconnectReason::RenewalAge;
+                    return Err(anyhow::anyhow!("Trouter session reached its renewal age"));
+                }
+            };
+
+            if let Some((trigger, error)) = ws_failure {
+                let server_ttl_left = remaining_transport_ttl(session.ttl, negotiated_at.elapsed());
+                if server_ttl_left > MIN_SERVER_TTL_FOR_IN_PLACE_RECONNECT_SECS && !*shutdown.borrow() {
+                    if let Some((new_ws, refreshed_token, attempts)) = reconnect_ws_in_place(
+                        &http,
+                        &session,
+                        &epid,
+                        &active_token,
+                        options.token_provider.as_ref(),
+                        registrations.as_ref(),
+                        &mut shutdown,
+                        &options.diagnostics,
+                        trigger,
+                    )
+                    .await
+                    {
+                        ws = new_ws;
+                        active_token = refreshed_token;
+                        cdl_reregistered = false;
+                        emit_diagnostic(
+                            &options.diagnostics,
+                            TrouterDiagnostic::WsRecovered {
+                                attempts,
+                                uptime_secs: connected_at.elapsed().as_secs(),
+                            },
+                        );
+                        publish_transport_status(
+                            &events,
+                            crate::event_hub::TrouterEventKind::MessageLoss,
+                        )
+                        .await;
+                        continue;
+                    }
+                    if *shutdown.borrow() {
+                        disconnect_reason = TrouterDisconnectReason::Shutdown;
+                        return Ok(());
+                    }
+                    disconnect_reason = TrouterDisconnectReason::InPlaceReconnectFailed;
+                    return Err(error);
+                }
+                disconnect_reason = trigger;
+                return Err(error);
             }
         }
     }
     .await;
 
+    emit_diagnostic(
+        &options.diagnostics,
+        TrouterDiagnostic::Disconnected {
+            reason: disconnect_reason,
+            uptime_secs: connected_at.elapsed().as_secs(),
+        },
+    );
     lifetime.disconnect();
     publish_transport_status(
         &events,
@@ -490,7 +765,8 @@ pub async fn connect_with_call_sink(
     .await;
 
     if let Some(registrations) = &registrations {
-        if registrar::unregister(&http, skype_token, registrations)
+        let cleanup_token = fresh_token(&active_token, options.token_provider.as_ref());
+        if registrar::unregister(&http, &cleanup_token, registrations)
             .await
             .is_err()
         {
@@ -1613,5 +1889,129 @@ mod embedded_registration_failure_tests {
             connection_failure_code(&anyhow::anyhow!("https://secret.invalid/?token=synthetic")),
             "connection"
         );
+    }
+
+    #[test]
+    fn deferred_renewal_ttl_caps_at_8h_and_stops_deferring_near_server_expiry() {
+        assert_eq!(MAX_TRANSPORT_TTL_SECS, 28_800);
+        assert_eq!(
+            deferred_renewal_ttl(589_000, Duration::from_secs(28_800)),
+            Some(28_800)
+        );
+        assert_eq!(
+            deferred_renewal_ttl(10_000, Duration::from_secs(5_000)),
+            Some(5_000)
+        );
+        assert_eq!(deferred_renewal_ttl(600, Duration::from_secs(300)), None);
+        assert_eq!(deferred_renewal_ttl(300, Duration::from_secs(0)), None);
+        let fallback = fresh_token("initial-token", None);
+        assert_eq!(fallback, "initial-token");
+        let rotated: TokenProvider = std::sync::Arc::new(|| Some("rotated-token".to_owned()));
+        assert_eq!(fresh_token("initial-token", Some(&rotated)), "rotated-token");
+        let broken: TokenProvider = std::sync::Arc::new(|| None);
+        assert_eq!(fresh_token("initial-token", Some(&broken)), "initial-token");
+    }
+
+    #[tokio::test]
+    async fn in_place_ws_reconnect_recovers_same_session_after_transient_failure() {
+        use futures::{SinkExt, StreamExt};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            // Attempt 1: simulate transient 503 on Socket.IO session endpoint.
+            let (mut s1, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = s1.read(&mut buf).await.unwrap();
+            s1.write_all(
+                b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            )
+            .await
+            .unwrap();
+            drop(s1);
+
+            // Attempt 2: return fresh Socket.IO session ID, verifying rotated token header.
+            let (mut s2, _) = listener.accept().await.unwrap();
+            let n = s2.read(&mut buf).await.unwrap();
+            let req = String::from_utf8_lossy(&buf[..n]);
+            assert!(
+                req.to_ascii_lowercase().contains("x-skypetoken: fresh-token"),
+                "expected rotated token on in-place reconnect"
+            );
+            let body = "reconnected-sid:180:180:websocket";
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            s2.write_all(resp.as_bytes()).await.unwrap();
+            drop(s2);
+
+            // Attempt 2 WebSocket upgrade + Socket.IO 1:: handshake + read user.activity.
+            let (ws_tcp, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(ws_tcp).await.unwrap();
+            ws.send(tokio_tungstenite::tungstenite::Message::Text("1::".into()))
+                .await
+                .unwrap();
+            let activity = ws.next().await.unwrap().unwrap();
+            assert!(activity.into_text().unwrap().contains("user.activity"));
+        });
+
+        let session = session::SessionResponse {
+            socketio: format!("http://{addr}"),
+            surl: "https://fixture.trouter.skype.com/v4/same-session/".into(),
+            url: format!("http://{addr}"),
+            ttl: 589_000,
+            connectparams: session::ConnectParams {
+                sr: "sr".into(),
+                issuer: "iss".into(),
+                sp: "sp".into(),
+                se: "9999999999".into(),
+                st: "0".into(),
+                sig: "sig".into(),
+            },
+            ccid: None,
+            registrar_url: None,
+        };
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+        let (_tx, mut shutdown) = watch::channel(false);
+        let provider: TokenProvider = std::sync::Arc::new(|| Some("fresh-token".to_owned()));
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen_sink = seen.clone();
+        let diagnostics: DiagnosticSink = std::sync::Arc::new(move |diag| {
+            seen_sink.lock().unwrap().push(diag);
+        });
+
+        let recovered = reconnect_ws_in_place(
+            &http,
+            &session,
+            "same-epid",
+            "stale-token",
+            Some(&provider),
+            None,
+            &mut shutdown,
+            &Some(diagnostics),
+            TrouterDisconnectReason::WsClosed,
+        )
+        .await;
+        let (_ws, token, attempt) = recovered.expect("should recover on second attempt");
+        assert_eq!(token, "fresh-token");
+        assert_eq!(attempt, 2);
+        let recorded = seen.lock().unwrap().clone();
+        assert_eq!(
+            recorded,
+            vec![
+                TrouterDiagnostic::WsReconnectAttempt {
+                    attempt: 1,
+                    reason: TrouterDisconnectReason::WsClosed,
+                },
+                TrouterDiagnostic::WsReconnectAttempt {
+                    attempt: 2,
+                    reason: TrouterDisconnectReason::WsClosed,
+                },
+            ]
+        );
+        server.await.unwrap();
     }
 }

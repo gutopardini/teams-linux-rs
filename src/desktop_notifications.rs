@@ -18,7 +18,7 @@ struct Worker { commands: commands::Sender<Command>, stop: Arc<AtomicBool> }
 #[derive(Default)]
 pub struct DesktopMessages {
     worker: Option<Worker>,
-    events: Option<mpsc::Receiver<(u64, String)>>,
+    events: Option<mpsc::Receiver<(u64, String, String)>>,
     // Unit tests must opt into an explicit private bus; never the user's DE.
     #[cfg(test)]
     address: Option<String>,
@@ -54,7 +54,7 @@ impl DesktopMessages {
         if let Some(worker) = &self.worker { let _ = worker.commands.try_send(Command::Close(chat.to_owned())); }
     }
     pub fn has_worker(&self) -> bool { self.worker.as_ref().is_some_and(|w| !w.commands.is_closed()) }
-    pub fn drain(&self) -> Vec<(u64, String)> { self.events.as_ref().map(|rx| rx.try_iter().collect()).unwrap_or_default() }
+    pub fn drain(&self) -> Vec<(u64, String, String)> { self.events.as_ref().map(|rx| rx.try_iter().collect()).unwrap_or_default() }
     pub fn reset(&mut self) {
         if let Some(worker) = self.worker.take() { worker.stop.store(true, Ordering::Release); }
         self.events = None;
@@ -118,16 +118,45 @@ pub(crate) async fn notify(proxy: &zbus::Proxy<'_>, replaces: u32, notice: &Mess
     use zbus::zvariant::Value;
     let mut hints = HashMap::<&str, Value<'_>>::new();
     hints.insert("desktop-entry", Value::from(crate::APP_ID));
-    let (category, sound, icon, actions, timeout) = match notice.kind {
-        Kind::Message => ("im.received", "message-new-instant", "mail-message-new", vec!["default", crate::i18n::tr("Open chat")], -1i32),
-        Kind::IncomingCall => ("call.incoming", "phone-incoming-call", "call-start", vec!["default", crate::i18n::tr("View call")], 30_000i32),
-        Kind::MeetingStarted { can_chat } => ("call.started", "message-new-instant", "appointment-soon",
-            if can_chat {vec!["join", crate::i18n::tr("Join"), "chat", crate::i18n::tr("Message")]} else {vec!["join", crate::i18n::tr("Join")]},60_000i32),
+    let (category, sound, icon, actions, timeout, urgency) = match notice.kind {
+        Kind::Message => (
+            "im.received",
+            "message-new-instant",
+            "mail-message-new",
+            vec!["default", crate::i18n::tr("Open chat")],
+            -1i32,
+            1u8,
+        ),
+        Kind::IncomingCall => (
+            "call.incoming",
+            "phone-incoming-call",
+            "call-start",
+            vec![
+                "default", crate::i18n::tr("View call"),
+                "accept", crate::i18n::tr("Accept"),
+                "accept_video", crate::i18n::tr("Video"),
+                "decline", crate::i18n::tr("Decline"),
+            ],
+            30_000i32,
+            2u8,
+        ),
+        Kind::MeetingStarted { can_chat } => (
+            "call.started",
+            "message-new-instant",
+            "appointment-soon",
+            if can_chat {
+                vec!["join", crate::i18n::tr("Join"), "chat", crate::i18n::tr("Message")]
+            } else {
+                vec!["join", crate::i18n::tr("Join")]
+            },
+            60_000i32,
+            1u8,
+        ),
     };
     hints.insert("category", Value::from(category));
     if notice.sound { hints.insert("sound-name", Value::from(sound)); }
     else { hints.insert("suppress-sound", Value::from(true)); }
-    hints.insert("urgency", Value::from(1u8));
+    hints.insert("urgency", Value::from(urgency));
     // Timeout -1 and normal priority leave presentation, sound and DND to the DE.
     let title = title_text(&notice.title);
     let args = ("Teams Linux", replaces, icon, title.as_str(),
@@ -165,7 +194,7 @@ pub(crate) async fn meeting_notice(proxy:&zbus::Proxy<'_>, notice:&MessageNotice
 }
 
 async fn run(
-    mut commands: commands::Receiver<Command>, events: mpsc::Sender<(u64, String)>,
+    mut commands: commands::Receiver<Command>, events: mpsc::Sender<(u64, String, String)>,
     stop: Arc<AtomicBool>, address: Option<&str>,
 ) -> Result<(), ()> {
     let connect = async {
@@ -178,7 +207,7 @@ async fn run(
     let proxy = zbus::Proxy::new(&connection, "org.freedesktop.Notifications", "/org/freedesktop/Notifications", "org.freedesktop.Notifications").await.map_err(|_| ())?;
     let mut actions = proxy.receive_signal("ActionInvoked").await.map_err(|_| ())?;
     let mut closed = proxy.receive_signal("NotificationClosed").await.map_err(|_| ())?;
-    let mut active = HashMap::<String, (u32, u64)>::new();
+    let mut active = HashMap::<String, (u32, u64, Kind)>::new();
     let mut order = VecDeque::<String>::new();
     let mut result = Ok(());
     while !stop.load(Ordering::Acquire) {
@@ -186,9 +215,14 @@ async fn run(
             biased;
             action = actions.next() => match action {
                 Some(message) => if let Ok((id, action)) = message.body().deserialize::<(u32, String)>() {
-                    if action == "default" {
-                        if let Some((chat, (_, epoch))) = active.iter().find(|(_, n)| n.0 == id) {
-                            let _ = events.send((*epoch, chat.clone()));
+                    if let Some((chat, (_, epoch, kind))) = active.iter().find(|(_, n)| n.0 == id) {
+                        let allowed = match kind {
+                            Kind::Message => action == "default",
+                            Kind::IncomingCall => matches!(action.as_str(), "default" | "accept" | "accept_video" | "decline"),
+                            Kind::MeetingStarted { .. } => false,
+                        };
+                        if allowed {
+                            let _ = events.send((*epoch, chat.clone(), action));
                         }
                     }
                 },
@@ -200,14 +234,15 @@ async fn run(
                     let replaces = active.get(&notice.chat_id).map_or(0, |n| n.0);
                     if replaces == 0 && active.len() >= 32 {
                         if let Some(chat) = order.pop_front() {
-                            if let Some((id, _)) = active.remove(&chat) { close(&proxy, id).await; }
+                            if let Some((id, _, _)) = active.remove(&chat) { close(&proxy, id).await; }
                         }
                     }
+                    let kind = notice.kind;
                     match notify(&proxy, replaces, &notice).await {
                         Ok(id) if id != 0 => {
                             order.retain(|chat| chat != &notice.chat_id);
                             order.push_back(notice.chat_id.clone());
-                            active.insert(notice.chat_id, (id, epoch));
+                            active.insert(notice.chat_id, (id, epoch, kind));
                             crate::live_trace::record("desktop_notice_delivered",0,1,0);
                         }
                         _ => {
@@ -219,7 +254,7 @@ async fn run(
                 }
                 Some(Command::Close(chat)) => {
                     order.retain(|item| item != &chat);
-                    if let Some((id, _)) = active.remove(&chat) { close(&proxy, id).await; }
+                    if let Some((id, _, _)) = active.remove(&chat) { close(&proxy, id).await; }
                 }
                 None => break,
             },
@@ -234,7 +269,7 @@ async fn run(
         }
     }
     // Close only IDs returned to this worker, including after account teardown.
-    join_all(active.values().map(|(id, _)| close(&proxy, *id))).await;
+    join_all(active.values().map(|(id, _, _)| close(&proxy, *id))).await;
     result
 }
 
@@ -254,7 +289,7 @@ mod tests {
     }
     impl Drop for Bus { fn drop(&mut self) { let _ = self.0.kill(); let _ = self.0.wait(); } }
     #[derive(Clone, Debug)]
-    struct Received { replaces: u32, title: String, body: String, actions: Vec<String>, timeout: i32, category: String, sound: Option<String>, suppressed: bool }
+    struct Received { replaces: u32, title: String, body: String, actions: Vec<String>, timeout: i32, urgency: u8, category: String, sound: Option<String>, suppressed: bool }
     struct Service { fail_first: AtomicBool, received: Arc<Mutex<Vec<Received>>>, closed: Arc<Mutex<Vec<u32>>>, next: std::sync::atomic::AtomicU32 }
     #[zbus::interface(name = "org.freedesktop.Notifications")]
     impl Service {
@@ -266,7 +301,8 @@ mod tests {
             assert_eq!(<&str>::try_from(hints.get("desktop-entry").unwrap()).unwrap(), crate::APP_ID);
             assert!(!hints.contains_key("image-data") && !hints.contains_key("image-path"));
             let category = <&str>::try_from(hints.get("category").unwrap()).unwrap().to_owned();
-            self.received.lock().unwrap().push(Received { replaces: replaces_id, title: summary.into(), body: body.into(), actions, timeout: expire_timeout, category,
+            let urgency = hints.get("urgency").and_then(|v| u8::try_from(v).ok()).unwrap_or(1);
+            self.received.lock().unwrap().push(Received { replaces: replaces_id, title: summary.into(), body: body.into(), actions, timeout: expire_timeout, urgency, category,
                 sound:hints.get("sound-name").and_then(|v|<&str>::try_from(v).ok()).map(str::to_owned),
                 suppressed:hints.get("suppress-sound").and_then(|v|bool::try_from(v).ok()).unwrap_or(false) });
             Ok(if replaces_id == 0 { self.next.fetch_add(1, Ordering::Relaxed) } else { replaces_id })
@@ -305,11 +341,12 @@ mod tests {
             let emitter = zbus::object_server::SignalEmitter::new(&server, "/org/freedesktop/Notifications").unwrap();
             Service::action_invoked(&emitter, 999, "default").await.unwrap();
             Service::action_invoked(&emitter, 42, "unrecognized").await.unwrap();
+            Service::action_invoked(&emitter, 42, "accept").await.unwrap();
             Service::action_invoked(&emitter, 42, "default").await.unwrap();
             let action = tokio::time::timeout(Duration::from_secs(3), async {
                 loop { if let Ok(value) = actions.try_recv() { break value; } tokio::time::sleep(Duration::from_millis(5)).await; }
             }).await.unwrap();
-            assert_eq!(action, (7, "fictional-chat".into())); assert!(actions.try_recv().is_err());
+            assert_eq!(action, (7, "fictional-chat".into(), "default".into())); assert!(actions.try_recv().is_err());
             tx.send(Command::Close("fictional-chat".into())).await.unwrap();
             wait_for(|| !closed.lock().unwrap().is_empty()).await;
             assert_eq!(*closed.lock().unwrap(), [42]);
@@ -354,10 +391,55 @@ mod tests {
             let values=received.lock().unwrap();
             assert_eq!(values[2].actions,["join","Join"]);assert_eq!(values[3].actions,["join","Join","chat","Message"]);
             assert_eq!(values[2].category,"call.started");assert_eq!(values[2].sound.as_deref(),Some("message-new-instant"));
-            assert_eq!(values[0].category,"call.incoming");assert_eq!(values[0].timeout,30_000);
-            assert_eq!(values[0].actions,["default","View call"]);
+            assert_eq!(values[2].urgency,1);
+            assert_eq!(values[0].category,"call.incoming");assert_eq!(values[0].timeout,30_000);assert_eq!(values[0].urgency,2);
+            assert_eq!(values[0].actions,["default","View call","accept","Accept","accept_video","Video","decline","Decline"]);
             assert_eq!(values[0].sound.as_deref(),Some("phone-incoming-call"));assert!(!values[0].suppressed);
             assert_eq!(values[1].sound,None);assert!(values[1].suppressed);
+        });
+    }
+
+    #[test]
+    fn incoming_call_desktop_actions_route_accept_video_and_decline() {
+        let bus = Bus::new();
+        tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap().block_on(async {
+            let received = Arc::new(Mutex::new(Vec::new()));
+            let closed = Arc::new(Mutex::new(Vec::new()));
+            let server = zbus::connection::Builder::address(bus.1.as_str()).unwrap().name("org.freedesktop.Notifications").unwrap()
+                .serve_at("/org/freedesktop/Notifications", Service { fail_first: AtomicBool::new(false), received: received.clone(), closed: closed.clone(), next: std::sync::atomic::AtomicU32::new(71) }).unwrap().build().await.unwrap();
+            let (tx, rx) = commands::channel(8);
+            let (events, actions) = mpsc::channel();
+            let stop = Arc::new(AtomicBool::new(false));
+            let cancel = stop.clone();
+            let address = bus.1.clone();
+            let worker = tokio::spawn(async move { run(rx, events, cancel, Some(&address)).await });
+            tx.send(Command::Show(3, MessageNotice {
+                sound: true,
+                kind: Kind::IncomingCall,
+                chat_id: "call-1".into(),
+                title: "Ana Beatriz".into(),
+                body: "is calling you".into(),
+            })).await.unwrap();
+            wait_for(|| received.lock().unwrap().len() == 1).await;
+            let emitter = zbus::object_server::SignalEmitter::new(&server, "/org/freedesktop/Notifications").unwrap();
+            Service::action_invoked(&emitter, 71, "unknown").await.unwrap();
+            Service::action_invoked(&emitter, 71, "accept").await.unwrap();
+            Service::action_invoked(&emitter, 71, "accept_video").await.unwrap();
+            Service::action_invoked(&emitter, 71, "decline").await.unwrap();
+            let mut got = Vec::new();
+            tokio::time::timeout(Duration::from_secs(3), async {
+                while got.len() < 3 {
+                    if let Ok(item) = actions.try_recv() { got.push(item); }
+                    else { tokio::time::sleep(Duration::from_millis(5)).await; }
+                }
+            }).await.unwrap();
+            assert_eq!(got, vec![
+                (3, "call-1".into(), "accept".into()),
+                (3, "call-1".into(), "accept_video".into()),
+                (3, "call-1".into(), "decline".into()),
+            ]);
+            stop.store(true, Ordering::Release);
+            assert!(tokio::time::timeout(Duration::from_secs(3), worker).await.unwrap().unwrap().is_ok());
         });
     }
 

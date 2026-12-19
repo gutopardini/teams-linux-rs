@@ -10,6 +10,8 @@ finish-args:
   - --socket=fallback-x11
   - --device=all
   - --filesystem=xdg-run/pipewire-0
+  - --filesystem=~/.local/lib/openvino:ro
+  - --filesystem=/opt/intel/openvino:ro
   - --talk-name=org.freedesktop.secrets
   - --talk-name=org.freedesktop.Notifications
   - --talk-name=org.freedesktop.ScreenSaver

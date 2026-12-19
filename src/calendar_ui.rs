@@ -156,23 +156,23 @@ pub fn view(state: &TeamsApp) -> Element<'static, AppMessage> {
                     .spacing(7)
                     .align_y(Alignment::Center)
                 )
-                .padding([6, 8])
+                .padding([6, 10])
                 .on_press(AppMessage::CalendarToday)
-                .style(ui_button(Tone::Transparent, Tone::Hover, Tone::Text, 4.0)),
+                .style(ui_button(Tone::Transparent, Tone::Hover, Tone::Text, 8.0)),
                 tr("Go to today")
             ),
             hint(
                 button(icon_tone(Icon::ChevronLeft, Tone::Secondary, 17.0))
                     .padding(7)
                     .on_press(AppMessage::CalendarNavigate(-1))
-                    .style(ui_button(Tone::Transparent, Tone::Hover, Tone::Text, 4.0)),
+                    .style(ui_button(Tone::Transparent, Tone::Hover, Tone::Text, 14.0)),
                 tr("Previous period")
             ),
             hint(
                 button(icon_tone(Icon::ChevronRight, Tone::Secondary, 17.0))
                     .padding(7)
                     .on_press(AppMessage::CalendarNavigate(1))
-                    .style(ui_button(Tone::Transparent, Tone::Hover, Tone::Text, 4.0)),
+                    .style(ui_button(Tone::Transparent, Tone::Hover, Tone::Text, 14.0)),
                 tr("Next period")
             ),
             text(label).size(14).style(ui_text(Tone::Text)),
@@ -183,26 +183,30 @@ pub fn view(state: &TeamsApp) -> Element<'static, AppMessage> {
         let meet_label = if compact { tr("Meet") } else { tr("Meet now") };
         let meet_button = hint(
             button(row![icon_tone(Icon::Camera,Tone::Secondary,18.0),text(meet_label).size(14)].spacing(8).align_y(Alignment::Center))
-                .padding([7, 9]).on_press(AppMessage::OpenMeetNow)
-                .style(ui_button(Tone::Transparent,Tone::Hover,Tone::Text,4.0)),
+                .padding([7, 11]).on_press(AppMessage::OpenMeetNow)
+                .style(ui_button(Tone::Transparent,Tone::Hover,Tone::Text,8.0)),
             tr("Meet now"),
         );
         let meet_popup = state.meet_now.open.then(|| meet_now_panel(&state.meet_now));
         let meet_control = crate::composer_popover::view_with_close(meet_button, meet_popup, true, AppMessage::CloseMeetNow);
-        let new_button = row![
-            button(row![icon_tone(Icon::CalendarAdd,Tone::OnPrimary,20.0),text(tr("New")).size(14).font(semibold())].spacing(8).align_y(Alignment::Center))
-                .padding([7, 12]).on_press(AppMessage::OpenSchedule)
-                .style(ui_button(Tone::Primary,Tone::SelectedHover,Tone::OnPrimary,4.0)),
-            hint(button(icon_tone(Icon::ChevronDown,Tone::OnPrimary,15.0))
-                .padding([10, 8]).on_press(AppMessage::ToggleCalendarNewMenu)
-                .style(ui_button(Tone::Primary,Tone::SelectedHover,Tone::OnPrimary,4.0)), tr("More creation options")),
-        ].spacing(1).align_y(Alignment::Center);
+        let new_button = container(
+            row![
+                button(row![icon_tone(Icon::CalendarAdd,Tone::OnPrimary,20.0),text(tr("New")).size(14).font(semibold())].spacing(8).align_y(Alignment::Center))
+                    .padding([7, 13]).on_press(AppMessage::OpenSchedule)
+                    .style(ui_button(Tone::Primary,Tone::SelectedHover,Tone::OnPrimary,0.0)),
+                hint(button(icon_tone(Icon::ChevronDown,Tone::OnPrimary,15.0))
+                    .padding([10, 9]).on_press(AppMessage::ToggleCalendarNewMenu)
+                    .style(ui_button(Tone::Primary,Tone::SelectedHover,Tone::OnPrimary,0.0)), tr("More creation options")),
+            ].spacing(1).align_y(Alignment::Center),
+        )
+        .clip(true)
+        .style(ui_surface(Tone::Primary, false, 8.0));
         let new_popup = state.calendar_new_menu_open.then(calendar_new_menu);
         let new_control = crate::composer_popover::view_with_close(new_button, new_popup, true, AppMessage::CloseCalendarNewMenu);
         let join: Element<'static,AppMessage> = if compact {
             hint(button(icon_tone(Icon::Link,Tone::Secondary,18.0)).padding(7)
                 .on_press(AppMessage::OpenMeetingEntry)
-                .style(ui_button(Tone::Transparent,Tone::Hover,Tone::Text,4.0)),tr("Join with a link")).into()
+                .style(ui_button(Tone::Transparent,Tone::Hover,Tone::Text,8.0)),tr("Join with a link")).into()
         } else {
             button(text(tr("Join with a link")).size(13)).padding([7, 10])
                 .on_press(AppMessage::OpenMeetingEntry).style(crate::appearance::ui_filter(false)).into()
@@ -222,7 +226,7 @@ pub fn view(state: &TeamsApp) -> Element<'static, AppMessage> {
                     .on_press_maybe(
                         (!state.calendar_loading).then_some(AppMessage::RefreshCalendar)
                     )
-                    .style(ui_button(Tone::Transparent, Tone::Hover, Tone::Text, 4.0)),
+                    .style(ui_button(Tone::Transparent, Tone::Hover, Tone::Text, 14.0)),
                 tr("Refresh calendar")
             ),
             join,
@@ -373,8 +377,8 @@ fn calendar_new_menu() -> Element<'static, AppMessage> {
         button(row![icon_tone(Icon::Calendar,Tone::Secondary,18.0),text(tr("Event")).size(14)]
             .spacing(12).align_y(Alignment::Center))
             .on_press(AppMessage::OpenSchedule).padding([10, 14]).width(Fill)
-            .style(ui_button(Tone::Transparent,Tone::Hover,Tone::Text,4.0)),
-    ).width(220).padding(4).style(ui_surface(Tone::Surface,true,6.0)).into()
+            .style(ui_button(Tone::Transparent,Tone::Hover,Tone::Text,8.0)),
+    ).width(220).padding(6).style(ui_surface(Tone::Surface,true,12.0)).into()
 }
 
 fn meet_now_panel(state: &crate::MeetNowState) -> Element<'static, AppMessage> {
@@ -382,7 +386,7 @@ fn meet_now_panel(state: &crate::MeetNowState) -> Element<'static, AppMessage> {
         row![text(tr("Meet now")).size(18).font(semibold()).style(ui_text(Tone::Text)).width(Fill),
             hint(button(icon_tone(Icon::Dismiss,Tone::Secondary,18.0)).padding(4)
                 .on_press(AppMessage::CloseMeetNow)
-                .style(ui_button(Tone::Transparent,Tone::Hover,Tone::Text,4.0)),tr("Close"))]
+                .style(ui_button(Tone::Transparent,Tone::Hover,Tone::Text,14.0)),tr("Close"))]
             .align_y(Alignment::Center),
         text(tr("Meeting name")).size(13).style(ui_text(Tone::Secondary)),
     ].spacing(12);
@@ -401,27 +405,27 @@ fn meet_now_panel(state: &crate::MeetNowState) -> Element<'static, AppMessage> {
         content = content.push(text(tr("Link ready to share")).size(13).style(ui_text(Tone::Secondary)))
             .push(row![
                 button(row![icon_tone(Icon::Copy,Tone::Text,16.0),text(tr("Copy link")).size(13)].spacing(7).align_y(Alignment::Center))
-                    .padding([8,10]).on_press(AppMessage::MeetNowCopy).style(ui_button(Tone::Hover,Tone::SelectedHover,Tone::Text,4.0)),
-                button(text(tr("Start meeting")).size(13).font(semibold())).padding([8,12])
-                    .on_press(AppMessage::MeetNowCreate(true)).style(ui_button(Tone::Primary,Tone::SelectedHover,Tone::OnPrimary,4.0)),
+                    .padding([8,12]).on_press(AppMessage::MeetNowCopy).style(ui_button(Tone::Hover,Tone::SelectedHover,Tone::Text,16.0)),
+                button(text(tr("Start meeting")).size(13).font(semibold())).padding([8,14])
+                    .on_press(AppMessage::MeetNowCreate(true)).style(ui_button(Tone::Primary,Tone::SelectedHover,Tone::OnPrimary,16.0)),
             ].spacing(8))
-            .push(button(text(tr("Create another meeting")).size(13)).padding([5,0]).on_press(AppMessage::MeetNowNew)
-                .style(ui_button(Tone::Transparent,Tone::Hover,Tone::Text,4.0)));
+            .push(button(text(tr("Create another meeting")).size(13)).padding([5,6]).on_press(AppMessage::MeetNowNew)
+                .style(ui_button(Tone::Transparent,Tone::Hover,Tone::Text,8.0)));
     } else {
         let can_create = !state.busy && !state.subject.trim().is_empty();
         content = content.push(row![
-            button(text(tr("Get link")).size(13)).padding([8,12])
+            button(text(tr("Get link")).size(13)).padding([8,14])
                 .on_press_maybe(can_create.then_some(AppMessage::MeetNowCreate(false)))
-                .style(ui_button(Tone::Hover,Tone::SelectedHover,Tone::Text,4.0)),
-            button(text(tr("Start meeting")).size(13).font(semibold())).padding([8,12])
+                .style(ui_button(Tone::Hover,Tone::SelectedHover,Tone::Text,16.0)),
+            button(text(tr("Start meeting")).size(13).font(semibold())).padding([8,14])
                 .on_press_maybe(can_create.then_some(AppMessage::MeetNowCreate(true)))
-                .style(ui_button(Tone::Primary,Tone::SelectedHover,Tone::OnPrimary,4.0)),
+                .style(ui_button(Tone::Primary,Tone::SelectedHover,Tone::OnPrimary,16.0)),
         ].spacing(8));
     }
     if let Some(error) = &state.error {
         content = content.push(text(error.clone()).size(13).style(ui_text(Tone::Danger)));
     }
-    container(content).padding(18).width(360).style(ui_surface(Tone::Surface,true,6.0)).into()
+    container(content).padding(18).width(360).style(ui_surface(Tone::Surface,true,12.0)).into()
 }
 
 fn capitalize_first(value: &str) -> String {
@@ -468,14 +472,20 @@ fn event_button(
     let content = container(label).clip(true).height(Fill).width(Fill);
     hint(
         button(
-            row![
-                container(space::vertical())
-                    .width(4)
-                    .height(Fill)
-                    .style(ui_surface(Tone::Accent, false, 2.0)),
-                container(content).width(Fill).height(Fill).padding([4, 8])
-            ]
-            .spacing(0),
+            container(
+                row![
+                    container(space::vertical())
+                        .width(4)
+                        .height(Fill)
+                        .style(ui_surface(Tone::Accent, false, 2.0)),
+                    container(content).width(Fill).height(Fill).padding([4, 8])
+                ]
+                .spacing(0),
+            )
+            .width(Fill)
+            .height(Fill)
+            .clip(true)
+            .style(ui_surface(Tone::Transparent, false, 8.0)),
         )
         .width(Fill)
         .height(height.max(18.0))
@@ -492,10 +502,10 @@ fn event_button(
                 },
                 Tone::SelectedHover,
                 Tone::Text,
-                4.0,
+                8.0,
             )(theme, status);
             style.border = iced::Border::default()
-                .rounded(4)
+                .rounded(8)
                 .width(if selected || cancelled { 1.0 } else { 0.0 })
                 .color(crate::appearance::tone(
                     theme,
@@ -695,7 +705,7 @@ fn week(state: &Model) -> Element<'static, AppMessage> {
                                     iced::widget::container::Style {
                                         background: Some(fill.into()),
                                         border: iced::Border::default()
-                                            .rounded(4)
+                                            .rounded(8)
                                             .width(1)
                                             .color(crate::appearance::tone(
                                                 theme,
@@ -859,8 +869,8 @@ fn detail_when(event:&CalendarEvent)->String {
 fn menu_surface(items: iced::widget::Column<'static, AppMessage>) -> Element<'static, AppMessage> {
     container(items)
         .width(220)
-        .padding(4)
-        .style(ui_surface(Tone::Surface, true, 6.0))
+        .padding(6)
+        .style(ui_surface(Tone::Surface, true, 10.0))
         .into()
 }
 
@@ -882,7 +892,7 @@ fn menu_row_button(
         .padding([8, 10])
         .width(Fill)
         .on_press(message)
-        .style(ui_button(Tone::Transparent, Tone::Hover, Tone::Text, 4.0))
+        .style(ui_button(Tone::Transparent, Tone::Hover, Tone::Text, 6.0))
         .into()
 }
 
@@ -994,13 +1004,13 @@ fn cancel_note_editor(note: &str) -> Element<'static, AppMessage> {
             .padding([8, 10]),
         row![
             button(text(tr("Keep event")).size(14).font(semibold()))
-                .padding([8, 12])
+                .padding([8, 14])
                 .on_press(AppMessage::DismissCancelCalendarEvent)
-                .style(ui_button(Tone::Transparent, Tone::Hover, Tone::Text, 4.0)),
+                .style(ui_button(Tone::Transparent, Tone::Hover, Tone::Text, 18.0)),
             button(text(tr("Send cancellation")).size(14).font(semibold()))
-                .padding([8, 12])
+                .padding([8, 14])
                 .on_press(AppMessage::ConfirmCancelCalendarEvent)
-                .style(ui_button(Tone::CalendarAccent, Tone::SelectedHover, Tone::CalendarButtonText, 4.0)),
+                .style(ui_button(Tone::CalendarAccent, Tone::SelectedHover, Tone::CalendarButtonText, 18.0)),
         ]
         .spacing(8),
     ]
@@ -1011,18 +1021,18 @@ fn cancel_note_editor(note: &str) -> Element<'static, AppMessage> {
 fn details(event:&CalendarEvent,now:chrono::DateTime<Local>,can_chat:bool,removing:bool,cancelling:bool,cancel_note:Option<&str>,remove_error:Option<&str>,width:f32,height:f32)->Element<'static,AppMessage> {
     let when=detail_when(event);
     let mut heading=column![row![text(event.subject.clone()).size(24).font(semibold()).width(Fill),
-        hint(button(icon_tone(Icon::Dismiss,Tone::Secondary,18.0)).padding(3).on_press(AppMessage::CloseCalendarEvent)
-            .style(ui_button(Tone::Transparent,Tone::Hover,Tone::Text,4.0)),tr("Close details (Esc)"))].spacing(12).align_y(Alignment::Start)].spacing(12);
+        hint(button(icon_tone(Icon::Dismiss,Tone::Secondary,18.0)).padding(5).on_press(AppMessage::CloseCalendarEvent)
+            .style(ui_button(Tone::Transparent,Tone::Hover,Tone::Text,14.0)),tr("Close details (Esc)"))].spacing(12).align_y(Alignment::Start)].spacing(12);
     if let Some(label)=event.temporal_label(now){heading=heading.push(row![icon_tone(Icon::Clock,if event.cancelled{Tone::Danger}else{Tone::Accent},12.),text(label).size(14).style(ui_text(if event.cancelled{Tone::Danger}else{Tone::Accent}))].spacing(5).align_y(Alignment::Center));}
     let mut actions=row![].spacing(8).align_y(Alignment::Center);
     if let Some(link)=event.join_url.as_ref().filter(|link|!event.cancelled&&calendar::valid_teams_join_url(link)) {
         actions=actions.push(button(row![icon_tone(Icon::Camera,Tone::CalendarButtonText,16.),text(tr("Join meeting")).size(14).font(semibold())].spacing(6).align_y(Alignment::Center))
-            .padding([8,12]).on_press(AppMessage::OpenCalendarMeeting(link.clone())).style(ui_button(Tone::CalendarAccent,Tone::SelectedHover,Tone::CalendarButtonText,4.0)));
+            .padding([8,16]).on_press(AppMessage::OpenCalendarMeeting(link.clone())).style(ui_button(Tone::CalendarAccent,Tone::SelectedHover,Tone::CalendarButtonText,18.0)));
     }
     let secondary_outline = |theme: &iced::Theme, status| {
-        let mut style = ui_button(Tone::Transparent, Tone::Hover, Tone::Text, 4.0)(theme, status);
+        let mut style = ui_button(Tone::Transparent, Tone::Hover, Tone::Text, 18.0)(theme, status);
         style.border = iced::Border::default()
-            .rounded(4)
+            .rounded(18)
             .width(1)
             .color(crate::appearance::tone(theme, Tone::MenuBorder));
         style
@@ -1038,13 +1048,13 @@ fn details(event:&CalendarEvent,now:chrono::DateTime<Local>,can_chat:bool,removi
                 .size(14)
                 .font(semibold()),
             )
-            .padding([8, 14])
+            .padding([8, 16])
             .on_press_maybe((!removing).then_some(AppMessage::RemoveCalendarEvent(event.id.clone())))
             .style(secondary_outline),
         );
     }
     if can_chat && !event.cancelled {
-        actions=actions.push(button(row![icon_tone(Icon::Chat,Tone::Text,16.),text("Chat").size(14).font(semibold())].spacing(6).align_y(Alignment::Center)).padding([8,12]).on_press(AppMessage::OpenCalendarEventChat(event.id.clone())).style(secondary_outline));
+        actions=actions.push(button(row![icon_tone(Icon::Chat,Tone::Text,16.),text("Chat").size(14).font(semibold())].spacing(6).align_y(Alignment::Center)).padding([8,16]).on_press(AppMessage::OpenCalendarEventChat(event.id.clone())).style(secondary_outline));
     }
     if cancelling {
         actions = actions.push(text(tr("Canceling…")).size(14).style(ui_text(Tone::Secondary)));
@@ -1053,7 +1063,7 @@ fn details(event:&CalendarEvent,now:chrono::DateTime<Local>,can_chat:bool,removi
         actions = actions.push(
             hint(
                 button(icon_tone(Icon::More, Tone::Text, 16.))
-                    .padding([8, 10])
+                    .padding([8, 11])
                     .on_press(AppMessage::ToggleCalendarEventMenu)
                     .style(secondary_outline),
                 tr("More options"),
@@ -1108,9 +1118,9 @@ fn details(event:&CalendarEvent,now:chrono::DateTime<Local>,can_chat:bool,removi
     if let Some(preview)=event.preview.as_ref().filter(|v|!v.trim().is_empty()) {
         body=body.push(crate::divider()).push(section(Icon::Description,crate::preview_line(preview,480)));
     }
-    container(column![container(space::horizontal()).height(4).width(Fill).style(ui_surface(Tone::Accent,false,2.0)),
+    container(column![container(space::horizontal()).height(4).width(Fill).style(ui_surface(Tone::Accent,false,0.0)),
         container(scrollable(container(body).padding(iced::Padding{right:10.,..Default::default()})).height(iced::Length::Shrink).style(ui_scroll).direction(crate::scroll_axis())).padding(20).width(Fill).max_height((height-4.).max(1.)),
-    ]).width(width).max_height(height).style(|theme|{let mut style=ui_surface(Tone::Surface,true,4.0)(theme);style.shadow=iced::Shadow{color:iced::Color::BLACK.scale_alpha(0.3),offset:iced::Vector::new(0.,4.),blur_radius:16.};style}).into()
+    ]).width(width).max_height(height).clip(true).style(|theme|{let mut style=ui_surface(Tone::Surface,true,12.0)(theme);style.shadow=iced::Shadow{color:iced::Color::BLACK.scale_alpha(0.32),offset:iced::Vector::new(0.,6.),blur_radius:20.};style}).into()
 }
 
 const MONTHS: [&str; 12] = [
@@ -1691,7 +1701,7 @@ fn schedule_dialog(state: &Model) -> Element<'static, AppMessage> {
     container(card)
         .padding(18)
         .width(980)
-        .style(ui_surface(Tone::Surface, true, 8.0))
+        .style(ui_surface(Tone::Surface, true, 12.0))
         .into()
 }
 
@@ -1801,9 +1811,9 @@ fn schedule_day_preview(state: &Model) -> Element<'static, AppMessage> {
                 .style(ui_text(Tone::Text))
                 .width(Fill),
             button(text(save_label).size(13))
-                .padding([6, 14])
+                .padding([6, 16])
                 .on_press_maybe((!locked).then_some(AppMessage::SubmitSchedule))
-                .style(ui_button(Tone::Primary, Tone::Primary, Tone::OnPrimary, 4.0)),
+                .style(ui_button(Tone::Primary, Tone::Primary, Tone::OnPrimary, 8.0)),
         ]
         .align_y(Alignment::Center),
         scrollable(

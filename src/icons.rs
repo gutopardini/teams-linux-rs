@@ -88,9 +88,11 @@ pub(crate) enum Icon {
     EmojiSports,
     EmojiSymbols,
     AudioWave,
+    CallEnd,
+    ShareScreen,
 }
 
-const ICONS: [Icon; 78] = [
+const ICONS: [Icon; 80] = [
     Icon::Camera,
     Icon::CameraOff,
     Icon::Microphone,
@@ -169,6 +171,8 @@ const ICONS: [Icon; 78] = [
     Icon::EmojiSports,
     Icon::EmojiSymbols,
     Icon::AudioWave,
+    Icon::CallEnd,
+    Icon::ShareScreen,
 ];
 
 fn icon_bytes(icon: Icon) -> &'static [u8] {
@@ -251,6 +255,8 @@ fn icon_bytes(icon: Icon) -> &'static [u8] {
         Icon::EmojiSports => include_bytes!("../assets/icons/emoji-sports.svg"),
         Icon::EmojiSymbols => include_bytes!("../assets/icons/emoji-symbols.svg"),
         Icon::AudioWave => include_bytes!("../assets/icons/audio-wave.svg"),
+        Icon::CallEnd => include_bytes!("../assets/icons/call-end.svg"),
+        Icon::ShareScreen => include_bytes!("../assets/icons/share-screen.svg"),
     }
 }
 
