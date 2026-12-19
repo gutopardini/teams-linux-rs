@@ -31,6 +31,7 @@ pub struct Monitor {
     registered: bool,
     active: Option<bool>,
     call_state: Option<presence::CallPresence>,
+    attempted_call_state: Option<presence::CallPresence>,
     last_sent: Option<Instant>,
     last_probe: Option<Instant>,
     in_flight: bool,
@@ -41,6 +42,7 @@ impl Default for Monitor {
     fn default() -> Self {
         Self { endpoint: presence::automatic_endpoint_id(), stopped: Arc::new(AtomicBool::new(false)),
             wayland_idle: Arc::default(), registered: false, active: None, call_state: None,
+            attempted_call_state: None,
             last_sent: None, last_probe: None, in_flight: false, error: None, confirmation_pending: false }
     }
 }
@@ -70,9 +72,11 @@ impl Monitor {
         call_state: Option<presence::CallPresence>,
     ) -> Option<Probe> {
         let call_changed = self.call_state != call_state;
+        let urgent_change = self.attempted_call_state != call_state
+            || (call_changed && self.error.is_none());
         if self.stopped.load(Ordering::Relaxed)
             || self.in_flight
-            || (!call_changed
+            || (!urgent_change
                 && self.last_probe.is_some_and(|last| {
                     now.duration_since(last)
                         < if self.error.is_some() { Duration::from_secs(60) } else { PROBE_INTERVAL }
@@ -82,6 +86,7 @@ impl Monitor {
         }
         self.in_flight = true;
         self.last_probe = Some(now);
+        self.attempted_call_state = call_state;
         Some(Probe {
             endpoint: self.endpoint.clone(),
             stopped: self.stopped.clone(),
@@ -403,6 +408,18 @@ mod tests {
         let probe = monitor.begin(now + Duration::from_secs(2), false, Some(presence::CallPresence::InAMeeting)).unwrap();
         assert_eq!(probe.call_state, Some(presence::CallPresence::InAMeeting));
         assert!(probe.heartbeat_due);
+    }
+    #[test]
+    fn failed_call_state_probe_respects_error_backoff_until_state_changes() {
+        let mut monitor = Monitor::default();
+        let now = Instant::now();
+        assert!(monitor.begin(now, false, Some(presence::CallPresence::InAMeeting)).is_some());
+        assert!(!monitor.complete(Err("http 400".into()), now));
+        // Same call state must wait for the 60s error backoff instead of hammering every 5s.
+        assert!(monitor.begin(now + Duration::from_secs(5), false, Some(presence::CallPresence::InAMeeting)).is_none());
+        assert!(monitor.begin(now + Duration::from_secs(59), false, Some(presence::CallPresence::InAMeeting)).is_none());
+        // A different call state (e.g. leaving the call) may still probe immediately.
+        assert!(monitor.begin(now + Duration::from_secs(10), false, None).is_some());
     }
 }
 

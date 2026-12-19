@@ -66,7 +66,8 @@ pub fn view(state: &TeamsApp, message: &GraphMessage) -> Element<'static, AppMes
     let heading: Element<'static,AppMessage> = if state.reaction_customizing {
         let mut slots = row![text("Substituir:").size(12).style(ui_text(Tone::Secondary))].spacing(4).align_y(Alignment::Center);
         for (index,token) in state.preferences.quick_reactions.iter().enumerate() {
-            slots = slots.push(hint(button(reaction_glyph(token,20.0)).padding(3).width(28).height(28)
+            let toned = reaction_catalog::apply_skin_tone(token, state.preferences.skin_tone);
+            slots = slots.push(hint(button(reaction_glyph(&toned,20.0)).padding(3).width(28).height(28)
                 .on_press(AppMessage::QuickReactionSlot(index))
                 .style(ui_button(if state.reaction_quick_slot==index {Tone::Selected} else {Tone::Transparent},Tone::Hover,Tone::Text,4.0)), tr("Choose a quick reaction slot")));
         }
