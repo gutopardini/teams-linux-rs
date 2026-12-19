@@ -237,6 +237,38 @@ impl fmt::Display for StatusNoteExpiry {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CallPresence {
+    InACall,
+    InAMeeting,
+    Presenting,
+}
+
+impl CallPresence {
+    fn api_values(self) -> (&'static str, &'static str) {
+        match self {
+            Self::InACall => ("Busy", "InACall"),
+            Self::InAMeeting => ("Busy", "InAMeeting"),
+            Self::Presenting => ("DoNotDisturb", "Presenting"),
+        }
+    }
+
+    fn availability(self) -> Availability {
+        match self {
+            Self::InACall | Self::InAMeeting => Availability::Busy,
+            Self::Presenting => Availability::DoNotDisturb,
+        }
+    }
+
+    fn activity(self) -> Activity {
+        match self {
+            Self::InACall => Activity::InACall,
+            Self::InAMeeting => Activity::InAMeeting,
+            Self::Presenting => Activity::Presenting,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PersonPresence {
     pub availability: Availability,
@@ -278,6 +310,7 @@ pub struct Store {
     own_revision: u64,
     own_pending: Option<Availability>,
     own_published: Option<Availability>,
+    own_call_presence: Option<CallPresence>,
     own_status_note: Option<StatusNote>,
     own_error: Option<String>,
     contacts: HashMap<String, ObservedPresence>,
@@ -304,6 +337,14 @@ impl Store {
             .cloned()
     }
 
+    pub fn set_own_call_presence(&mut self, call: Option<CallPresence>) -> bool {
+        if self.own_call_presence == call {
+            return false;
+        }
+        self.own_call_presence = call;
+        true
+    }
+
     pub fn own_for_display(&self, now: Instant) -> Option<PersonPresence> {
         let status_note = self
             .own_status_note
@@ -314,7 +355,20 @@ impl Store {
                     .and_then(|presence| presence.value.status_note)
                     .filter(|note| status_note_is_active(note))
             });
-        if let Some(availability) = self.own_pending.or(self.own_published) {
+        let manual = self.own_pending.or(self.own_published);
+        if let Some(call) = self.own_call_presence {
+            let keep_manual = matches!(manual, Some(Availability::Offline))
+                || (call != CallPresence::Presenting
+                    && matches!(manual, Some(Availability::DoNotDisturb)));
+            if !keep_manual {
+                return Some(PersonPresence {
+                    availability: call.availability(),
+                    activity: call.activity(),
+                    status_note,
+                });
+            }
+        }
+        if let Some(availability) = manual {
             return Some(PersonPresence {
                 availability,
                 activity: Activity::Unknown,
@@ -716,11 +770,15 @@ impl TeamsPresenceTransport {
 pub(crate) fn automatic_endpoint_id() -> String { correlation_id() }
 
 pub(crate) fn report_automatic_activity(
-    session: TeamsSession, endpoint: &str, register: bool, active: bool,
+    session: TeamsSession,
+    endpoint: &str,
+    register: bool,
+    active: bool,
+    call_state: Option<CallPresence>,
 ) -> Result<(), String> {
     let (root, token) = session.presence_credentials()?;
     let transport = TeamsPresenceTransport { root, token };
-    automatic_activity_with_transport(&transport, endpoint, register, active)
+    automatic_activity_with_transport(&transport, endpoint, register, active, call_state)
 }
 
 pub(crate) fn delete_automatic_endpoint(session: TeamsSession, endpoint: &str) -> Result<(), String> {
@@ -736,16 +794,27 @@ pub(crate) fn delete_automatic_endpoint(session: TeamsSession, endpoint: &str) -
 }
 
 fn automatic_activity_with_transport(
-    transport: &impl PresenceTransport, endpoint: &str, register: bool, active: bool,
+    transport: &impl PresenceTransport,
+    endpoint: &str,
+    register: bool,
+    active: bool,
+    call_state: Option<CallPresence>,
 ) -> Result<(), String> {
     if register {
-        let availability = if active { "Available" } else { "Away" };
+        let (availability, activity) = match call_state {
+            Some(call) => call.api_values(),
+            None if active => ("Available", "Available"),
+            None => ("Away", "Away"),
+        };
         transport.put_empty("/v1/me/endpoints/", &json!({
-            "id": endpoint, "availability": availability, "activity": availability,
+            "id": endpoint, "availability": availability, "activity": activity,
             "deviceType": "Desktop", "activityReporting": "Direct"
         }))?;
     }
-    transport.post_empty("/v1/me/reportmyactivity/", &json!({ "endpointId": endpoint, "isActive": active }))
+    transport.post_empty(
+        "/v1/me/reportmyactivity/",
+        &json!({ "endpointId": endpoint, "isActive": active || call_state.is_some() }),
+    )
 }
 
 fn agent() -> &'static Agent {
@@ -1566,8 +1635,49 @@ mod automatic_activity_tests {
             }
         });
         let transport = TeamsPresenceTransport { root, token: "synthetic".into() };
-        automatic_activity_with_transport(&transport, "fixture-endpoint", true, true).unwrap();
-        automatic_activity_with_transport(&transport, "fixture-endpoint", false, false).unwrap();
+        automatic_activity_with_transport(&transport, "fixture-endpoint", true, true, None).unwrap();
+        automatic_activity_with_transport(&transport, "fixture-endpoint", false, false, None).unwrap();
         worker.join().unwrap();
+    }
+
+    #[test]
+    fn call_presence_reports_busy_or_presenting_on_endpoint_and_updates_display() {
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let root = format!("http://{}", server.server_addr());
+        let worker = std::thread::spawn(move || {
+            for expected in [
+                ("PUT", "/v1/me/endpoints/", json!({"id":"ep-call","availability":"Busy","activity":"InAMeeting","deviceType":"Desktop","activityReporting":"Direct"})),
+                ("POST", "/v1/me/reportmyactivity/", json!({"endpointId":"ep-call","isActive":true})),
+                ("PUT", "/v1/me/endpoints/", json!({"id":"ep-call","availability":"DoNotDisturb","activity":"Presenting","deviceType":"Desktop","activityReporting":"Direct"})),
+                ("POST", "/v1/me/reportmyactivity/", json!({"endpointId":"ep-call","isActive":true})),
+            ] {
+                let mut req = server.recv_timeout(Duration::from_secs(3)).unwrap().unwrap();
+                assert_eq!(req.method().as_str(), expected.0);
+                assert_eq!(req.url(), expected.1);
+                let mut body = String::new();
+                req.as_reader().read_to_string(&mut body).unwrap();
+                assert_eq!(serde_json::from_str::<Value>(&body).unwrap(), expected.2);
+                req.respond(tiny_http::Response::empty(204)).unwrap();
+            }
+        });
+        let transport = TeamsPresenceTransport { root, token: "synthetic".into() };
+        automatic_activity_with_transport(&transport, "ep-call", true, false, Some(CallPresence::InAMeeting)).unwrap();
+        automatic_activity_with_transport(&transport, "ep-call", true, true, Some(CallPresence::Presenting)).unwrap();
+        worker.join().unwrap();
+
+        let mut store = Store::demo();
+        store.set_demo_status(Availability::Available, "self");
+        assert!(store.set_own_call_presence(Some(CallPresence::InAMeeting)));
+        let now = Instant::now();
+        let displayed = store.own_for_display(now).unwrap();
+        assert_eq!(displayed.availability, Availability::Busy);
+        assert_eq!(displayed.activity, Activity::InAMeeting);
+        assert!(store.set_own_call_presence(Some(CallPresence::Presenting)));
+        let displayed = store.own_for_display(now).unwrap();
+        assert_eq!(displayed.availability, Availability::DoNotDisturb);
+        assert_eq!(displayed.activity, Activity::Presenting);
+        assert!(store.set_own_call_presence(None));
+        let displayed = store.own_for_display(now).unwrap();
+        assert_eq!(displayed.availability, Availability::Available);
     }
 }

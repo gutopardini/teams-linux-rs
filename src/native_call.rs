@@ -199,6 +199,9 @@ pub struct Snapshot {
     pub can_moderate_hands: bool,
     pub reaction_failed: bool,
     pub live_reactions: Vec<crate::call_reactions::LiveReaction>,
+    /// Participant IDs of remote speakers currently detected from audio RTP
+    /// sources, ordered with the dominant / most recently active speaker first.
+    pub active_speakers: Vec<String>,
 }
 impl Default for Snapshot {
     fn default() -> Self {
@@ -230,6 +233,7 @@ impl Default for Snapshot {
             can_moderate_hands: false,
             reaction_failed: false,
             live_reactions: Vec::new(),
+            active_speakers: Vec::new(),
         }
     }
 }
@@ -815,6 +819,9 @@ fn publish(updates: &watch::Sender<Snapshot>, phase: Phase, fault: Option<Fault>
     updates.send_modify(|state| {
         state.phase = phase;
         state.fault = fault;
+        if phase.terminal() {
+            state.active_speakers.clear();
+        }
     });
 }
 fn stopped(subscription: &CallSubscription) -> Result<(), Fault> {
@@ -2235,6 +2242,8 @@ async fn active(
     let mut hand_job: Option<Pin<Box<dyn Future<Output = (HandOpKind, Result<serde_json::Value, ControlError>)> + Send>>> = None;
     let mut reaction_job: Option<Pin<Box<dyn Future<Output = (String, crate::call_reactions::MeetingReactionKind, Option<u8>, Result<serde_json::Value, ControlError>)> + Send>>> = None;
     let mut reaction_feed = crate::call_reactions::ReactionFeed::default();
+    #[allow(unused_mut)]
+    let mut remote_speakers = RemoteSpeakerTracker::default();
     let mut own_audio_seen = false;
     let mut server_blocked = false;
     let mut renegotiation_job = None;
@@ -3071,8 +3080,35 @@ async fn active(
                     }
                 };
                 let level_changed = updates.borrow().microphone_level != level;
-                if level_changed {
-                    updates.send_modify(|state| state.microphone_level = level);
+                #[cfg(feature = "libwebrtc-av")]
+                let active_speakers = {
+                    let (sources, remote_level) = waiting
+                        .session
+                        .webrtc(key)
+                        .map(|session| {
+                            let samples: Vec<AudioSourceSample> = session
+                                .audio_sources()
+                                .into_iter()
+                                .map(|source| AudioSourceSample {
+                                    source_id: source.source_id,
+                                    contributing: source.contributing,
+                                    audio_level: source.audio_level,
+                                    timestamp_ms: source.timestamp_ms,
+                                })
+                                .collect();
+                            (samples, session.remote_audio_level())
+                        })
+                        .unwrap_or_default();
+                    remote_speakers.update(&sources, remote_level, roster, std::time::Instant::now())
+                };
+                #[cfg(not(feature = "libwebrtc-av"))]
+                let active_speakers = remote_speakers.active_in_roster(roster, std::time::Instant::now());
+                let speakers_changed = updates.borrow().active_speakers != active_speakers;
+                if level_changed || speakers_changed {
+                    updates.send_modify(|state| {
+                        state.microphone_level = level;
+                        state.active_speakers = active_speakers;
+                    });
                 }
             },
             _=heartbeat.tick(),if keepalive_job.is_none() && keepalive.is_some()=>{
@@ -3763,6 +3799,153 @@ fn host_addresses() -> Result<Vec<IpAddr>, Fault> {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct AudioSourceSample {
+    source_id: u32,
+    contributing: bool,
+    audio_level: Option<u8>,
+    timestamp_ms: i64,
+}
+
+/// Tracks which remote participants are actively speaking from WebRTC RTP
+/// synchronization (SSRC) and contributing (CSRC) audio sources.
+///
+/// In Teams meetings (`[MS-RTP]`), mixed audio RTP packets carry each active
+/// speaker's audio MSI (`sourceId` in `conversation/rosterUpdate`) in the CSRC
+/// list. `RtpReceiver::sources()` caches entries for up to 10 seconds, so we
+/// only mark a source active when its RTP timestamp is fresh and advancing and
+/// audio energy is actually present.
+#[derive(Default)]
+struct RemoteSpeakerTracker {
+    seen_csrc_ts: std::collections::HashMap<u32, i64>,
+    seen_ssrc_ts: std::collections::HashMap<u32, i64>,
+    active_msis: std::collections::HashMap<u32, ActiveMsi>,
+    sole_remote_until: Option<std::time::Instant>,
+}
+
+#[derive(Clone, Copy)]
+struct ActiveMsi {
+    until: std::time::Instant,
+    last_active: std::time::Instant,
+    audio_level: Option<u8>,
+    order: usize,
+}
+
+impl RemoteSpeakerTracker {
+    const MAX_SOURCE_LAG_MS: i64 = 350;
+    /// RFC 6464/6465 `-dBov` scale: 0 is loudest, 127 is digital silence.
+    const MAX_SPEAKING_DBOV: u8 = 65;
+    /// Minimum post-decode PCM RMS meter (0..=100) considered audible speech.
+    const MIN_REMOTE_PCM_LEVEL: u8 = 12;
+    /// Hangover so speaking borders stay steady across brief pauses between words.
+    const SPEAKING_HOLD: Duration = Duration::from_millis(600);
+
+    #[cfg_attr(not(any(feature = "libwebrtc-av", test)), allow(dead_code))]
+    fn update(
+        &mut self,
+        sources: &[AudioSourceSample],
+        remote_audio_level: u8,
+        roster: &crate::call_roster::Roster,
+        now: std::time::Instant,
+    ) -> Vec<String> {
+        if let Some(latest_ts) = sources.iter().map(|s| s.timestamp_ms).max() {
+            let has_csrcs = sources.iter().any(|s| s.contributing);
+            let mut ssrc_audible = false;
+            let mut any_ssrc_advanced = false;
+            for src in sources.iter().filter(|s| !s.contributing) {
+                let ts_advanced = self
+                    .seen_ssrc_ts
+                    .get(&src.source_id)
+                    .map_or(true, |&prev| src.timestamp_ms > prev);
+                self.seen_ssrc_ts.insert(src.source_id, src.timestamp_ms);
+                let fresh = latest_ts.saturating_sub(src.timestamp_ms) <= Self::MAX_SOURCE_LAG_MS;
+                if fresh && ts_advanced {
+                    any_ssrc_advanced = true;
+                    if src.audio_level.is_some_and(|lvl| lvl <= Self::MAX_SPEAKING_DBOV) {
+                        ssrc_audible = true;
+                    }
+                }
+            }
+            let stream_audible = remote_audio_level >= Self::MIN_REMOTE_PCM_LEVEL || ssrc_audible;
+
+            for (order, src) in sources.iter().filter(|s| s.contributing).enumerate() {
+                let ts_advanced = self
+                    .seen_csrc_ts
+                    .get(&src.source_id)
+                    .map_or(true, |&prev| src.timestamp_ms > prev);
+                self.seen_csrc_ts.insert(src.source_id, src.timestamp_ms);
+                let fresh = latest_ts.saturating_sub(src.timestamp_ms) <= Self::MAX_SOURCE_LAG_MS;
+                let audible = match src.audio_level {
+                    Some(level) => level <= Self::MAX_SPEAKING_DBOV,
+                    None => stream_audible,
+                };
+                if fresh && ts_advanced && audible {
+                    self.active_msis.insert(
+                        src.source_id,
+                        ActiveMsi {
+                            until: now + Self::SPEAKING_HOLD,
+                            last_active: now,
+                            audio_level: src.audio_level,
+                            order,
+                        },
+                    );
+                }
+            }
+
+            if !has_csrcs && stream_audible && (any_ssrc_advanced || remote_audio_level >= Self::MIN_REMOTE_PCM_LEVEL) {
+                self.sole_remote_until = Some(now + Self::SPEAKING_HOLD);
+            }
+
+            // Drop timestamp tracking for sources that aged out of WebRTC's window.
+            self.seen_csrc_ts
+                .retain(|id, _| sources.iter().any(|s| s.contributing && s.source_id == *id));
+            self.seen_ssrc_ts
+                .retain(|id, _| sources.iter().any(|s| !s.contributing && s.source_id == *id));
+        } else if remote_audio_level >= Self::MIN_REMOTE_PCM_LEVEL {
+            self.sole_remote_until = Some(now + Self::SPEAKING_HOLD);
+        }
+
+        self.active_in_roster(roster, now)
+    }
+
+    fn active_in_roster(
+        &mut self,
+        roster: &crate::call_roster::Roster,
+        now: std::time::Instant,
+    ) -> Vec<String> {
+        self.active_msis.retain(|_, state| state.until > now);
+        if self.sole_remote_until.is_some_and(|until| until <= now) {
+            self.sole_remote_until = None;
+        }
+        let mut active: Vec<(u32, ActiveMsi)> = self
+            .active_msis
+            .iter()
+            .map(|(&msi, &state)| (msi, state))
+            .collect();
+        active.sort_by(|a, b| {
+            b.1.last_active
+                .cmp(&a.1.last_active)
+                .then_with(|| a.1.audio_level.unwrap_or(u8::MAX).cmp(&b.1.audio_level.unwrap_or(u8::MAX)))
+                .then_with(|| a.1.order.cmp(&b.1.order))
+                .then_with(|| a.0.cmp(&b.0))
+        });
+        let mut speakers: Vec<String> = Vec::new();
+        for (msi, _) in active {
+            if let Some(participant_id) = roster.participant_for_audio_msi(msi) {
+                if !speakers.iter().any(|id| id.eq_ignore_ascii_case(participant_id)) {
+                    speakers.push(participant_id.to_owned());
+                }
+            }
+        }
+        if speakers.is_empty() && self.sole_remote_until.is_some() {
+            if let Some(participant_id) = roster.sole_remote_unmuted_participant() {
+                speakers.push(participant_id.to_owned());
+            }
+        }
+        speakers
+    }
+}
+
 fn offers_wide_receive(opus_available: bool, has_callee: bool) -> bool {
     let _ = has_callee;
     opus_available
@@ -3785,6 +3968,99 @@ mod tests {
         mpsc,
     };
     use tiny_http::{Response, Server};
+
+    #[test]
+    fn remote_speaker_tracker_maps_fresh_csrcs_ignores_stale_and_silence_and_handles_one_to_one() {
+        let mut roster = crate::call_roster::Roster::new("8:orgid:self".into());
+        roster.apply(&json!({
+            "type": "Full",
+            "participants": {
+                "8:orgid:self": {
+                    "details": {"displayName": "Self"},
+                    "endpoints": {"e0": {"call": {"mediaStreams": [{"type": "audio", "sourceId": 100}]}, "endpointState": {"state": {"isMuted": false}}}}
+                },
+                "8:orgid:alice": {
+                    "details": {"displayName": "Alice"},
+                    "endpoints": {"e1": {"call": {"mediaStreams": [{"type": "audio", "sourceId": 201}]}, "endpointState": {"state": {"isMuted": false}}}}
+                },
+                "8:orgid:bob": {
+                    "details": {"displayName": "Bob"},
+                    "endpoints": {"e2": {"call": {"mediaStreams": [{"type": "audio", "sourceId": 202}]}, "endpointState": {"state": {"isMuted": false}}}}
+                }
+            }
+        }));
+        let mut tracker = RemoteSpeakerTracker::default();
+        let t0 = std::time::Instant::now();
+
+        // Alice is in the current CSRC with audible remote PCM, Bob is stale (2s old), Self is echoed in CSRC[0].
+        let speakers = tracker.update(
+            &[
+                AudioSourceSample { source_id: 9000, contributing: false, audio_level: Some(25), timestamp_ms: 5000 },
+                AudioSourceSample { source_id: 100, contributing: true, audio_level: None, timestamp_ms: 5000 },
+                AudioSourceSample { source_id: 201, contributing: true, audio_level: None, timestamp_ms: 5000 },
+                AudioSourceSample { source_id: 202, contributing: true, audio_level: None, timestamp_ms: 3000 },
+            ],
+            42,
+            &roster,
+            t0,
+        );
+        assert_eq!(speakers, vec!["8:orgid:alice".to_owned()]);
+
+        // Brief pause (300ms): Alice stays highlighted during hangover even if silent.
+        let speakers = tracker.update(
+            &[
+                AudioSourceSample { source_id: 9000, contributing: false, audio_level: Some(127), timestamp_ms: 5300 },
+                AudioSourceSample { source_id: 201, contributing: true, audio_level: None, timestamp_ms: 5300 },
+            ],
+            0,
+            &roster,
+            t0 + Duration::from_millis(300),
+        );
+        assert_eq!(speakers, vec!["8:orgid:alice".to_owned()]);
+
+        // After hangover (700ms) with MCU still sending Alice's CSRC during silence, she clears.
+        let speakers = tracker.update(
+            &[
+                AudioSourceSample { source_id: 9000, contributing: false, audio_level: Some(127), timestamp_ms: 5700 },
+                AudioSourceSample { source_id: 201, contributing: true, audio_level: None, timestamp_ms: 5700 },
+            ],
+            0,
+            &roster,
+            t0 + Duration::from_millis(700),
+        );
+        assert!(speakers.is_empty(), "silent CSRC must not stay highlighted: {speakers:?}");
+
+        // Both Alice and Bob speak simultaneously with csrc-audio-level; louder speaker comes first.
+        let speakers = tracker.update(
+            &[
+                AudioSourceSample { source_id: 9000, contributing: false, audio_level: Some(20), timestamp_ms: 6000 },
+                AudioSourceSample { source_id: 201, contributing: true, audio_level: Some(40), timestamp_ms: 6000 },
+                AudioSourceSample { source_id: 202, contributing: true, audio_level: Some(18), timestamp_ms: 6000 },
+            ],
+            50,
+            &roster,
+            t0 + Duration::from_millis(1000),
+        );
+        assert_eq!(speakers, vec!["8:orgid:bob".to_owned(), "8:orgid:alice".to_owned()]);
+
+        // 1:1 call with SSRC only (no CSRCs) highlights the sole unmuted peer.
+        let mut direct_roster = crate::call_roster::Roster::new("8:orgid:self".into());
+        direct_roster.apply(&json!({
+            "type": "Full",
+            "participants": {
+                "8:orgid:self": {"details": {"displayName": "Self"}, "endpoints": {"e0": {"call": {}}}},
+                "8:orgid:peer": {"details": {"displayName": "Peer"}, "endpoints": {"e1": {"call": {}, "endpointState": {"state": {"isMuted": false}}}}}
+            }
+        }));
+        let mut direct_tracker = RemoteSpeakerTracker::default();
+        let speakers = direct_tracker.update(
+            &[AudioSourceSample { source_id: 7777, contributing: false, audio_level: Some(28), timestamp_ms: 1000 }],
+            35,
+            &direct_roster,
+            t0,
+        );
+        assert_eq!(speakers, vec!["8:orgid:peer".to_owned()]);
+    }
 
     #[cfg(feature = "libwebrtc-av")]
     #[test]

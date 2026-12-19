@@ -1432,6 +1432,19 @@ impl Engine {
         self.audio_source.clone()
     }
 
+    /// RTP synchronization (SSRC) and contributing (CSRC) audio sources seen
+    /// recently on all active audio receivers.
+    pub fn audio_sources(&self) -> Vec<libwebrtc::rtp_receiver::RtpSource> {
+        let mut sources = Vec::new();
+        for transceiver in self.peer.0.transceivers() {
+            let receiver = transceiver.receiver();
+            if matches!(receiver.track(), Some(MediaStreamTrack::Audio(_))) {
+                sources.extend(receiver.sources());
+            }
+        }
+        sources
+    }
+
     pub fn microphone_gate(&self) -> crate::pcm::MicrophoneGate {
         self.microphone_gate.clone()
     }

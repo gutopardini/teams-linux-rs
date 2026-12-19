@@ -30,6 +30,7 @@ pub struct Monitor {
     wayland_idle: Arc<Mutex<Option<WaylandIdle>>>,
     registered: bool,
     active: Option<bool>,
+    call_state: Option<presence::CallPresence>,
     last_sent: Option<Instant>,
     last_probe: Option<Instant>,
     in_flight: bool,
@@ -39,29 +40,60 @@ pub struct Monitor {
 impl Default for Monitor {
     fn default() -> Self {
         Self { endpoint: presence::automatic_endpoint_id(), stopped: Arc::new(AtomicBool::new(false)),
-            wayland_idle: Arc::default(), registered: false, active: None,
+            wayland_idle: Arc::default(), registered: false, active: None, call_state: None,
             last_sent: None, last_probe: None, in_flight: false, error: None, confirmation_pending: false }
     }
 }
 #[derive(Clone)]
-pub struct Report { pub registered: bool, pub active: bool, pub sent: bool }
+pub struct Report {
+    pub registered: bool,
+    pub active: bool,
+    pub call_state: Option<presence::CallPresence>,
+    pub sent: bool,
+}
 pub struct Probe {
     endpoint: String,
     stopped: Arc<AtomicBool>,
     wayland_idle: Arc<Mutex<Option<WaylandIdle>>>,
     registered: bool,
     active: Option<bool>,
+    previous_call_state: Option<presence::CallPresence>,
+    call_state: Option<presence::CallPresence>,
     heartbeat_due: bool,
     keep_online: bool,
 }
 impl Monitor {
-    pub fn begin(&mut self, now: Instant, keep_online: bool) -> Option<Probe> {
-        if self.stopped.load(Ordering::Relaxed) || self.in_flight || self.last_probe.is_some_and(|last| now.duration_since(last) < if self.error.is_some() { Duration::from_secs(60) } else { PROBE_INTERVAL }) { return None; }
+    pub fn begin(
+        &mut self,
+        now: Instant,
+        keep_online: bool,
+        call_state: Option<presence::CallPresence>,
+    ) -> Option<Probe> {
+        let call_changed = self.call_state != call_state;
+        if self.stopped.load(Ordering::Relaxed)
+            || self.in_flight
+            || (!call_changed
+                && self.last_probe.is_some_and(|last| {
+                    now.duration_since(last)
+                        < if self.error.is_some() { Duration::from_secs(60) } else { PROBE_INTERVAL }
+                }))
+        {
+            return None;
+        }
         self.in_flight = true;
         self.last_probe = Some(now);
-        Some(Probe { endpoint: self.endpoint.clone(), stopped: self.stopped.clone(),
-            wayland_idle: self.wayland_idle.clone(), registered: self.registered, active: self.active,
-            heartbeat_due: self.last_sent.is_none_or(|last| now.duration_since(last) >= HEARTBEAT_INTERVAL), keep_online })
+        Some(Probe {
+            endpoint: self.endpoint.clone(),
+            stopped: self.stopped.clone(),
+            wayland_idle: self.wayland_idle.clone(),
+            registered: self.registered,
+            active: self.active,
+            previous_call_state: self.call_state,
+            call_state,
+            heartbeat_due: call_changed
+                || self.last_sent.is_none_or(|last| now.duration_since(last) >= HEARTBEAT_INTERVAL),
+            keep_online,
+        })
     }
     pub fn force_next_probe(&mut self) {
         self.last_probe = None;
@@ -78,6 +110,7 @@ impl Monitor {
             Ok(report) => {
                 self.registered = report.registered;
                 self.active = Some(report.active);
+                self.call_state = report.call_state;
                 self.error = None;
                 if report.sent { self.last_sent = Some(now); self.confirmation_pending = true; }
                 report.sent
@@ -283,19 +316,30 @@ fn observed_activity(idle_ms: u64, locked: bool) -> bool {
 
 pub async fn probe(session: TeamsSession, request: Probe) -> Result<Report, String> {
     crate::background::run(move || {
-        let active = if request.keep_online {
+        let active = if request.keep_online || request.call_state.is_some() {
             true
         } else {
             machine_activity(&request.wayland_idle)?
         };
-        let sent = !request.registered || request.active != Some(active) || request.heartbeat_due;
+        let register = !request.registered
+            || request.active != Some(active)
+            || request.previous_call_state != request.call_state;
+        let sent = register || request.heartbeat_due;
         if request.stopped.load(Ordering::Relaxed) { return Err("Presença encerrada.".into()); }
-        if sent { presence::report_automatic_activity(session.clone(), &request.endpoint, !request.registered || request.active != Some(active), active)?; }
+        if sent {
+            presence::report_automatic_activity(
+                session.clone(),
+                &request.endpoint,
+                register,
+                active,
+                request.call_state,
+            )?;
+        }
         if request.stopped.load(Ordering::Relaxed) {
             let _ = presence::delete_automatic_endpoint(session, &request.endpoint);
             return Err("Presença encerrada.".into());
         }
-        Ok(Report { registered: true, active, sent })
+        Ok(Report { registered: true, active, call_state: request.call_state, sent })
     }).await
 }
 
@@ -319,19 +363,19 @@ mod tests {
     #[test]
     fn stopping_invalidates_a_pending_probe_and_prevents_new_ones() {
         let mut monitor = Monitor::default();
-        let probe = monitor.begin(Instant::now(), false).unwrap();
+        let probe = monitor.begin(Instant::now(), false, None).unwrap();
         let endpoint = monitor.stop();
         assert_eq!(endpoint, probe.endpoint);
         assert!(probe.stopped.load(Ordering::Relaxed));
-        assert!(monitor.begin(Instant::now() + Duration::from_secs(60), false).is_none());
+        assert!(monitor.begin(Instant::now() + Duration::from_secs(60), false, None).is_none());
     }
     #[test]
     fn monitor_bounds_inflight_and_refreshes_after_activity_changes() {
         let mut monitor = Monitor::default(); let now = Instant::now();
-        assert!(monitor.begin(now, false).is_some()); assert!(monitor.begin(now, false).is_none());
-        assert!(monitor.complete(Ok(Report { registered: true, active: true, sent: true }), now));
-        assert!(monitor.begin(now + Duration::from_secs(5), false).is_none());
-        let probe = monitor.begin(now + Duration::from_secs(10), false).unwrap();
+        assert!(monitor.begin(now, false, None).is_some()); assert!(monitor.begin(now, false, None).is_none());
+        assert!(monitor.complete(Ok(Report { registered: true, active: true, call_state: None, sent: true }), now));
+        assert!(monitor.begin(now + Duration::from_secs(5), false, None).is_none());
+        let probe = monitor.begin(now + Duration::from_secs(10), false, None).unwrap();
         assert!(probe.registered); assert!(!probe.heartbeat_due); assert_eq!(probe.active, Some(true));
         monitor.complete(Err("fixture".into()), now);
         assert!(!monitor.registered);
@@ -341,12 +385,23 @@ mod tests {
     fn keep_online_flag_and_force_next_probe_trigger_immediate_heartbeat() {
         let mut monitor = Monitor::default();
         let now = Instant::now();
-        assert!(monitor.begin(now, false).is_some());
-        assert!(monitor.complete(Ok(Report { registered: true, active: false, sent: true }), now));
-        assert!(monitor.begin(now + Duration::from_secs(2), true).is_none());
+        assert!(monitor.begin(now, false, None).is_some());
+        assert!(monitor.complete(Ok(Report { registered: true, active: false, call_state: None, sent: true }), now));
+        assert!(monitor.begin(now + Duration::from_secs(2), true, None).is_none());
         monitor.force_next_probe();
-        let probe = monitor.begin(now + Duration::from_secs(2), true).unwrap();
+        let probe = monitor.begin(now + Duration::from_secs(2), true, None).unwrap();
         assert!(probe.keep_online);
+        assert!(probe.heartbeat_due);
+    }
+    #[test]
+    fn call_state_change_bypasses_probe_interval() {
+        let mut monitor = Monitor::default();
+        let now = Instant::now();
+        assert!(monitor.begin(now, false, None).is_some());
+        assert!(monitor.complete(Ok(Report { registered: true, active: true, call_state: None, sent: true }), now));
+        assert!(monitor.begin(now + Duration::from_secs(2), false, None).is_none());
+        let probe = monitor.begin(now + Duration::from_secs(2), false, Some(presence::CallPresence::InAMeeting)).unwrap();
+        assert_eq!(probe.call_state, Some(presence::CallPresence::InAMeeting));
         assert!(probe.heartbeat_due);
     }
 }
