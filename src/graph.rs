@@ -2291,30 +2291,28 @@ pub fn send_channel_thread_reply_with_id(
     content: &str,
     document: Option<crate::message_body::Document>,
     client_id: &str,
+    importance: ost::api::MessageImportance,
 ) -> Result<(TeamsSession, GraphMessage), String> {
     let client = session.native_client()?;
-    let receipt = if let Some(document) = &document {
-        runtime()?.block_on(ost::api::thread_reply_rich_with_client_id(
+    let html = document
+        .as_ref()
+        .map(|doc| doc.to_html())
+        .unwrap_or_else(|| ost::api::build_message_html(content));
+    let receipt = runtime()?
+        .block_on(ost::api::thread_reply_with_importance(
             &client,
             channel_id,
             root_message_id,
-            &document.to_html(),
+            &html,
             client_id,
+            importance,
         ))
-    } else {
-        runtime()?.block_on(ost::api::thread_reply_with_client_id(
-            &client,
-            channel_id,
-            root_message_id,
-            content,
-            client_id,
-        ))
-    }
-    .map_err(native_error)?;
+        .map_err(native_error)?;
     let now = chrono::Local::now();
     Ok((
         session,
         GraphMessage {
+            importance,
             id: receipt.id.unwrap_or_else(|| format!("local:{client_id}")),
             client_message_id: Some(client_id.to_owned()),
             timestamp: now.with_timezone(&chrono::Utc).to_rfc3339(),
@@ -2336,50 +2334,33 @@ pub fn send_message_with_id(
     content: &str,
     client_id: &str,
 ) -> Result<(TeamsSession, GraphMessage), String> {
-    let client = session.native_client()?;
-    let receipt = runtime()?
-        .block_on(ost::api::send_message_with_client_id(
-            &client, chat_id, content, client_id,
-        ))
-        .map_err(native_error)?;
-    let now = chrono::Local::now();
-    Ok((
-        session,
-        GraphMessage {
-            id: receipt.id.unwrap_or_else(|| format!("local:{client_id}")),
-            client_message_id: Some(client_id.to_owned()),
-            timestamp: now.with_timezone(&chrono::Utc).to_rfc3339(),
-            date: now.format("%d/%m/%Y").to_string(),
-            author: "Você".into(),
-            time: now.format("%H:%M").to_string(),
-            body: content.to_owned(),
-            is_mine: true,
-            ..Default::default()
-        },
-    ))
+    send_composed_message_with_id(session, chat_id, content, None, client_id, Default::default())
 }
 
-pub fn send_rich_message_with_id(
+pub fn send_composed_message_with_id(
     session: TeamsSession,
     chat_id: &str,
     content: &str,
-    document: crate::message_body::Document,
+    document: Option<crate::message_body::Document>,
     client_id: &str,
+    importance: ost::api::MessageImportance,
 ) -> Result<(TeamsSession, GraphMessage), String> {
     let client = session.native_client()?;
-    let html = document.to_html();
-    let metadata=crate::mentions::outgoing_metadata(&document,chat_id);
-    let receipt_id=if metadata.is_some() {
-        let mut payload=ost::api::send_message_html_body(&html);
-        crate::mentions::with_metadata(&mut payload,metadata);
-        runtime()?.block_on(post_chat_payload(&client,chat_id,payload,client_id))?
+    let payload = if let Some(document) = &document {
+        let mut body = ost::api::send_message_html_body(&document.to_html());
+        crate::mentions::with_metadata(&mut body, crate::mentions::outgoing_metadata(document, chat_id));
+        body
     } else {
-        runtime()?.block_on(ost::api::send_rich_message_with_client_id(&client,chat_id,&html,client_id)).map_err(native_error)?.id
+        ost::api::send_message_body(content)
     };
+    let receipt_id = runtime()?.block_on(post_chat_payload(
+        &client, chat_id, payload, client_id, importance,
+    ))?;
     let now = chrono::Local::now();
     Ok((
         session,
         GraphMessage {
+            importance,
             id: receipt_id.unwrap_or_else(|| format!("local:{client_id}")),
             client_message_id: Some(client_id.to_owned()),
             timestamp: now.with_timezone(&chrono::Utc).to_rfc3339(),
@@ -2387,7 +2368,7 @@ pub fn send_rich_message_with_id(
             author: "Você".into(),
             time: now.format("%H:%M").to_string(),
             body: content.to_owned(),
-            rich: Some(std::sync::Arc::new(document)),
+            rich: document.map(std::sync::Arc::new),
             is_mine: true,
             ..Default::default()
         },
@@ -2471,6 +2452,7 @@ pub async fn upload_files_with_progress(
     verify_first: bool,
     caption: String,
     caption_html: Option<String>,
+    importance: ost::api::MessageImportance,
     progress: impl Fn(u64, u64) + Sync,
 ) -> Result<(TeamsSession, GraphMessage), String> {
     let client = session.native_client()?;
@@ -2494,6 +2476,7 @@ pub async fn upload_files_with_progress(
             caption_html: caption_html.as_deref(),
             recipients: &recipients,
             skip_sharing,
+            importance,
         },
     )
     .await
@@ -2536,6 +2519,7 @@ pub async fn upload_files_with_progress(
             time: now.format("%H:%M").to_string(),
             body: caption,
             is_mine: true,
+            importance,
             files: file_refs,
             ..Default::default()
         },
@@ -2572,6 +2556,7 @@ pub async fn upload_file_with_progress(
             caption_html: caption_html.as_deref(),
             recipients: &recipients,
             skip_sharing,
+            importance: Default::default(),
         },
     )
     .await
@@ -2614,18 +2599,41 @@ pub async fn upload_file_with_progress(
     ))
 }
 
-async fn post_chat_payload(client:&ost::api::client::TeamsClient,chat_id:&str,mut payload:Value,client_id:&str)->Result<Option<String>,String> {
-    payload["clientmessageid"]=serde_json::json!(client_id);
-    let url=format!("{}/v1/users/ME/conversations/{}/messages",client.chat_service_url(),chat_id);
-    let response=client.chat_post(&url,&payload).await.map_err(native_error)?;
-    let location=response.headers().get(reqwest::header::LOCATION).and_then(|value|value.to_str().ok()).map(str::to_owned);
-    let text=response.text().await.unwrap_or_default();
-    Ok(ost::api::sent_id_from_response(location.as_deref(),&text))
+async fn post_chat_payload(
+    client: &ost::api::client::TeamsClient,
+    chat_id: &str,
+    mut payload: Value,
+    client_id: &str,
+    importance: ost::api::MessageImportance,
+) -> Result<Option<String>, String> {
+    importance.apply_to_chat(&mut payload);
+    payload["clientmessageid"] = serde_json::json!(client_id);
+    let url = format!(
+        "{}/v1/users/ME/conversations/{}/messages",
+        client.chat_service_url(),
+        chat_id
+    );
+    let response = client.chat_post(&url, &payload).await.map_err(native_error)?;
+    let location = response
+        .headers()
+        .get(reqwest::header::LOCATION)
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_owned);
+    let text = response.text().await.unwrap_or_default();
+    Ok(ost::api::sent_id_from_response(location.as_deref(), &text))
 }
-async fn post_quote_with_client(client:&ost::api::client::TeamsClient,chat_id:&str,context:&crate::quoted_reply::Context,html:&str,client_id:&str,metadata:Option<Value>)->Result<Option<String>,String> {
-    let mut payload=context.body(html)?;
-    crate::mentions::with_metadata(&mut payload,metadata);
-    post_chat_payload(client,chat_id,payload,client_id).await
+async fn post_quote_with_client(
+    client: &ost::api::client::TeamsClient,
+    chat_id: &str,
+    context: &crate::quoted_reply::Context,
+    html: &str,
+    client_id: &str,
+    metadata: Option<Value>,
+    importance: ost::api::MessageImportance,
+) -> Result<Option<String>, String> {
+    let mut payload = context.body(html)?;
+    crate::mentions::with_metadata(&mut payload, metadata);
+    post_chat_payload(client, chat_id, payload, client_id, importance).await
 }
 
 pub fn send_reply_message_with_id(
@@ -2638,11 +2646,26 @@ pub fn send_reply_message_with_id(
     content: &str,
     document: Option<crate::message_body::Document>,
     client_id: &str,
+    importance: ost::api::MessageImportance,
 ) -> Result<(TeamsSession, GraphMessage), String> {
-    let context=context.ok_or("Não foi possível identificar o autor da citação. Reabra a conversa e tente novamente.")?;
-    let html=document.as_ref().map(|doc|doc.to_html()).unwrap_or_else(||ost::api::build_message_html(content));
-    let client=session.native_client()?;
-    let receipt=runtime()?.block_on(post_quote_with_client(&client,chat_id,context,&html,client_id,document.as_ref().and_then(|doc|crate::mentions::outgoing_metadata(doc,chat_id))))?;
+    let context = context
+        .ok_or("Não foi possível identificar o autor da citação. Reabra a conversa e tente novamente.")?;
+    let html = document
+        .as_ref()
+        .map(|doc| doc.to_html())
+        .unwrap_or_else(|| ost::api::build_message_html(content));
+    let client = session.native_client()?;
+    let receipt = runtime()?.block_on(post_quote_with_client(
+        &client,
+        chat_id,
+        context,
+        &html,
+        client_id,
+        document
+            .as_ref()
+            .and_then(|doc| crate::mentions::outgoing_metadata(doc, chat_id)),
+        importance,
+    ))?;
     let now = chrono::Local::now();
     let quoted_body = ost::api::reply_snippet(parent_body);
     Ok((
@@ -2660,6 +2683,7 @@ pub fn send_reply_message_with_id(
             reply_to: Some(parent_id.to_owned()),
             quoted_author: Some(parent_author.to_owned()),
             quoted_body: Some(quoted_body),
+            importance,
             quoted_context: Some(context.clone()),
             ..Default::default()
         },
@@ -2698,9 +2722,10 @@ pub fn edit_chat_message(
     content: &str,
     formatting: &crate::message_body::ComposerFormatting,
     context: Option<&crate::quoted_reply::Context>,
+    importance: ost::api::MessageImportance,
 ) -> Result<(TeamsSession, ()), String> {
     let client=session.native_client()?;
-    let body=crate::quoted_reply::edited_body(message_id,content,formatting,context)?;
+    let body = crate::quoted_reply::edited_body(message_id, content, formatting, context, importance)?;
     let url=ost::api::message_url(&client.chat_service_url(),chat_id,message_id);
     runtime()?.block_on(client.chat_put(&url,&body)).map_err(native_error)?;
     Ok((session,()))
@@ -3661,6 +3686,82 @@ mod tests {
     }
 
     #[test]
+    fn important_chat_payload_round_trips_to_another_recipient_and_standard_stays_unmarked() {
+        use ost::api::MessageImportance::{High, Normal};
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", server.server_addr());
+        let worker = std::thread::spawn(move || {
+            let mut page = Vec::new();
+            for (id, high) in [("10001", true), ("10002", false)] {
+                let mut request = server.recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
+                assert_eq!(request.method(), &tiny_http::Method::Post);
+                let mut body: Value = serde_json::from_reader(request.as_reader()).unwrap();
+                assert_eq!(body["clientmessageid"], id);
+                assert_eq!(body["content"], ost::api::build_message_html("Olá!"));
+                if high {
+                    assert_eq!(body["properties"]["importance"], "high");
+                } else {
+                    assert!(body.get("properties").is_none());
+                }
+                body["id"] = serde_json::json!(id);
+                body["from"] = serde_json::json!(
+                    "https://example.test/v1/users/ME/contacts/8:orgid:aaaaaaaa-1111-2222-3333-444444444444"
+                );
+                body["originalarrivaltime"] = serde_json::json!("2026-10-31T11:41:00Z");
+                page.push(body);
+                request.respond(tiny_http::Response::empty(201)).unwrap();
+            }
+            for (id, value) in [
+                ("10003", serde_json::json!(2)),
+                ("10004", serde_json::json!(3)),
+                ("10005", serde_json::json!("unknown")),
+            ] {
+                let mut message = page[0].clone();
+                message["id"] = serde_json::json!(id);
+                message["properties"]["importance"] = value;
+                page.push(message);
+            }
+            let request = server.recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
+            assert_eq!(request.method(), &tiny_http::Method::Get);
+            request
+                .respond(tiny_http::Response::from_string(
+                    serde_json::json!({"messages":page}).to_string(),
+                ))
+                .unwrap();
+        });
+        let mut config = ost::config::Config::default();
+        config.set_skype_token("skype-fixture".into(), Some(3600));
+        config.set_region_gtms(serde_json::json!({"chatService":base}));
+        let client = ost::api::client::TeamsClient::from_config(config);
+        let rt = runtime().unwrap();
+        for (id, importance) in [("10001", High), ("10002", Normal)] {
+            rt.block_on(post_chat_payload(
+                &client,
+                "test-chat",
+                ost::api::send_message_body("Olá!"),
+                id,
+                importance,
+            ))
+            .unwrap();
+        }
+        let page = rt
+            .block_on(ost::api::read_messages_data(&client, "test-chat", 50))
+            .unwrap();
+        worker.join().unwrap();
+        assert_eq!(page.len(), 5);
+        for item in page {
+            let message = message_from_native(item, "bbbbbbbb-1111-2222-3333-444444444444");
+            assert!(!message.is_mine);
+            let expected = match message.id.as_str() {
+                "10001" | "10003" => High,
+                "10004" => ost::api::MessageImportance::Urgent,
+                _ => Normal,
+            };
+            assert_eq!(message.importance, expected);
+        }
+    }
+
+    #[test]
     fn typed_quote_is_posted_with_native_metadata_and_survives_server_echo() {
         let server=tiny_http::Server::http("127.0.0.1:0").unwrap();
         let base=format!("http://{}",server.server_addr());
@@ -3684,7 +3785,7 @@ mod tests {
         });
         let mut config=ost::config::Config::default();config.set_skype_token("skype-fixture".into(),Some(3600));
         config.set_region_gtms(serde_json::json!({"chatService":base}));let client=ost::api::client::TeamsClient::from_config(config);
-        let receipt=runtime().unwrap().block_on(post_quote_with_client(&client,"test-chat",&context,"<p>Teste</p>","quote-client-key",None)).unwrap();
+        let receipt=runtime().unwrap().block_on(post_quote_with_client(&client,"test-chat",&context,"<p>Teste</p>","quote-client-key",None, Default::default())).unwrap();
         assert_eq!(receipt.as_deref(),Some("1793400000001"));
         let messages=runtime().unwrap().block_on(ost::api::read_messages_data(&client,"test-chat",50)).unwrap();
         let message=message_from_native(messages.into_iter().next().unwrap(),owner);
@@ -4509,6 +4610,7 @@ mod avatar_group_transport_tests {
             assert_eq!(request.url(),"/v1/users/ME/conversations/test-chat/messages");
             let payload:Value=serde_json::from_reader(request.as_reader()).unwrap();
             assert_eq!(payload["clientmessageid"],"mention-key");
+            assert_eq!(payload["properties"]["importance"], "high");
             let metadata:Value=serde_json::from_str(payload["properties"]["mentions"].as_str().unwrap()).unwrap();
             assert_eq!(metadata[0]["mri"],"8:orgid:11111111-1111-1111-1111-111111111111");
             assert!(payload["content"].as_str().unwrap().contains("itemid=\"0\""));
@@ -4521,7 +4623,7 @@ mod avatar_group_transport_tests {
         let formatting=crate::message_body::ComposerFormatting{mentions:vec![crate::mention_composer::Range{start:0,end:3,entry:crate::mention_composer::Entry{id:"11111111-1111-1111-1111-111111111111".into(),name:"Ana".into(),everyone:false}}],..Default::default()};
         let document=crate::message_body::Document::from_editor("Ana, olá",&formatting);
         let context=crate::quoted_reply::Context{message_id:"1793400000000".into(),sender:"8:orgid:22222222-2222-2222-2222-222222222222".into(),author:"Bruno".into(),timestamp_ms:Some(1793400000000),preview:"Original".into()};
-        runtime().unwrap().block_on(post_quote_with_client(&client,"test-chat",&context,&document.to_html(),"mention-key",crate::mentions::outgoing_metadata(&document,"test-chat"))).unwrap();
+        runtime().unwrap().block_on(post_quote_with_client(&client,"test-chat",&context,&document.to_html(),"mention-key",crate::mentions::outgoing_metadata(&document,"test-chat"),ost::api::MessageImportance::High)).unwrap();
         worker.join().unwrap();
     }
 

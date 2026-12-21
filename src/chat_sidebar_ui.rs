@@ -156,6 +156,16 @@ pub fn view(state: &TeamsApp, width: iced::Length) -> Element<'static, AppMessag
             .padding([8, 16]),
         );
     }
+    if state.new_conversation_open {
+        let badge = container(icon_tone(Icon::Chat, Tone::Secondary, 22.0))
+            .center_x(42).center_y(42).style(ui_surface(Tone::Card, false, 21.0));
+        conversations = conversations.push(
+            button(row![badge, text(tr("New message")).size(17)].spacing(14).align_y(Alignment::Center))
+                .padding([10, 20]).height(CHAT_ROW_HEIGHT).width(Fill)
+                .on_press(AppMessage::RecipientList(true))
+                .style(ui_button(Tone::Selected, Tone::SelectedHover, Tone::Text, 7.0)),
+        );
+    }
     let mut visible_count = 0;
     if state.chat_list_filter == ChatListFilter::Mentions {
         conversations = conversations.push(
@@ -256,7 +266,7 @@ pub fn view(state: &TeamsApp, width: iced::Length) -> Element<'static, AppMessag
             conversations = conversations.push(open_self_chat_row(state, fixed_width));
         }
     }
-    if visible_count == 0 && (!grouped || !state.chat_organization.chats_collapsed) {
+    if visible_count == 0 && !state.new_conversation_open && (!grouped || !state.chat_organization.chats_collapsed) {
         let status = match state.chat_list_filter {
             _ if !query.is_empty() => tr("No conversations found."),
             ChatListFilter::Drafts => tr("No chat drafts."),
@@ -366,7 +376,7 @@ fn chat_row_in(
     chat: &ChatSummary,
     sidebar_width: Option<f32>,
 ) -> Element<'static, AppMessage> {
-    let selected = state.selected_chat.as_deref() == Some(chat.id.as_str());
+    let selected = !state.new_conversation_open && state.selected_chat.as_deref() == Some(chat.id.as_str());
     let draft_preview = draft_preview(state, &chat.id);
     let latest_loaded_message = if state.chat_messages_loaded_for.as_deref() == Some(chat.id.as_str()) {
         state.messages.last()
@@ -619,7 +629,7 @@ pub(crate) fn demo_hover_directory(chat_id: &str) -> Option<HoverDirectory> {
     })
 }
 
-fn hover_directory(state: &TeamsApp, person_id: &str, chat_id: &str) -> Option<HoverDirectory> {
+pub(crate) fn hover_directory(state: &TeamsApp, person_id: &str, chat_id: &str) -> Option<HoverDirectory> {
     if let Some(person) = state
         .global_people_results
         .iter()
@@ -1115,9 +1125,8 @@ fn divider() -> Element<'static, AppMessage> {
     .into()
 }
 
-/// Estimate only sidebar row visibility, with a full row of overscan. Section
-/// chrome is part of the scroll content, so it must not shift avatar requests.
-pub fn avatar_window(state: &TeamsApp) -> Vec<&ChatSummary> {
+/// Estimate row positions including the section headers in the scroll area.
+fn sidebar_rows(state: &TeamsApp) -> Vec<(f32, &ChatSummary)> {
     let query = sidebar_query(state);
     let grouped = grouped(state);
     let indexed_chats = (grouped && !state.chat_organization.favorites_collapsed).then(|| chats_by_id(state));
@@ -1152,6 +1161,7 @@ pub fn avatar_window(state: &TeamsApp) -> Vec<&ChatSummary> {
         }
         y += 48.0;
     }
+    if state.new_conversation_open { y += CHAT_ROW_STRIDE; }
     if state.chat_list_filter != ChatListFilter::Mentions
         && (!grouped || !state.chat_organization.chats_collapsed)
     {
@@ -1163,6 +1173,25 @@ pub fn avatar_window(state: &TeamsApp) -> Vec<&ChatSummary> {
             y += CHAT_ROW_STRIDE;
         }
     }
+    rows
+}
+
+pub fn reveal_selected(state: &mut TeamsApp) -> Task<AppMessage> {
+    let Some((top, _)) = sidebar_rows(state).into_iter()
+        .find(|(_, chat)| Some(chat.id.as_str()) == state.selected_chat.as_deref())
+    else { return Task::none() };
+    let height = state.chat_list_height.max(CHAT_ROW_HEIGHT);
+    if top >= state.chat_list_offset && top + CHAT_ROW_HEIGHT <= state.chat_list_offset + height {
+        return Task::none();
+    }
+    state.chat_list_offset = (top - (height - CHAT_ROW_HEIGHT) / 2.0).max(0.0);
+    iced::widget::operation::scroll_to("chat-list", scrollable::AbsoluteOffset {
+        x: 0.0, y: state.chat_list_offset,
+    })
+}
+
+pub fn avatar_window(state: &TeamsApp) -> Vec<&ChatSummary> {
+    let rows = sidebar_rows(state);
     let start = (state.chat_list_offset - CHAT_ROW_STRIDE).max(0.0);
     let end = state.chat_list_offset + state.chat_list_height + CHAT_ROW_STRIDE;
     rows.into_iter()

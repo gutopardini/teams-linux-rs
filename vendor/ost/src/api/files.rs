@@ -904,6 +904,7 @@ pub struct VerifiedLocalFile<'a> {
 /// Optional parameters for chat/channel file uploads.
 #[derive(Clone, Debug, Default)]
 pub struct UploadOptions<'a> {
+    pub importance: super::MessageImportance,
     pub caption_html: Option<&'a str>,
     pub recipients: &'a [FileRecipient],
     pub skip_sharing: bool,
@@ -978,7 +979,7 @@ pub async fn upload_files_data_idem_verified_with_options(
             &report_total,
             client_message_id,
             verify_first,
-            options.caption_html,
+            options,
         )
         .await
     } else {
@@ -1358,7 +1359,7 @@ async fn upload_many_to_chat(
         cmid,
         verify_first,
         &format!("/me/chats/{}/messages", chat_id),
-        options.caption_html,
+        options,
     )
     .await?;
     Ok(uploaded
@@ -1379,7 +1380,7 @@ async fn upload_many_to_channel(
     report_total: &impl Fn(u64),
     cmid: &str,
     verify_first: bool,
-    caption_html: Option<&str>,
+    options: UploadOptions<'_>,
 ) -> Result<Vec<SharedFile>> {
     let fpath = format!("/teams/{}/channels/{}/filesFolder", team_id, channel_id);
     let resp = client.graph_get(&fpath).await?;
@@ -1437,7 +1438,7 @@ async fn upload_many_to_channel(
         cmid,
         verify_first,
         &format!("/teams/{}/channels/{}/messages", team_id, channel_id),
-        caption_html,
+        options,
     )
     .await?;
     Ok(uploaded
@@ -1545,7 +1546,7 @@ async fn post_files_message_idem(
     cmid: &str,
     verify_first: bool,
     graph_path: &str,
-    caption_html: Option<&str>,
+    options: UploadOptions<'_>,
 ) -> Result<()> {
     if verify_first {
         if let Ok(Some(_)) = crate::api::find_message_by_client_id(client, chat_id, cmid).await {
@@ -1553,7 +1554,8 @@ async fn post_files_message_idem(
         }
     }
     let svc = async {
-        let mut body = chat_service_files_body_for_with_options(uploaded, caption_html)?;
+        let mut body = chat_service_files_body_for_with_options(uploaded, options.caption_html)?;
+        options.importance.apply_to_chat(&mut body);
         body["clientmessageid"] = serde_json::json!(cmid);
         let url = format!(
             "{}/v1/users/ME/conversations/{}/messages",
@@ -1588,7 +1590,7 @@ async fn post_files_message_idem(
         FilePostNext::Landed => Ok(()),
         FilePostNext::Graph => {
             tracing::debug!("chat-service file post rejected, trying Graph: {}", msg);
-            post_reference_messages(client, graph_path, uploaded, caption_html)
+            post_reference_messages(client, graph_path, uploaded, options)
                 .await
                 .map_err(|g| g.context(format!("chat-service file post also failed: {}", msg)))
         }
@@ -1969,7 +1971,7 @@ async fn post_reference_messages(
     client: &TeamsClient,
     path: &str,
     uploaded: &[(DriveItem, String, FileShareGrant)],
-    caption_html: Option<&str>,
+    options: UploadOptions<'_>,
 ) -> Result<()> {
     let mut attachments = Vec::with_capacity(uploaded.len());
     let mut att_tags = String::new();
@@ -1981,14 +1983,17 @@ async fn post_reference_messages(
         ));
         attachments.push(attachment);
     }
-    let content = match caption_html.map(str::trim).filter(|html| !html.is_empty()) {
+    let content = match options.caption_html.map(str::trim).filter(|html| !html.is_empty()) {
         Some(html) => format!("{html}{att_tags}"),
         None => att_tags,
     };
-    let body = serde_json::json!({
+    let mut body = serde_json::json!({
         "body": { "contentType": "html", "content": content },
         "attachments": attachments,
     });
+    if options.importance == super::MessageImportance::High {
+        body["importance"] = serde_json::json!("high");
+    }
     client.graph_post(path, &body).await?;
     Ok(())
 }

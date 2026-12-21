@@ -400,15 +400,21 @@ struct State {
 }
 
 #[derive(Default)]
-struct Focus(bool);
+struct Focus {
+    any: bool,
+    recipient: bool,
+}
 impl Operation for Focus {
     fn focusable(
         &mut self,
-        _: Option<&iced::advanced::widget::Id>,
+        id: Option<&iced::advanced::widget::Id>,
         _: Rectangle,
         state: &mut dyn iced::advanced::widget::operation::Focusable,
     ) {
-        self.0 |= state.is_focused();
+        if state.is_focused() {
+            self.any = true;
+            self.recipient |= id == Some(&iced::advanced::widget::Id::new(crate::new_conversation::INPUT));
+        }
     }
     fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation)) {
         visit(self);
@@ -518,6 +524,22 @@ impl<R: iced::advanced::text::Renderer> Widget<AppMessage, Theme, R> for Observe
                 shell.capture_event();
                 return;
             }
+            if new_conversation_open
+                && let Event::Keyboard(iced::keyboard::Event::KeyPressed {
+                    key: iced::keyboard::Key::Named(key), modifiers, ..
+                }) = event
+                && modifiers.is_empty()
+                && matches!(key, iced::keyboard::key::Named::ArrowDown | iced::keyboard::key::Named::ArrowUp)
+            {
+                let mut focus = Focus::default();
+                self.inner.as_widget_mut().operate(&mut tree.children[0], layout, renderer, &mut focus);
+                if focus.recipient {
+                    let delta = if *key == iced::keyboard::key::Named::ArrowDown { 1 } else { -1 };
+                    shell.publish(AppMessage::NavigateRecipient(delta));
+                    shell.capture_event();
+                    return;
+                }
+            }
             // Ordinary typing, redraws and pointer moves are not shortcuts.
             // Only traverse the full tree for focus when a key could match.
             if shortcut_with_search(
@@ -533,7 +555,7 @@ impl<R: iced::advanced::text::Renderer> Widget<AppMessage, Theme, R> for Observe
                 let mut focus = Focus::default();
                 self.inner.as_widget_mut().operate(&mut tree.children[0], layout, renderer, &mut focus);
                 if let Some(message) = shortcut_with_search(event, settings_open, message_selected,
-                    message_menu_open, image_viewer_open, new_conversation_open, focus.0, message_search_open)
+                    message_menu_open, image_viewer_open, new_conversation_open, focus.any, message_search_open)
                 {
                     shell.publish(message);
                     shell.capture_event();
@@ -634,7 +656,7 @@ impl<R: iced::advanced::text::Renderer> Widget<AppMessage, Theme, R> for Observe
                         shell,
                         viewport,
                     );
-                    if !original_focus.0 {
+                    if !original_focus.any {
                         tree.children[0]
                             .state
                             .downcast_mut::<iced::widget::text_input::State<R::Paragraph>>()
@@ -654,7 +676,7 @@ impl<R: iced::advanced::text::Renderer> Widget<AppMessage, Theme, R> for Observe
         {
             let mut focus = Focus::default();
             self.inner.as_widget_mut().operate(&mut tree.children[0], layout, renderer, &mut focus);
-            if focus.0 {
+            if focus.any {
                 shell.publish(message);
                 shell.capture_event();
                 return;
@@ -669,7 +691,7 @@ impl<R: iced::advanced::text::Renderer> Widget<AppMessage, Theme, R> for Observe
                     renderer,
                     &mut focus,
                 );
-                if focus.0 {
+                if focus.any {
                     if let Some(message) = rich_composer_shortcut(event) {
                         shell.publish(message);
                         shell.capture_event();
@@ -728,7 +750,7 @@ impl<R: iced::advanced::text::Renderer> Widget<AppMessage, Theme, R> for Observe
                     renderer,
                     &mut focus,
                 );
-                if focus.0 {
+                if focus.any {
                     let input = tree.children[0]
                         .state
                         .downcast_ref::<iced::widget::text_input::State<R::Paragraph>>();
@@ -762,7 +784,7 @@ impl<R: iced::advanced::text::Renderer> Widget<AppMessage, Theme, R> for Observe
                     renderer,
                     &mut focus,
                 );
-                if focus.0 {
+                if focus.any {
                     let input = tree.children[0]
                         .state
                         .downcast_ref::<iced::widget::text_input::State<R::Paragraph>>();
@@ -801,7 +823,7 @@ impl<R: iced::advanced::text::Renderer> Widget<AppMessage, Theme, R> for Observe
                         renderer,
                         &mut focus,
                     );
-                    if focus.0 {
+                    if focus.any {
                         state.event = Some(event.clone());
                         let input = tree.children[0]
                             .state

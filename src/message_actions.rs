@@ -68,7 +68,7 @@ fn toolbar_bounds(anchor: Rectangle, size: Size, viewport: Rectangle, outgoing: 
         else { ((anchor.x + anchor.width) - size.width).max(anchor.x) };
     Rectangle {
         x: x.clamp(viewport.x + 4.0, ((viewport.x + viewport.width) - size.width - 4.0).max(viewport.x + 4.0)),
-        y: (anchor.y - size.height + 6.0)
+        y: (anchor.y - size.height)
             .clamp(viewport.y + 4.0, ((viewport.y + viewport.height) - size.height - 4.0).max(viewport.y + 4.0)),
         width: size.width,
         height: size.height,
@@ -89,9 +89,28 @@ fn profile_bounds(anchor: Rectangle, size: Size, viewport: Rectangle) -> Rectang
     ), size)
 }
 
-fn popup_bounds(toolbar: Rectangle, size: Size, viewport: Rectangle, prefer_above: bool) -> Rectangle {
+fn menu_side_x(toolbar: Rectangle, viewport: Rectangle) -> Option<f32> {
+    let right = toolbar.x + toolbar.width + 4.0;
+    let left = toolbar.x - crate::message_menu::WIDTH - 4.0;
+    if right + crate::message_menu::WIDTH <= viewport.x + viewport.width - 4.0 {
+        Some(right)
+    } else {
+        (left >= viewport.x + 4.0).then_some(left)
+    }
+}
+
+fn menu_height_limit(toolbar: Rectangle, viewport: Rectangle) -> f32 {
+    if menu_side_x(toolbar, viewport).is_some() {
+        return (viewport.height - 8.0).clamp(1.0, 370.0);
+    }
+    let above = toolbar.y - viewport.y;
+    let below = viewport.y + viewport.height - toolbar.y - toolbar.height;
+    (above.max(below) - 8.0).clamp(1.0, 370.0)
+}
+
+fn popup_bounds(toolbar: Rectangle, size: Size, viewport: Rectangle) -> Rectangle {
     let below = (toolbar.y + toolbar.height) + 4.0;
-    let y = if prefer_above && toolbar.y - size.height - 4.0 >= viewport.y + 4.0 {
+    let y = if toolbar.y - size.height - 4.0 >= viewport.y + 4.0 {
         toolbar.y - size.height - 4.0
     } else if below + size.height <= (viewport.y + viewport.height) - 4.0 {
         below
@@ -288,11 +307,22 @@ impl<R: renderer::Renderer> overlay::Overlay<AppMessage, Theme, R> for ActionsOv
             let popup_viewport = if self.reaction_picker {
                 Rectangle { x: 0.0, y: 64.0, width: bounds.width, height: (bounds.height - 72.0).max(1.0) }
             } else { viewport };
-            let popup_available = popup_viewport.size() - Size::new(8.0,8.0);
+            let max_height = if self.reaction_picker {
+                (popup_viewport.height - 8.0).clamp(1.0, 448.0)
+            } else {
+                // Keep both the action bar and a scrollable menu accessible on small windows.
+                menu_height_limit(toolbar_rect, popup_viewport)
+            };
+            let available = Size::new((popup_viewport.width - 8.0).max(1.0), max_height);
             let mut popup = popup.as_widget_mut().layout(
-                tree, renderer, &layout::Limits::new(Size::ZERO, Size::new(popup_available.width, popup_available.height.min(if self.reaction_picker { 448.0 } else { 380.0 }))),
+                tree, renderer, &layout::Limits::new(Size::ZERO, available),
             );
-            let rect = popup_bounds(toolbar_rect, popup.size(), popup_viewport, self.reaction_picker);
+            let mut rect = popup_bounds(toolbar_rect, popup.size(), popup_viewport);
+            if !self.reaction_picker && rect.intersects(&toolbar_rect)
+                && let Some(x) = menu_side_x(toolbar_rect, popup_viewport)
+            {
+                rect.x = x;
+            }
             popup.move_to_mut(Point::new(rect.x, rect.y));
             children.push(popup);
         }
@@ -325,6 +355,13 @@ impl<R: renderer::Renderer> overlay::Overlay<AppMessage, Theme, R> for ActionsOv
         if self.popup.is_some() {
             if matches!(event, Event::Keyboard(iced::keyboard::Event::KeyPressed { key: iced::keyboard::Key::Named(iced::keyboard::key::Named::Escape), .. })) {
                 shell.publish(AppMessage::CloseMessageMenu);
+                shell.capture_event();
+                return;
+            }
+            if !self.reaction_picker
+                && let Some(action) = crate::message_menu::shortcut(event)
+            {
+                shell.publish(AppMessage::MessageMenu(action));
                 shell.capture_event();
                 return;
             }
@@ -401,10 +438,10 @@ mod tests {
     fn expanded_reaction_picker_prefers_above_and_stays_inside_the_window() {
         let viewport=Rectangle {x:0.0,y:64.0,width:1440.0,height:848.0};
         let toolbar=Rectangle {x:1100.0,y:680.0,width:250.0,height:36.0};
-        let popup=popup_bounds(toolbar,Size::new(384.0,448.0),viewport,true);
+        let popup=popup_bounds(toolbar,Size::new(384.0,448.0),viewport);
         assert_eq!(popup.y,228.0);
         assert!(popup.y+popup.height < toolbar.y);
-        let compact=popup_bounds(toolbar,Size::new(384.0,448.0),Rectangle {width:880.0,height:508.0,..viewport},true);
+        let compact=popup_bounds(toolbar,Size::new(384.0,448.0),Rectangle {width:880.0,height:508.0,..viewport});
         assert!(compact.x>=4.0 && compact.x+compact.width<=876.0);
         assert!(compact.y>=68.0 && compact.y+compact.height<=568.0);
     }
@@ -617,7 +654,11 @@ mod tests {
     #[test]
     fn popup_click_does_not_fall_through_to_message_and_outside_click_closes() {
         let (mut widget, mut tree, node) = fixture(true);
-        let position = Point::new(210.0, 180.0);
+        let position = {
+            let mut layer = widget.overlay(&mut tree, Layout::new(&node), &(), &VIEWPORT, Vector::ZERO).unwrap();
+            let layout = layer.as_overlay_mut().layout(&(), VIEWPORT.size());
+            layout.children()[0].children()[1].bounds().center()
+        };
         update_overlay(&mut widget, &mut tree, &node, position,
             Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)));
         let (messages, captured) = update_overlay(&mut widget, &mut tree, &node, position,
@@ -628,6 +669,23 @@ mod tests {
             Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)));
         assert!(captured);
         assert!(matches!(messages.as_slice(), [AppMessage::CloseMessageMenu]));
+    }
+
+    #[test]
+    fn message_shortcuts_do_not_intercept_reaction_search() {
+        use iced::keyboard::{Event as KeyEvent, Key, Location, Modifiers, key::{Code, Physical}};
+        let (mut widget, mut tree, node) = fixture(true);
+        let key = Event::Keyboard(KeyEvent::KeyPressed {
+            key: Key::Character("q".into()), modified_key: Key::Character("q".into()),
+            physical_key: Physical::Code(Code::KeyQ), location: Location::Standard,
+            modifiers: Modifiers::empty(), text: Some("q".into()), repeat: false,
+        });
+        let (messages, captured) = update_overlay(&mut widget, &mut tree, &node, Point::ORIGIN, key.clone());
+        assert!(captured);
+        assert!(matches!(messages.as_slice(), [AppMessage::MessageMenu(crate::message_menu::Action::Reply)]));
+        widget.reaction_picker = true;
+        let (messages, captured) = update_overlay(&mut widget, &mut tree, &node, Point::ORIGIN, key);
+        assert!(!captured && messages.is_empty());
     }
 
     #[test]
@@ -654,7 +712,7 @@ mod tests {
         node.move_to_mut(Point::new(100.0, 900.0));
         let mut layer = widget.overlay(&mut tree, Layout::new(&node), &(), &VIEWPORT, Vector::new(0.0, -700.0)).unwrap();
         let layout = layer.as_overlay_mut().layout(&(), VIEWPORT.size());
-        assert_eq!(layout.children()[0].children()[0].bounds().y, 176.0);
+        assert_eq!(layout.children()[0].children()[0].bounds().y, 170.0);
         drop(layer);
         assert!(widget.overlay(&mut tree, Layout::new(&node), &(), &VIEWPORT, Vector::ZERO).is_none());
     }
@@ -681,6 +739,33 @@ mod tests {
     }
 
     #[test]
+    fn compact_history_can_show_the_full_menu_beside_the_toolbar() {
+        let viewport = Rectangle { x: 80.0, y: 144.0, width: 800.0, height: 350.0 };
+        for x in [90.0, 620.0] {
+            let toolbar = Rectangle::new(Point::new(x, 320.0), Size::new(241.0, 32.0));
+            let height = menu_height_limit(toolbar, viewport);
+            assert!(height >= 336.0);
+            let menu = Rectangle::new(
+                Point::new(menu_side_x(toolbar, viewport).unwrap(), 148.0),
+                Size::new(crate::message_menu::WIDTH, height),
+            );
+            assert!(menu.is_within(&viewport));
+            assert!(!menu.intersects(&toolbar));
+        }
+    }
+
+    #[test]
+    fn long_menu_scrolls_without_covering_the_action_bar() {
+        for y in [4.0, 145.0, 190.0, 260.0, 364.0] {
+            let toolbar = Rectangle::new(Point::new(200.0, y), Size::new(240.0, 32.0));
+            let size = Size::new(248.0, menu_height_limit(toolbar, VIEWPORT));
+            let popup = popup_bounds(toolbar, size, VIEWPORT);
+            assert!(popup.is_within(&VIEWPORT));
+            assert!(!popup.intersects(&toolbar));
+        }
+    }
+
+    #[test]
     fn floating_controls_stay_inside_viewport_and_popup_flips_above_bottom() {
         let viewport = Rectangle { x: 300.0, y: 80.0, width: 260.0, height: 400.0 };
         for anchor in [Rectangle::new(Point::new(305.0, 85.0), Size::new(40.0, 50.0)),
@@ -688,7 +773,7 @@ mod tests {
             for outgoing in [false, true] {
                 let toolbar = toolbar_bounds(anchor, Size::new(228.0, 36.0), viewport, outgoing);
                 assert!(toolbar.is_within(&viewport));
-                let popup = popup_bounds(toolbar, Size::new(240.0, 190.0), viewport, false);
+                let popup = popup_bounds(toolbar, Size::new(240.0, 190.0), viewport);
                 assert!(popup.is_within(&viewport));
                 if anchor.y > 400.0 { assert!(popup.y < toolbar.y); }
             }

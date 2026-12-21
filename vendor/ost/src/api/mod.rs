@@ -108,7 +108,7 @@ pub use chat::{
 pub use chat::{
     SentMessage, find_by_client_id, find_message_by_client_id, new_client_message_id,
     one_to_one_thread_body, one_to_one_thread_id, reply_message_with_client_id,
-    send_message_with_client_id, sent_id_from_response, thread_reply_rich_with_client_id,
+    send_message_with_client_id, sent_id_from_response, thread_reply_rich_with_client_id, thread_reply_with_importance,
     thread_reply_with_client_id,
 };
 // OstMac §84: server-side pinned chat messages.
