@@ -36,6 +36,8 @@ pub struct ChatSummary {
     pub active_call: Option<ost::api::ActiveCallInfo>,
     /// True when the latest conversation response included `threadProperties`.
     pub has_thread_properties: bool,
+    /// Ordered pinned message IDs from `threadProperties.pinnedItems` (newest pinned first).
+    pub pinned_message_ids: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -207,6 +209,7 @@ pub fn self_chat_summary(owner: &str, own_name: &str) -> ChatSummary {
         unread: Some(false),
         active_call: None,
         has_thread_properties: false,
+        pinned_message_ids: Vec::new(),
     }
 }
 
@@ -249,6 +252,9 @@ pub fn reconcile_chat_directory(
             if chat.unread.is_none() {
                 chat.unread = chats[index].unread;
             }
+            if !chat.has_thread_properties && chat.pinned_message_ids.is_empty() {
+                chat.pinned_message_ids = chats[index].pinned_message_ids.clone();
+            }
             chats[index] = chat;
         } else {
             if chat.muted.is_none() {
@@ -268,6 +274,11 @@ pub fn reconcile_chat_directory(
                     .iter()
                     .find(|prior| prior.id == chat.id)
                     .and_then(|prior| prior.unread);
+            }
+            if !chat.has_thread_properties && chat.pinned_message_ids.is_empty() {
+                if let Some(prior) = previous.iter().find(|prior| prior.id == chat.id) {
+                    chat.pinned_message_ids = prior.pinned_message_ids.clone();
+                }
             }
             indices.insert(chat.id.clone(), chats.len());
             chats.push(chat);
@@ -698,6 +709,7 @@ where
         unread: None,
         active_call: None,
         has_thread_properties: false,
+        pinned_message_ids: Vec::new(),
     })
 }
 
@@ -1003,6 +1015,7 @@ where
         unread: None,
         active_call: None,
         has_thread_properties: false,
+        pinned_message_ids: Vec::new(),
     })
 }
 
@@ -1867,6 +1880,7 @@ fn chat_summary(chat: ost::api::ChatInfo, owner: &str, own_name: &str) -> ChatSu
         unread: chat.unread,
         active_call: if self_chat { None } else { chat.active_call },
         has_thread_properties: chat.has_thread_properties,
+        pinned_message_ids: chat.pinned_items,
         id: chat.id,
         title: if self_chat {
             self_chat_title(own_name)
@@ -2291,30 +2305,28 @@ pub fn send_channel_thread_reply_with_id(
     content: &str,
     document: Option<crate::message_body::Document>,
     client_id: &str,
+    importance: ost::api::MessageImportance,
 ) -> Result<(TeamsSession, GraphMessage), String> {
     let client = session.native_client()?;
-    let receipt = if let Some(document) = &document {
-        runtime()?.block_on(ost::api::thread_reply_rich_with_client_id(
+    let html = document
+        .as_ref()
+        .map(|doc| doc.to_html())
+        .unwrap_or_else(|| ost::api::build_message_html(content));
+    let receipt = runtime()?
+        .block_on(ost::api::thread_reply_with_importance(
             &client,
             channel_id,
             root_message_id,
-            &document.to_html(),
+            &html,
             client_id,
+            importance,
         ))
-    } else {
-        runtime()?.block_on(ost::api::thread_reply_with_client_id(
-            &client,
-            channel_id,
-            root_message_id,
-            content,
-            client_id,
-        ))
-    }
-    .map_err(native_error)?;
+        .map_err(native_error)?;
     let now = chrono::Local::now();
     Ok((
         session,
         GraphMessage {
+            importance,
             id: receipt.id.unwrap_or_else(|| format!("local:{client_id}")),
             client_message_id: Some(client_id.to_owned()),
             timestamp: now.with_timezone(&chrono::Utc).to_rfc3339(),
@@ -2336,50 +2348,33 @@ pub fn send_message_with_id(
     content: &str,
     client_id: &str,
 ) -> Result<(TeamsSession, GraphMessage), String> {
-    let client = session.native_client()?;
-    let receipt = runtime()?
-        .block_on(ost::api::send_message_with_client_id(
-            &client, chat_id, content, client_id,
-        ))
-        .map_err(native_error)?;
-    let now = chrono::Local::now();
-    Ok((
-        session,
-        GraphMessage {
-            id: receipt.id.unwrap_or_else(|| format!("local:{client_id}")),
-            client_message_id: Some(client_id.to_owned()),
-            timestamp: now.with_timezone(&chrono::Utc).to_rfc3339(),
-            date: now.format("%d/%m/%Y").to_string(),
-            author: "Você".into(),
-            time: now.format("%H:%M").to_string(),
-            body: content.to_owned(),
-            is_mine: true,
-            ..Default::default()
-        },
-    ))
+    send_composed_message_with_id(session, chat_id, content, None, client_id, Default::default())
 }
 
-pub fn send_rich_message_with_id(
+pub fn send_composed_message_with_id(
     session: TeamsSession,
     chat_id: &str,
     content: &str,
-    document: crate::message_body::Document,
+    document: Option<crate::message_body::Document>,
     client_id: &str,
+    importance: ost::api::MessageImportance,
 ) -> Result<(TeamsSession, GraphMessage), String> {
     let client = session.native_client()?;
-    let html = document.to_html();
-    let metadata=crate::mentions::outgoing_metadata(&document,chat_id);
-    let receipt_id=if metadata.is_some() {
-        let mut payload=ost::api::send_message_html_body(&html);
-        crate::mentions::with_metadata(&mut payload,metadata);
-        runtime()?.block_on(post_chat_payload(&client,chat_id,payload,client_id))?
+    let payload = if let Some(document) = &document {
+        let mut body = ost::api::send_message_html_body(&document.to_html());
+        crate::mentions::with_metadata(&mut body, crate::mentions::outgoing_metadata(document, chat_id));
+        body
     } else {
-        runtime()?.block_on(ost::api::send_rich_message_with_client_id(&client,chat_id,&html,client_id)).map_err(native_error)?.id
+        ost::api::send_message_body(content)
     };
+    let receipt_id = runtime()?.block_on(post_chat_payload(
+        &client, chat_id, payload, client_id, importance,
+    ))?;
     let now = chrono::Local::now();
     Ok((
         session,
         GraphMessage {
+            importance,
             id: receipt_id.unwrap_or_else(|| format!("local:{client_id}")),
             client_message_id: Some(client_id.to_owned()),
             timestamp: now.with_timezone(&chrono::Utc).to_rfc3339(),
@@ -2387,7 +2382,7 @@ pub fn send_rich_message_with_id(
             author: "Você".into(),
             time: now.format("%H:%M").to_string(),
             body: content.to_owned(),
-            rich: Some(std::sync::Arc::new(document)),
+            rich: document.map(std::sync::Arc::new),
             is_mine: true,
             ..Default::default()
         },
@@ -2471,6 +2466,7 @@ pub async fn upload_files_with_progress(
     verify_first: bool,
     caption: String,
     caption_html: Option<String>,
+    importance: ost::api::MessageImportance,
     progress: impl Fn(u64, u64) + Sync,
 ) -> Result<(TeamsSession, GraphMessage), String> {
     let client = session.native_client()?;
@@ -2494,6 +2490,7 @@ pub async fn upload_files_with_progress(
             caption_html: caption_html.as_deref(),
             recipients: &recipients,
             skip_sharing,
+            importance,
         },
     )
     .await
@@ -2536,6 +2533,7 @@ pub async fn upload_files_with_progress(
             time: now.format("%H:%M").to_string(),
             body: caption,
             is_mine: true,
+            importance,
             files: file_refs,
             ..Default::default()
         },
@@ -2572,6 +2570,7 @@ pub async fn upload_file_with_progress(
             caption_html: caption_html.as_deref(),
             recipients: &recipients,
             skip_sharing,
+            importance: Default::default(),
         },
     )
     .await
@@ -2614,18 +2613,41 @@ pub async fn upload_file_with_progress(
     ))
 }
 
-async fn post_chat_payload(client:&ost::api::client::TeamsClient,chat_id:&str,mut payload:Value,client_id:&str)->Result<Option<String>,String> {
-    payload["clientmessageid"]=serde_json::json!(client_id);
-    let url=format!("{}/v1/users/ME/conversations/{}/messages",client.chat_service_url(),chat_id);
-    let response=client.chat_post(&url,&payload).await.map_err(native_error)?;
-    let location=response.headers().get(reqwest::header::LOCATION).and_then(|value|value.to_str().ok()).map(str::to_owned);
-    let text=response.text().await.unwrap_or_default();
-    Ok(ost::api::sent_id_from_response(location.as_deref(),&text))
+async fn post_chat_payload(
+    client: &ost::api::client::TeamsClient,
+    chat_id: &str,
+    mut payload: Value,
+    client_id: &str,
+    importance: ost::api::MessageImportance,
+) -> Result<Option<String>, String> {
+    importance.apply_to_chat(&mut payload);
+    payload["clientmessageid"] = serde_json::json!(client_id);
+    let url = format!(
+        "{}/v1/users/ME/conversations/{}/messages",
+        client.chat_service_url(),
+        chat_id
+    );
+    let response = client.chat_post(&url, &payload).await.map_err(native_error)?;
+    let location = response
+        .headers()
+        .get(reqwest::header::LOCATION)
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_owned);
+    let text = response.text().await.unwrap_or_default();
+    Ok(ost::api::sent_id_from_response(location.as_deref(), &text))
 }
-async fn post_quote_with_client(client:&ost::api::client::TeamsClient,chat_id:&str,context:&crate::quoted_reply::Context,html:&str,client_id:&str,metadata:Option<Value>)->Result<Option<String>,String> {
-    let mut payload=context.body(html)?;
-    crate::mentions::with_metadata(&mut payload,metadata);
-    post_chat_payload(client,chat_id,payload,client_id).await
+async fn post_quote_with_client(
+    client: &ost::api::client::TeamsClient,
+    chat_id: &str,
+    context: &crate::quoted_reply::Context,
+    html: &str,
+    client_id: &str,
+    metadata: Option<Value>,
+    importance: ost::api::MessageImportance,
+) -> Result<Option<String>, String> {
+    let mut payload = context.body(html)?;
+    crate::mentions::with_metadata(&mut payload, metadata);
+    post_chat_payload(client, chat_id, payload, client_id, importance).await
 }
 
 pub fn send_reply_message_with_id(
@@ -2638,11 +2660,26 @@ pub fn send_reply_message_with_id(
     content: &str,
     document: Option<crate::message_body::Document>,
     client_id: &str,
+    importance: ost::api::MessageImportance,
 ) -> Result<(TeamsSession, GraphMessage), String> {
-    let context=context.ok_or("Não foi possível identificar o autor da citação. Reabra a conversa e tente novamente.")?;
-    let html=document.as_ref().map(|doc|doc.to_html()).unwrap_or_else(||ost::api::build_message_html(content));
-    let client=session.native_client()?;
-    let receipt=runtime()?.block_on(post_quote_with_client(&client,chat_id,context,&html,client_id,document.as_ref().and_then(|doc|crate::mentions::outgoing_metadata(doc,chat_id))))?;
+    let context = context
+        .ok_or("Não foi possível identificar o autor da citação. Reabra a conversa e tente novamente.")?;
+    let html = document
+        .as_ref()
+        .map(|doc| doc.to_html())
+        .unwrap_or_else(|| ost::api::build_message_html(content));
+    let client = session.native_client()?;
+    let receipt = runtime()?.block_on(post_quote_with_client(
+        &client,
+        chat_id,
+        context,
+        &html,
+        client_id,
+        document
+            .as_ref()
+            .and_then(|doc| crate::mentions::outgoing_metadata(doc, chat_id)),
+        importance,
+    ))?;
     let now = chrono::Local::now();
     let quoted_body = ost::api::reply_snippet(parent_body);
     Ok((
@@ -2660,6 +2697,7 @@ pub fn send_reply_message_with_id(
             reply_to: Some(parent_id.to_owned()),
             quoted_author: Some(parent_author.to_owned()),
             quoted_body: Some(quoted_body),
+            importance,
             quoted_context: Some(context.clone()),
             ..Default::default()
         },
@@ -2698,12 +2736,107 @@ pub fn edit_chat_message(
     content: &str,
     formatting: &crate::message_body::ComposerFormatting,
     context: Option<&crate::quoted_reply::Context>,
+    importance: ost::api::MessageImportance,
 ) -> Result<(TeamsSession, ()), String> {
     let client=session.native_client()?;
-    let body=crate::quoted_reply::edited_body(message_id,content,formatting,context)?;
+    let body = crate::quoted_reply::edited_body(message_id, content, formatting, context, importance)?;
     let url=ost::api::message_url(&client.chat_service_url(),chat_id,message_id);
     runtime()?.block_on(client.chat_put(&url,&body)).map_err(native_error)?;
     Ok((session,()))
+}
+
+pub const MAX_PINNED_MESSAGES: usize = 10;
+
+/// Apply a pin or unpin transition matching Teams' `pinnedItems` ordering:
+/// newest pinned item goes to index 0, duplicates are collapsed, and the list
+/// is bounded to `MAX_PINNED_MESSAGES`.
+pub fn apply_pin_mutation(existing: &[String], message_id: &str, pinned: bool) -> Vec<String> {
+    let target = message_id.trim();
+    let mut next: Vec<String> = existing
+        .iter()
+        .map(|id| id.trim())
+        .filter(|id| !id.is_empty() && *id != target)
+        .map(str::to_owned)
+        .collect();
+    if pinned && !target.is_empty() {
+        next.insert(0, target.to_owned());
+        next.truncate(MAX_PINNED_MESSAGES);
+    }
+    next
+}
+
+pub fn load_pinned_messages(
+    session: TeamsSession,
+    chat_id: &str,
+    user_id: &str,
+    fallback_ids: &[String],
+    skip_ids: &[String],
+) -> Result<(TeamsSession, Vec<String>, Vec<GraphMessage>), String> {
+    let client = session.native_teams_client()?;
+    let (pinned_ids, fetched) = runtime()?.block_on(async {
+        let mut pinned_ids = match ost::api::read_thread_pinned_item_ids(&client, chat_id).await {
+            Ok(ids) => ids,
+            Err(_) => fallback_ids.to_vec(),
+        };
+        pinned_ids.truncate(MAX_PINNED_MESSAGES);
+        let missing: Vec<String> = pinned_ids
+            .iter()
+            .filter(|id| !skip_ids.iter().any(|loaded| loaded == *id))
+            .cloned()
+            .collect();
+        let responses = futures::future::join_all(
+            missing
+                .iter()
+                .map(|id| ost::api::read_message_with_client(&client, chat_id, id)),
+        )
+        .await;
+        let fetched: Vec<ost::api::MessageInfo> = responses
+            .into_iter()
+            .filter_map(|result| result.ok().flatten())
+            .collect();
+        Ok::<_, String>((pinned_ids, fetched))
+    })?;
+    let effective_user_id;
+    let owner_id = if !user_id.trim().is_empty() {
+        user_id
+    } else {
+        effective_user_id = session.account_hint().0;
+        effective_user_id.as_str()
+    };
+    let known_authors = fetched
+        .iter()
+        .filter_map(|message| {
+            let id = crate::avatars::person_id(&message.sender_mri)?;
+            crate::sender_names::known(&message.sender)?;
+            Some((id, message.sender.clone()))
+        })
+        .collect::<HashMap<_, _>>();
+    let messages = fetched
+        .into_iter()
+        .map(|message| message_from_native_with_authors(message, owner_id, &known_authors))
+        .filter(|message| !message.is_deleted)
+        .collect();
+    Ok((session, pinned_ids, messages))
+}
+
+pub fn set_chat_pinned_message(
+    session: TeamsSession,
+    chat_id: &str,
+    message_id: &str,
+    pinned: bool,
+) -> Result<(TeamsSession, Vec<String>), String> {
+    let client = session.native_client()?;
+    let updated = runtime()?.block_on(async {
+        let current = ost::api::read_thread_pinned_item_ids(&client, chat_id)
+            .await
+            .unwrap_or_default();
+        let updated = apply_pin_mutation(&current, message_id, pinned);
+        ost::api::set_pinned_items_with_client(&client, chat_id, &updated)
+            .await
+            .map_err(native_error)?;
+        Ok::<_, String>(updated)
+    })?;
+    Ok((session, updated))
 }
 
 pub fn delete_chat_message(
@@ -3077,7 +3210,7 @@ mod tests {
         let owner = "11111111-1111-1111-1111-111111111111";
         let info = |sender: Option<&str>| ost::api::ChatInfo {
             id: "chat".into(), name: "Chat".into(), peer_name_verified: false,
-            is_group: false, picture: None, is_meeting: false, active_call: None, has_thread_properties: false, muted: None,
+            is_group: false, picture: None, is_meeting: false, active_call: None, has_thread_properties: false, pinned_items: vec![], muted: None,
             hidden: None, unread: None, last_message_time: None,
             last_message_sender: Some("Identical display name".into()),
             last_message_sender_mri: sender.map(str::to_owned), last_message_preview: None,
@@ -3092,7 +3225,7 @@ mod tests {
         let owner = "11111111-1111-1111-1111-111111111111";
         let info = |sender: Option<&str>, group: bool| ost::api::ChatInfo {
             id: "chat".into(), name: "Chat".into(), peer_name_verified: false,
-            is_group: group, picture: None, is_meeting: false, active_call: None, has_thread_properties: false, muted: None,
+            is_group: group, picture: None, is_meeting: false, active_call: None, has_thread_properties: false, pinned_items: vec![], muted: None,
             hidden: None, unread: None, last_message_time: None,
             last_message_sender: Some("Nome Da Conta".into()),
             last_message_sender_mri: sender.map(str::to_owned),
@@ -3128,6 +3261,7 @@ mod tests {
             is_meeting: false,
             active_call: None,
             has_thread_properties: false,
+            pinned_items: vec![],
             muted: None,
             hidden: None,
             unread: None,
@@ -3524,6 +3658,7 @@ mod tests {
                 is_meeting: false,
                 active_call: None,
                 has_thread_properties: false,
+                pinned_items: vec![],
                 picture: None,
                 last_message_preview: Some("Minha anotação".into()),
                 last_message_sender: Some("Alex Silva".into()),
@@ -3661,6 +3796,82 @@ mod tests {
     }
 
     #[test]
+    fn important_chat_payload_round_trips_to_another_recipient_and_standard_stays_unmarked() {
+        use ost::api::MessageImportance::{High, Normal};
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", server.server_addr());
+        let worker = std::thread::spawn(move || {
+            let mut page = Vec::new();
+            for (id, high) in [("10001", true), ("10002", false)] {
+                let mut request = server.recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
+                assert_eq!(request.method(), &tiny_http::Method::Post);
+                let mut body: Value = serde_json::from_reader(request.as_reader()).unwrap();
+                assert_eq!(body["clientmessageid"], id);
+                assert_eq!(body["content"], ost::api::build_message_html("Olá!"));
+                if high {
+                    assert_eq!(body["properties"]["importance"], "high");
+                } else {
+                    assert!(body.get("properties").is_none());
+                }
+                body["id"] = serde_json::json!(id);
+                body["from"] = serde_json::json!(
+                    "https://example.test/v1/users/ME/contacts/8:orgid:aaaaaaaa-1111-2222-3333-444444444444"
+                );
+                body["originalarrivaltime"] = serde_json::json!("2026-10-31T11:41:00Z");
+                page.push(body);
+                request.respond(tiny_http::Response::empty(201)).unwrap();
+            }
+            for (id, value) in [
+                ("10003", serde_json::json!(2)),
+                ("10004", serde_json::json!(3)),
+                ("10005", serde_json::json!("unknown")),
+            ] {
+                let mut message = page[0].clone();
+                message["id"] = serde_json::json!(id);
+                message["properties"]["importance"] = value;
+                page.push(message);
+            }
+            let request = server.recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
+            assert_eq!(request.method(), &tiny_http::Method::Get);
+            request
+                .respond(tiny_http::Response::from_string(
+                    serde_json::json!({"messages":page}).to_string(),
+                ))
+                .unwrap();
+        });
+        let mut config = ost::config::Config::default();
+        config.set_skype_token("skype-fixture".into(), Some(3600));
+        config.set_region_gtms(serde_json::json!({"chatService":base}));
+        let client = ost::api::client::TeamsClient::from_config(config);
+        let rt = runtime().unwrap();
+        for (id, importance) in [("10001", High), ("10002", Normal)] {
+            rt.block_on(post_chat_payload(
+                &client,
+                "test-chat",
+                ost::api::send_message_body("Olá!"),
+                id,
+                importance,
+            ))
+            .unwrap();
+        }
+        let page = rt
+            .block_on(ost::api::read_messages_data(&client, "test-chat", 50))
+            .unwrap();
+        worker.join().unwrap();
+        assert_eq!(page.len(), 5);
+        for item in page {
+            let message = message_from_native(item, "bbbbbbbb-1111-2222-3333-444444444444");
+            assert!(!message.is_mine);
+            let expected = match message.id.as_str() {
+                "10001" | "10003" => High,
+                "10004" => ost::api::MessageImportance::Urgent,
+                _ => Normal,
+            };
+            assert_eq!(message.importance, expected);
+        }
+    }
+
+    #[test]
     fn typed_quote_is_posted_with_native_metadata_and_survives_server_echo() {
         let server=tiny_http::Server::http("127.0.0.1:0").unwrap();
         let base=format!("http://{}",server.server_addr());
@@ -3684,7 +3895,7 @@ mod tests {
         });
         let mut config=ost::config::Config::default();config.set_skype_token("skype-fixture".into(),Some(3600));
         config.set_region_gtms(serde_json::json!({"chatService":base}));let client=ost::api::client::TeamsClient::from_config(config);
-        let receipt=runtime().unwrap().block_on(post_quote_with_client(&client,"test-chat",&context,"<p>Teste</p>","quote-client-key",None)).unwrap();
+        let receipt=runtime().unwrap().block_on(post_quote_with_client(&client,"test-chat",&context,"<p>Teste</p>","quote-client-key",None, Default::default())).unwrap();
         assert_eq!(receipt.as_deref(),Some("1793400000001"));
         let messages=runtime().unwrap().block_on(ost::api::read_messages_data(&client,"test-chat",50)).unwrap();
         let message=message_from_native(messages.into_iter().next().unwrap(),owner);
@@ -4509,6 +4720,7 @@ mod avatar_group_transport_tests {
             assert_eq!(request.url(),"/v1/users/ME/conversations/test-chat/messages");
             let payload:Value=serde_json::from_reader(request.as_reader()).unwrap();
             assert_eq!(payload["clientmessageid"],"mention-key");
+            assert_eq!(payload["properties"]["importance"], "high");
             let metadata:Value=serde_json::from_str(payload["properties"]["mentions"].as_str().unwrap()).unwrap();
             assert_eq!(metadata[0]["mri"],"8:orgid:11111111-1111-1111-1111-111111111111");
             assert!(payload["content"].as_str().unwrap().contains("itemid=\"0\""));
@@ -4521,7 +4733,7 @@ mod avatar_group_transport_tests {
         let formatting=crate::message_body::ComposerFormatting{mentions:vec![crate::mention_composer::Range{start:0,end:3,entry:crate::mention_composer::Entry{id:"11111111-1111-1111-1111-111111111111".into(),name:"Ana".into(),everyone:false}}],..Default::default()};
         let document=crate::message_body::Document::from_editor("Ana, olá",&formatting);
         let context=crate::quoted_reply::Context{message_id:"1793400000000".into(),sender:"8:orgid:22222222-2222-2222-2222-222222222222".into(),author:"Bruno".into(),timestamp_ms:Some(1793400000000),preview:"Original".into()};
-        runtime().unwrap().block_on(post_quote_with_client(&client,"test-chat",&context,&document.to_html(),"mention-key",crate::mentions::outgoing_metadata(&document,"test-chat"))).unwrap();
+        runtime().unwrap().block_on(post_quote_with_client(&client,"test-chat",&context,&document.to_html(),"mention-key",crate::mentions::outgoing_metadata(&document,"test-chat"),ost::api::MessageImportance::High)).unwrap();
         worker.join().unwrap();
     }
 
@@ -4566,5 +4778,54 @@ mod avatar_group_transport_tests {
             native_error("HTTP 403 for https://example.test"),
             "Teams: HTTP 403 for https://example.test"
         );
+    }
+
+    #[test]
+    fn apply_pin_mutation_orders_newest_first_deduplicates_and_unpins() {
+        let mut ids = apply_pin_mutation(&[], "100", true);
+        assert_eq!(ids, ["100"]);
+        ids = apply_pin_mutation(&ids, "200", true);
+        assert_eq!(ids, ["200", "100"]);
+        ids = apply_pin_mutation(&ids, "100", true);
+        assert_eq!(ids, ["100", "200"]);
+        ids = apply_pin_mutation(&ids, "100", false);
+        assert_eq!(ids, ["200"]);
+        ids = apply_pin_mutation(&ids, "200", false);
+        assert!(ids.is_empty());
+
+        let many: Vec<String> = (1..=15).map(|n| n.to_string()).collect();
+        let capped = apply_pin_mutation(&many, "999", true);
+        assert_eq!(capped.len(), MAX_PINNED_MESSAGES);
+        assert_eq!(capped[0], "999");
+    }
+
+    #[test]
+    fn reconcile_chat_directory_preserves_pins_only_when_thread_properties_absent() {
+        let previous = vec![ChatSummary {
+            id: "19:room@thread.v2".into(),
+            title: "Room".into(),
+            has_thread_properties: true,
+            pinned_message_ids: vec!["1727000000100".into()],
+            ..Default::default()
+        }];
+        let partial = vec![ChatSummary {
+            id: "19:room@thread.v2".into(),
+            title: "Room".into(),
+            has_thread_properties: false,
+            pinned_message_ids: vec![],
+            ..Default::default()
+        }];
+        let kept = reconcile_chat_directory(&previous, partial, None);
+        assert_eq!(kept[0].pinned_message_ids, ["1727000000100"]);
+
+        let cleared = vec![ChatSummary {
+            id: "19:room@thread.v2".into(),
+            title: "Room".into(),
+            has_thread_properties: true,
+            pinned_message_ids: vec![],
+            ..Default::default()
+        }];
+        let updated = reconcile_chat_directory(&previous, cleared, None);
+        assert!(updated[0].pinned_message_ids.is_empty());
     }
 }

@@ -4,7 +4,7 @@ use crate::*;
 use iced::widget::column;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Menu { FontSize, TextColor, Highlight, Table, More }
+pub enum Menu { FontSize, TextColor, Highlight, Table, More, Actions, Delivery }
 
 pub fn open_link(state: &mut TeamsApp) -> Task<AppMessage> {
     if !state.formatting_open || !(state.drafts_loaded || state.demo_mode) { return Task::none(); }

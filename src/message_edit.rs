@@ -50,7 +50,7 @@ pub fn view(state: &TeamsApp) -> Element<'_, AppMessage> {
         )
     };
     let format = hint(
-        button(icon_tone(Icon::Format, Tone::Secondary, 21.0))
+        button(icon_tone(Icon::ComposeFormat, Tone::Secondary, 21.0))
             .padding(7)
             .on_press_maybe((!saving).then_some(AppMessage::ToggleEditFormatting))
             .style(ui_button(Tone::Transparent, Tone::Hover, Tone::Text, 4.0)),
@@ -78,6 +78,13 @@ pub fn view(state: &TeamsApp) -> Element<'_, AppMessage> {
         tr("Confirm edit (Enter)"),
     );
     let mut content = column![].spacing(4);
+    if state.editing_importance == ost::api::MessageImportance::High {
+        content = content.push(delivery::banner());
+    }
+    let mut actions = row![space::horizontal(), format];
+    if !saving && state.editing_importance != ost::api::MessageImportance::Urgent {
+        actions = actions.push(delivery::more(state));
+    }
     if saving {
         content = content.push(
             text(tr("Saving edit…"))
@@ -114,7 +121,7 @@ pub fn view(state: &TeamsApp) -> Element<'_, AppMessage> {
     }
     let panel = container(
         content.push(editor).push(
-            row![space::horizontal(), format, cancel, confirm]
+            actions.push(cancel).push(confirm)
                 .spacing(4)
                 .align_y(Alignment::Center),
         ),

@@ -423,6 +423,7 @@ pub fn edited_body(
     text: &str,
     formatting: &crate::message_body::ComposerFormatting,
     context: Option<&Context>,
+    importance: ost::api::MessageImportance,
 ) -> Result<Value, String> {
     let html = Document::from_editor(text, formatting).to_html();
     let mut body = if let Some(context) = context {
@@ -431,6 +432,12 @@ pub fn edited_body(
         ost::api::send_message_html_body(&html)
     };
     body["skypeeditedid"] = json!(id);
+    if importance == ost::api::MessageImportance::Normal {
+        // Updates must explicitly clear a previous importance flag.
+        body["properties"]["importance"] = json!("");
+    } else {
+        importance.apply_to_chat(&mut body);
+    }
     Ok(body)
 }
 
@@ -550,7 +557,11 @@ mod tests {
                 .trim(),
             "Teste"
         );
-        let edited = edited_body("reply", "Changed", &Default::default(), Some(&parsed)).unwrap();
+        let edited = edited_body("reply", "Changed", &Default::default(), Some(&parsed), ost::api::MessageImportance::High).unwrap();
+        assert_eq!(edited["properties"]["importance"], "high");
+        let cleared = edited_body("reply", "Changed", &Default::default(), Some(&parsed), Default::default()).unwrap();
+        assert_eq!(cleared["properties"]["importance"], "");
+        assert_eq!(edited["content"], cleared["content"]);
         assert_eq!(edited["skypeeditedid"], "reply");
         assert!(edited["content"].as_str().unwrap().contains(TYPE));
     }
