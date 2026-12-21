@@ -421,10 +421,10 @@ mod tests {
     fn preview_text_collapses_whitespace_and_falls_back_to_attachments() {
         let text_msg = GraphMessage {
             id: "1".into(),
-            body: "Oi,\n\nGlenda   e\tAndre!".into(),
+            body: "Hello,\n\nAna   and\tBruno!".into(),
             ..Default::default()
         };
-        assert_eq!(preview_text(&text_msg), "Oi, Glenda e Andre!");
+        assert_eq!(preview_text(&text_msg), "Hello, Ana and Bruno!");
 
         let file_msg = GraphMessage {
             id: "2".into(),
@@ -541,8 +541,8 @@ mod tests {
             vec![
                 GraphMessage {
                     id: "older-pin".into(),
-                    author: "Pedro Rago Da Silva".into(),
-                    body: "Canal oficial de alertas".into(),
+                    author: "Bruno Lima".into(),
+                    body: "Sprint summary for Project Aurora".into(),
                     timestamp: "2026-10-23T15:00:00Z".into(),
                     ..Default::default()
                 },
@@ -556,8 +556,8 @@ mod tests {
         let resolved = resolve_pinned_messages(&state, "chat-projeto");
         assert_eq!(resolved.len(), 1);
         assert_eq!(resolved[0].id, "older-pin");
-        assert_eq!(resolved[0].author, "Pedro Rago Da Silva");
-        assert_eq!(resolved[0].preview, "Canal oficial de alertas");
+        assert_eq!(resolved[0].author, "Bruno Lima");
+        assert_eq!(resolved[0].preview, "Sprint summary for Project Aurora");
         assert!(resolved[0].loaded);
     }
 

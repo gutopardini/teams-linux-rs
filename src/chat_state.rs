@@ -2287,7 +2287,7 @@ mod tests {
             "resource": {
                 "id": "19:alerts@thread.v2",
                 "threadProperties": {
-                    "topic": "[ Motor ] Alertas e Monitoramento"
+                    "topic": "Projeto Aurora"
                 }
             }
         });
