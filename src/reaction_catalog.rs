@@ -87,6 +87,11 @@ pub fn tone_index(tone: preferences::SkinTone) -> usize {
     use preferences::SkinTone::*;
     match tone { Default => 0, Light => 1, MediumLight => 2, Medium => 3, MediumDark => 4, Dark => 5 }
 }
+pub fn apply_skin_tone(token: &str, tone: preferences::SkinTone) -> String {
+    let Some(key) = crate::reactions::key(token) else { return token.to_owned(); };
+    let Some((entry, _)) = resolve_key(key) else { return token.to_owned(); };
+    if entry.diverse { self::token(entry, tone_index(tone)) } else { token.to_owned() }
+}
 pub fn visible(category: emoji::Category, query: &str, recent: &[String]) -> Vec<&'static Entry> {
     let data = catalog();
     let search = normalize(query);
@@ -194,5 +199,15 @@ mod tests {
         remember(&mut recent, "invented-reaction");
         assert_eq!(recent, ["👍", "1f44a_oncomingfist-tone1"]);
         assert_eq!(visible(emoji::Category::Recent, "", &recent)[0].id, "yes");
+    }
+    #[test]
+    fn apply_skin_tone_updates_diverse_quick_reactions_and_preserves_non_diverse() {
+        assert_eq!(apply_skin_tone("👍", preferences::SkinTone::Default), "👍");
+        assert_eq!(apply_skin_tone("👍", preferences::SkinTone::Light), "like-tone1");
+        assert_eq!(apply_skin_tone("like-tone4", preferences::SkinTone::Light), "like-tone1");
+        assert_eq!(apply_skin_tone("like-tone1", preferences::SkinTone::Default), "👍");
+        assert_eq!(apply_skin_tone("clappinghands", preferences::SkinTone::Medium), "clappinghands-tone3");
+        assert_eq!(apply_skin_tone("❤️", preferences::SkinTone::Light), "❤️");
+        assert_eq!(apply_skin_tone("😮", preferences::SkinTone::Dark), "😮");
     }
 }

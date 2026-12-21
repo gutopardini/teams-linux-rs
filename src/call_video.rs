@@ -53,6 +53,8 @@ struct State {
     network_enabled: AtomicBool,
     received_at: Mutex<Option<Instant>>,
     screen_received_at: Mutex<Option<Instant>>,
+    #[cfg(feature = "libwebrtc-av")]
+    screen_frame_count: AtomicU64,
     device: Mutex<Option<CameraDevice>>,
     blur: crate::background_blur::BlurControl,
     #[cfg(test)]
@@ -257,6 +259,11 @@ impl Control {
     pub(crate) fn publish_screen_frame(&self, frame: iced::widget::image::Handle) {
         *self.0.screen_frame.lock().unwrap_or_else(|e| e.into_inner()) = Some(frame);
         *self.0.screen_received_at.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
+        self.0.screen_frame_count.fetch_add(1, Ordering::Relaxed);
+    }
+    #[cfg(feature = "libwebrtc-av")]
+    pub(crate) fn screen_frame_count(&self) -> u64 {
+        self.0.screen_frame_count.load(Ordering::Relaxed)
     }
     pub fn receiving(&self) -> bool {
         let legacy = self.0

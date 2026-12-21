@@ -245,10 +245,14 @@ pub enum CallPresence {
 }
 
 impl CallPresence {
+    /// Allowed `(availability, activity)` pairs enforced by Teams UPS
+    /// `PUT /v1/me/endpoints/` (from official `presence-service`):
+    /// `Available/Available`, `Busy/InACall`, `Busy/InAConferenceCall`,
+    /// `DoNotDisturb/Presenting`, `Away/Away`.
     fn api_values(self) -> (&'static str, &'static str) {
         match self {
             Self::InACall => ("Busy", "InACall"),
-            Self::InAMeeting => ("Busy", "InAMeeting"),
+            Self::InAMeeting => ("Busy", "InAConferenceCall"),
             Self::Presenting => ("DoNotDisturb", "Presenting"),
         }
     }
@@ -1646,7 +1650,7 @@ mod automatic_activity_tests {
         let root = format!("http://{}", server.server_addr());
         let worker = std::thread::spawn(move || {
             for expected in [
-                ("PUT", "/v1/me/endpoints/", json!({"id":"ep-call","availability":"Busy","activity":"InAMeeting","deviceType":"Desktop","activityReporting":"Direct"})),
+                ("PUT", "/v1/me/endpoints/", json!({"id":"ep-call","availability":"Busy","activity":"InAConferenceCall","deviceType":"Desktop","activityReporting":"Direct"})),
                 ("POST", "/v1/me/reportmyactivity/", json!({"endpointId":"ep-call","isActive":true})),
                 ("PUT", "/v1/me/endpoints/", json!({"id":"ep-call","availability":"DoNotDisturb","activity":"Presenting","deviceType":"Desktop","activityReporting":"Direct"})),
                 ("POST", "/v1/me/reportmyactivity/", json!({"endpointId":"ep-call","isActive":true})),

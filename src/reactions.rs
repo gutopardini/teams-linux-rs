@@ -17,15 +17,14 @@ pub fn key(token: &str) -> Option<&str> {
         .or_else(|| crate::reaction_catalog::resolve_key(token).map(|_| token))
 }
 pub fn token_for_key(key: &str) -> Option<String> {
-    let base = key
-        .rsplit_once("-tone")
-        .filter(|(_, tone)| tone.len() == 1 && tone.as_bytes()[0].is_ascii_digit())
-        .map(|(base, _)| base)
-        .unwrap_or(key);
-    if let Some((emoji, _)) = SUPPORTED.iter().find(|(_, known)| known.eq_ignore_ascii_case(base)) {
+    if let Some((emoji, _)) = SUPPORTED.iter().find(|(_, known)| known.eq_ignore_ascii_case(key)) {
         return Some((*emoji).into());
     }
-    crate::reaction_catalog::resolve_key(key).map(|_| key.into())
+    if crate::reaction_catalog::resolve_key(key).is_some() {
+        return Some(key.into());
+    }
+    let lower = key.to_ascii_lowercase();
+    crate::reaction_catalog::resolve_key(&lower).map(|_| lower)
 }
 
 /// Project observed native/Graph reaction properties without losing extended
@@ -238,7 +237,8 @@ mod tests {
         let kept = from_properties(&json!({"reactions":[],"emotions":properties["emotions"],"emotionsSummary":properties["emotionsSummary"]}));
         assert_eq!(kept, reactions);
         assert_eq!(token_for_key("LIKE").as_deref(), Some("👍"));
-        assert_eq!(token_for_key("like-tone2").as_deref(), Some("👍"));
+        assert_eq!(token_for_key("like-tone2").as_deref(), Some("like-tone2"));
+        assert_eq!(token_for_key("LIKE-tone1").as_deref(), Some("like-tone1"));
     }
 
     #[test]
