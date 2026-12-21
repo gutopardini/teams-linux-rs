@@ -3951,14 +3951,14 @@ mod signaling_feedback_tests {
         assert_eq!(gallery_grid(6, 1280.0, 720.0), (3, 2));
         assert_eq!(gallery_grid(9, 1280.0, 720.0), (3, 3));
 
-        let mut andre = face("Ana Paula", false, false, Some(false));
-        andre.video_on = true;
+        let mut ana = face("Ana Paula", false, false, Some(false));
+        ana.video_on = true;
         let mut bruno = face("Bruno Lima", false, false, Some(false));
         bruno.video_on = true;
         let roster = vec![
             face("Alex Silva", true, false, Some(true)),
             face("Camila Rocha", false, false, Some(false)),
-            andre.clone(),
+            ana.clone(),
             bruno.clone(),
             face("Diego Costa", false, false, Some(true)),
             face("Rafael Nunes", false, false, Some(true)),
@@ -3966,9 +3966,9 @@ mod signaling_feedback_tests {
 
         let mut join = Prejoin::new(9, "Daily".into(), String::new());
         let frame_a = iced::widget::image::Handle::from_rgba(2, 2, vec![1; 16]);
-        let frame_g = iced::widget::image::Handle::from_rgba(2, 2, vec![2; 16]);
-        join.remote_frames.insert(andre.participant_id.clone(), frame_a.clone());
-        join.remote_frames.insert(bruno.participant_id.clone(), frame_g.clone());
+        let frame_b = iced::widget::image::Handle::from_rgba(2, 2, vec![2; 16]);
+        join.remote_frames.insert(ana.participant_id.clone(), frame_a.clone());
+        join.remote_frames.insert(bruno.participant_id.clone(), frame_b.clone());
 
         let snapshot = crate::native_call::Snapshot {
             phase: crate::native_call::Phase::Connected,
@@ -3978,10 +3978,10 @@ mod signaling_feedback_tests {
         };
 
         let cam_a = participant_camera(&join, &snapshot, &snapshot.roster[2], 2).expect("Ana camera");
-        let cam_g = participant_camera(&join, &snapshot, &snapshot.roster[3], 3).expect("Bruno camera");
-        assert_ne!(cam_a.0, cam_g.0, "each remote camera must own a distinct GPU stream id");
+        let cam_b = participant_camera(&join, &snapshot, &snapshot.roster[3], 3).expect("Bruno camera");
+        assert_ne!(cam_a.0, cam_b.0, "each remote camera must own a distinct GPU stream id");
         assert_eq!(cam_a.1.id(), frame_a.id());
-        assert_eq!(cam_g.1.id(), frame_g.id());
+        assert_eq!(cam_b.1.id(), frame_b.id());
         assert!(participant_camera(&join, &snapshot, &snapshot.roster[1], 1).is_none());
 
         let mut state = TeamsApp::from_client_id(String::new());

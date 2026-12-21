@@ -541,7 +541,7 @@ mod tests {
             vec![
                 GraphMessage {
                     id: "older-pin".into(),
-                    author: "Alex Silva".into(),
+                    author: "Bruno Lima".into(),
                     body: "Sprint summary for Project Aurora".into(),
                     timestamp: "2026-10-23T15:00:00Z".into(),
                     ..Default::default()
@@ -556,7 +556,7 @@ mod tests {
         let resolved = resolve_pinned_messages(&state, "chat-projeto");
         assert_eq!(resolved.len(), 1);
         assert_eq!(resolved[0].id, "older-pin");
-        assert_eq!(resolved[0].author, "Alex Silva");
+        assert_eq!(resolved[0].author, "Bruno Lima");
         assert_eq!(resolved[0].preview, "Sprint summary for Project Aurora");
         assert!(resolved[0].loaded);
     }
