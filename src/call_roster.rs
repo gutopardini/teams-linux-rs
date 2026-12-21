@@ -1185,20 +1185,20 @@ mod tests {
                         {"type": "video", "sourceId": 100, "direction": "sendrecv"}
                     ]}}}
                 },
-                "8:orgid:andre": {
-                    "details": {"displayName": "Andre Henrique"},
+                "8:orgid:alice": {
+                    "details": {"displayName": "Alice Souza"},
                     "endpoints": {"e1": {"call": {"mediaStreams": [
                         {"type": "video", "sourceId": 201, "direction": "sendonly"}
                     ]}}}
                 },
-                "8:orgid:glenda": {
-                    "details": {"displayName": "Glenda Elache"},
+                "8:orgid:bruno": {
+                    "details": {"displayName": "Bruno Lima"},
                     "endpoints": {"e2": {"call": {"mediaStreams": [
                         {"type": "video", "sourceId": 302, "direction": "sendrecv"}
                     ]}}}
                 },
-                "8:orgid:tiago": {
-                    "details": {"displayName": "Tiago"},
+                "8:orgid:clara": {
+                    "details": {"displayName": "Clara Mendes"},
                     "endpoints": {"e3": {"call": {"mediaStreams": [
                         {"type": "video", "sourceId": 403, "direction": "recvonly"}
                     ]}}}
@@ -1216,8 +1216,8 @@ mod tests {
         assert_eq!(
             sources,
             vec![
-                ("8:orgid:andre".to_owned(), 201),
-                ("8:orgid:glenda".to_owned(), 302),
+                ("8:orgid:alice".to_owned(), 201),
+                ("8:orgid:bruno".to_owned(), 302),
             ]
         );
     }

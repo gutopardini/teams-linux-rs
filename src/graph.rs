@@ -3266,16 +3266,16 @@ mod tests {
             hidden: None,
             unread: None,
             last_message_time: None,
-            last_message_sender: Some("Nelson".into()),
+            last_message_sender: Some("Rafael".into()),
             last_message_sender_mri: Some(format!("8:orgid:{owner}")),
             last_message_preview: Some("Added to the chat".into()),
         };
-        let preview = chat_summary(info, owner, "Nelson").preview;
+        let preview = chat_summary(info, owner, "Rafael").preview;
         assert!(!preview.starts_with("Você:"));
-        assert!(!preview.starts_with("Nelson:"));
+        assert!(!preview.starts_with("Rafael:"));
         assert!(is_system_activity_preview(&preview));
-        assert!(is_system_activity_preview("17969336628728:orgid:06dc8966-0..."));
-        assert!(!is_system_activity_preview("Nelson: tudo certo"));
+        assert!(is_system_activity_preview("17969336628728:orgid:11111111-0..."));
+        assert!(!is_system_activity_preview("Rafael: tudo certo"));
     }
 
     #[test]
@@ -3534,7 +3534,7 @@ mod tests {
         let initiator = "aaaaaaaa-1111-2222-3333-444444444444";
         let target = "bbbbbbbb-1111-2222-3333-444444444444";
         let authors = HashMap::from([
-            (initiator.to_owned(), "Luis Augusto".to_owned()),
+            (initiator.to_owned(), "Alex Silva".to_owned()),
             (target.to_owned(), "João Silva".to_owned()),
         ]);
         let add_msg = ost::api::MessageInfo {
@@ -3564,7 +3564,7 @@ mod tests {
             adapted.system_activity,
             Some(SystemActivity::AddMember {
                 initiator_id: Some(initiator.into()),
-                initiator_name: Some("Luis Augusto".into()),
+                initiator_name: Some("Alex Silva".into()),
                 targets: vec![(target.into(), Some("João Silva".into()))],
             })
         );
@@ -3596,7 +3596,7 @@ mod tests {
             adapted_topic.system_activity,
             Some(SystemActivity::TopicUpdate {
                 initiator_id: Some(initiator.into()),
-                initiator_name: Some("Luis Augusto".into()),
+                initiator_name: Some("Alex Silva".into()),
                 topic: "Squad & Ops".into(),
             })
         );

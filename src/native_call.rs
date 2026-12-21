@@ -4217,35 +4217,35 @@ mod tests {
         let now = tokio::time::Instant::now();
         slots.sync_slots(&[("2".into(), 1002), ("3".into(), 1003), ("4".into(), 1004)]);
 
-        let andre = ("8:orgid:andre".to_owned(), 201u32);
-        let glenda = ("8:orgid:glenda".to_owned(), 302u32);
+        let alice = ("8:orgid:alice".to_owned(), 201u32);
+        let bruno = ("8:orgid:bruno".to_owned(), 302u32);
         let carol = ("8:orgid:carol".to_owned(), 403u32);
 
-        slots.reconcile(&[andre.clone(), glenda.clone()], Some(&control));
+        slots.reconcile(&[alice.clone(), bruno.clone()], Some(&control));
         let (idx0, mid0, sid0, want0) = slots.next_pending(now).expect("slot 0 pending");
-        assert_eq!((idx0, mid0.as_str(), sid0, want0.as_ref()), (0, "2", 1002, Some(&andre)));
+        assert_eq!((idx0, mid0.as_str(), sid0, want0.as_ref()), (0, "2", 1002, Some(&alice)));
         slots.finish(idx0, want0, true, now);
         let (idx1, mid1, sid1, want1) = slots.next_pending(now).expect("slot 1 pending");
-        assert_eq!((idx1, mid1.as_str(), sid1, want1.as_ref()), (1, "3", 1003, Some(&glenda)));
+        assert_eq!((idx1, mid1.as_str(), sid1, want1.as_ref()), (1, "3", 1003, Some(&bruno)));
         slots.finish(idx1, want1, true, now);
         assert!(slots.next_pending(now).is_none());
 
         let frame_a = iced::widget::image::Handle::from_rgba(1, 1, vec![255, 0, 0, 255]);
-        let frame_g = iced::widget::image::Handle::from_rgba(1, 1, vec![0, 255, 0, 255]);
+        let frame_b = iced::widget::image::Handle::from_rgba(1, 1, vec![0, 255, 0, 255]);
         control.publish_remote_frame(Some("2"), frame_a.clone());
-        control.publish_remote_frame(Some("3"), frame_g.clone());
+        control.publish_remote_frame(Some("3"), frame_b.clone());
         let snapped = control.snapshot_remote_frames();
         assert_eq!(snapped.len(), 2);
-        assert_eq!(snapped.get("8:orgid:andre").unwrap().id(), frame_a.id());
-        assert_eq!(snapped.get("8:orgid:glenda").unwrap().id(), frame_g.id());
+        assert_eq!(snapped.get("8:orgid:alice").unwrap().id(), frame_a.id());
+        assert_eq!(snapped.get("8:orgid:bruno").unwrap().id(), frame_b.id());
 
-        // Andre turns off camera while Carol turns on camera: Glenda stays pinned on mid 3,
-        // and freed mid 2 unsubscribes/reassigns without leaking Andre's old frame to Carol.
-        slots.reconcile(&[glenda.clone(), carol.clone()], Some(&control));
+        // Alice turns off camera while Carol turns on camera: Bruno stays pinned on mid 3,
+        // and freed mid 2 unsubscribes/reassigns without leaking Alice's old frame to Carol.
+        slots.reconcile(&[bruno.clone(), carol.clone()], Some(&control));
         let snapped_after = control.snapshot_remote_frames();
-        assert!(!snapped_after.contains_key("8:orgid:andre"));
+        assert!(!snapped_after.contains_key("8:orgid:alice"));
         assert!(!snapped_after.contains_key("8:orgid:carol"), "stale frame cleared before Carol sends");
-        assert_eq!(snapped_after.get("8:orgid:glenda").unwrap().id(), frame_g.id());
+        assert_eq!(snapped_after.get("8:orgid:bruno").unwrap().id(), frame_b.id());
 
         let (idx_c, mid_c, _, want_c) = slots.next_pending(now).expect("slot 0 reassigned to Carol");
         assert_eq!((idx_c, mid_c.as_str(), want_c.as_ref()), (0, "2", Some(&carol)));
