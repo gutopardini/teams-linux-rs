@@ -71,6 +71,7 @@ mod app_menu;
 mod message_selection;
 mod message_actions;
 mod message_menu;
+mod pinned_messages;
 mod composer_ui;
 mod delivery;
 mod composer_decorations;
@@ -1043,6 +1044,18 @@ enum AppMessage {
     GroupMemberAdded(u64, String, String, Result<TeamsSession, String>),
     RemoveGroupMember(String),
     GroupMemberRemoved(u64, String, String, Result<TeamsSession, String>),
+    TogglePinnedBannerMenu,
+    ClosePinnedBannerMenu,
+    TogglePinnedMessagesPanel,
+    JumpToPinnedMessage(String),
+    SetMessagePinned(String, bool),
+    MessagePinFinished(u64, String, String, bool, Result<(TeamsSession, Vec<String>), String>),
+    PinnedMessagesLoaded(
+        u64,
+        u64,
+        String,
+        Result<(TeamsSession, Vec<String>, Vec<GraphMessage>), String>,
+    ),
     LeaveGroup,
     ConfirmLeaveGroup,
     CancelLeaveGroup,
@@ -1311,6 +1324,14 @@ struct PendingMessageMutation {
     chat_id: String,
     message_id: String,
     kind: PendingMessageMutationKind,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PendingPinMutation {
+    epoch: u64,
+    chat_id: String,
+    message_id: String,
+    pinned: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -2512,6 +2533,13 @@ struct TeamsApp {
     editing_formatting_open: bool,
     delete_confirmation_for: Option<String>,
     pending_message_mutation: Option<PendingMessageMutation>,
+    pinned_messages_cache: HashMap<String, Vec<GraphMessage>>,
+    pinned_messages_loading_for: Option<String>,
+    pinned_messages_sequence: u64,
+    pinned_banner_menu_open: bool,
+    pinned_messages_panel_open: bool,
+    pending_pin_mutation: Option<PendingPinMutation>,
+    realtime_pinned_dirty: bool,
     reply_target: Option<ReplyTarget>,
     channel_reply_target: Option<ChannelReplyTarget>,
     collapsed_channel_threads: HashSet<String>,
@@ -4345,6 +4373,15 @@ impl TeamsApp {
     fn shows_chat_conversation(&self) -> bool {
         self.section == Section::Chats
             || (self.section == Section::Activity && self.selected_activity_id.is_some())
+    }
+
+    pub(crate) fn is_message_pinned_in_selected_chat(&self, message_id: &str) -> bool {
+        self.selected_chat.as_deref().is_some_and(|chat_id| {
+            self.chats
+                .iter()
+                .find(|chat| chat.id == chat_id)
+                .is_some_and(|chat| chat.pinned_message_ids.iter().any(|id| id == message_id))
+        })
     }
 
     fn avatar_targets(&self) -> Vec<AvatarTarget> {
@@ -6268,6 +6305,13 @@ impl TeamsApp {
             editing_formatting_open: false,
             delete_confirmation_for: None,
             pending_message_mutation: None,
+            pinned_messages_cache: HashMap::new(),
+            pinned_messages_loading_for: None,
+            pinned_messages_sequence: 0,
+            pinned_banner_menu_open: false,
+            pinned_messages_panel_open: false,
+            pending_pin_mutation: None,
+            realtime_pinned_dirty: false,
             reply_target: None,
             channel_reply_target: None,
             collapsed_channel_threads: HashSet::new(),
@@ -6463,6 +6507,7 @@ impl TeamsApp {
                 subtitle: tr("You, Bruno, Camila + 3").to_owned(),
                 preview: tr("Camila: I uploaded the new version to the channel.").to_owned(),
                 unread: Some(true),
+                pinned_message_ids: vec!["demo-chat-projeto-0".to_owned()],
                 ..Default::default()
             },
             ChatSummary {
@@ -6993,6 +7038,11 @@ impl TeamsApp {
                 from_liveness: false,
                 roster_observed: true,
             });
+        }
+        if self.demo_mode && std::env::args().any(|arg| arg == "--pinned-messages-demo") {
+            self.selected_chat = Some("chat-projeto".into());
+            self.messages = demo_chat_messages("chat-projeto", &self.user_name);
+            self.chat_messages_loaded_for = Some("chat-projeto".into());
         }
         if self.demo_mode && std::env::args().any(|arg| matches!(arg.as_str(), "--chat-call-demo" | "--chat-call-popover-demo")) {
             self.selected_chat = Some("chat-projeto".into());
@@ -8481,6 +8531,24 @@ impl TeamsApp {
                     );
                 } else {
                     message_content = message_content.push(meta);
+                }
+            }
+            let pinned_in_chat = self.shows_chat_conversation()
+                && !message.is_deleted
+                && self.is_message_pinned_in_selected_chat(&message.id);
+            if pinned_in_chat {
+                let pinned_tag = row![
+                    icon_tone(Icon::Pin, Tone::Secondary, 12.0),
+                    text(tr("Pinned")).size(11).style(ui_text(Tone::Muted)),
+                ]
+                .spacing(4)
+                .align_y(Alignment::Center);
+                if message.is_mine {
+                    message_content = message_content.push(
+                        container(pinned_tag).padding(iced::Padding { right: 22.0, ..Default::default() }),
+                    );
+                } else {
+                    message_content = message_content.push(pinned_tag);
                 }
             }
             if message.edited && !message.is_deleted {
@@ -10497,6 +10565,13 @@ impl TeamsApp {
 
         let composer=composer_popover::view_with_close(composer,mention_composer::view(self),false,AppMessage::CloseMentions);
         let mut content = column![header, divider()].spacing(0);
+        if self.shows_chat_conversation()
+            && self.active_conversation_surface() == ConversationSurface::Chat
+            && let Some(chat_id) = self.selected_chat.as_deref()
+            && let Some(pinned_banner) = pinned_messages::banner_view(self, chat_id, width, compact)
+        {
+            content = content.push(pinned_banner);
+        }
         if (self.section == Section::Teams && self.loading_channel_history)
             || (self.shows_chat_conversation() && self.loading_history)
         {
@@ -12767,6 +12842,62 @@ fn load_calendar_page_task(state: &mut TeamsApp, append: bool) -> Task<AppMessag
     )
 }
 
+fn sync_pinned_messages_task(
+    state: &mut TeamsApp,
+    chat_id: &str,
+    force: bool,
+) -> Task<AppMessage> {
+    if state.demo_mode
+        || chat_id.is_empty()
+        || graph::is_private_feed_thread(chat_id)
+        || state
+            .chats
+            .iter()
+            .any(|chat| chat.id == chat_id && chat.hidden == Some(true))
+    {
+        return Task::none();
+    }
+    let Some(session) = state.session.clone() else {
+        return Task::none();
+    };
+    let known_ids = state
+        .chats
+        .iter()
+        .find(|chat| chat.id == chat_id)
+        .map(|chat| chat.pinned_message_ids.clone())
+        .unwrap_or_default();
+    let mut loaded_ids: Vec<String> = Vec::new();
+    if state.selected_chat.as_deref() == Some(chat_id) {
+        loaded_ids.extend(state.messages.iter().map(|message| message.id.clone()));
+    }
+    if let Some(cached) = state.pinned_messages_cache.get(chat_id) {
+        for message in cached {
+            if !loaded_ids.iter().any(|id| id == &message.id) {
+                loaded_ids.push(message.id.clone());
+            }
+        }
+    }
+    let has_missing = known_ids
+        .iter()
+        .any(|id| !loaded_ids.iter().any(|loaded| loaded == id));
+    if !force && !has_missing {
+        return Task::none();
+    }
+    state.pinned_messages_sequence = state.pinned_messages_sequence.wrapping_add(1);
+    let sequence = state.pinned_messages_sequence;
+    let epoch = state.session_epoch;
+    let chat_id = chat_id.to_owned();
+    let request_chat_id = chat_id.clone();
+    let user_id = state.user_id.clone();
+    state.pinned_messages_loading_for = Some(chat_id.clone());
+    Task::perform(
+        background::run(move || {
+            graph::load_pinned_messages(session, &request_chat_id, &user_id, &known_ids, &loaded_ids)
+        }),
+        move |result| AppMessage::PinnedMessagesLoaded(epoch, sequence, chat_id, result),
+    )
+}
+
 fn load_chat_messages_task(
     state: &mut TeamsApp,
     session: TeamsSession,
@@ -13400,6 +13531,35 @@ fn apply_trouter_event(state: &mut TeamsApp, event: ost::event_hub::TrouterEvent
                     Some(info) => apply_liveness_active_call(state, &liveness.conversation_id, info, now),
                     None => {
                         state.active_chat_meetings.remove(&liveness.conversation_id);
+                    }
+                }
+            }
+            for pinned_signal in chat_state::chat_pinned_items_signals(&event.payload_json) {
+                if let Some(chat) = state
+                    .chats
+                    .iter_mut()
+                    .find(|chat| chat.id == pinned_signal.conversation_id)
+                {
+                    if chat.pinned_message_ids != pinned_signal.pinned_message_ids {
+                        chat.pinned_message_ids = pinned_signal.pinned_message_ids.clone();
+                        if let Some(cached) =
+                            state.pinned_messages_cache.get_mut(&pinned_signal.conversation_id)
+                        {
+                            cached.retain(|message| {
+                                chat.pinned_message_ids.iter().any(|id| id == &message.id)
+                            });
+                        }
+                        if state.selected_chat.as_deref()
+                            == Some(pinned_signal.conversation_id.as_str())
+                        {
+                            if chat.pinned_message_ids.is_empty() {
+                                state.pinned_banner_menu_open = false;
+                                state.pinned_messages_panel_open = false;
+                            } else {
+                                state.realtime_pinned_dirty = true;
+                            }
+                            state.chat_render_revision = state.chat_render_revision.wrapping_add(1);
+                        }
                     }
                 }
             }
@@ -14040,6 +14200,12 @@ fn update_impl(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
     if state.session_epoch != session_epoch {
         state.conversation_cache.clear();
         state.manual_unread.clear();
+        state.pinned_messages_cache.clear();
+        state.pinned_messages_loading_for = None;
+        state.pinned_banner_menu_open = false;
+        state.pinned_messages_panel_open = false;
+        state.pending_pin_mutation = None;
+        state.realtime_pinned_dirty = false;
         state.automatic_presence.stop();
         state.automatic_presence = desktop_presence::Monitor::default();
     }
@@ -14665,6 +14831,16 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
                     message.forwarded = None;
                     message.reactions.clear();
                 }
+                if let Some(chat) = state.chats.iter_mut().find(|chat| chat.id == chat_id) {
+                    chat.pinned_message_ids.retain(|id| id != &message_id);
+                    if chat.pinned_message_ids.is_empty() {
+                        state.pinned_banner_menu_open = false;
+                        state.pinned_messages_panel_open = false;
+                    }
+                }
+                if let Some(cached) = state.pinned_messages_cache.get_mut(&chat_id) {
+                    cached.retain(|message| message.id != message_id);
+                }
                 state.delete_confirmation_for = None;
                 state.status = tr("Message deleted in the demo.").into();
                 return Task::none();
@@ -14720,13 +14896,23 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
                             .iter_mut()
                             .find(|message| message.id == message_id)
                         {
-                            message.body = body;
-                            message.rich = document;
+                            message.body = body.clone();
+                            message.rich = document.clone();
                             message.importance = importance;
                             message.images.clear();
                             message.files.clear();
                             message.is_deleted = false;
                         }
+                    }
+                    if let Some(cached) = state.pinned_messages_cache.get_mut(&chat_id)
+                        && let Some(message) = cached.iter_mut().find(|message| message.id == message_id)
+                    {
+                        message.body = body;
+                        message.rich = document;
+                        message.importance = importance;
+                        message.images.clear();
+                        message.files.clear();
+                        message.is_deleted = false;
                     }
                     state.editing_message_id = None;
                     state.editing_message_text.clear();
@@ -14749,7 +14935,7 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
             state.pending_message_mutation = None;
             match result {
                 Ok((session, ())) => {
-                    state.session = Some(session);
+                    state.session = Some(session.clone());
                     mark_chat_for_realtime_reconciliation(state, &chat_id);
                     if state.selected_chat.as_deref() == Some(chat_id.as_str()) {
                         if let Some(message) = state
@@ -14766,10 +14952,216 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
                             message.reactions.clear();
                         }
                     }
+                    let was_pinned = state
+                        .chats
+                        .iter()
+                        .find(|chat| chat.id == chat_id)
+                        .is_some_and(|chat| chat.pinned_message_ids.iter().any(|id| id == &message_id));
+                    if let Some(chat) = state.chats.iter_mut().find(|chat| chat.id == chat_id) {
+                        chat.pinned_message_ids.retain(|id| id != &message_id);
+                        if state.selected_chat.as_deref() == Some(chat_id.as_str())
+                            && chat.pinned_message_ids.is_empty()
+                        {
+                            state.pinned_banner_menu_open = false;
+                            state.pinned_messages_panel_open = false;
+                        }
+                    }
+                    if let Some(cached) = state.pinned_messages_cache.get_mut(&chat_id) {
+                        cached.retain(|message| message.id != message_id);
+                    }
                     state.delete_confirmation_for = None;
                     state.status = tr("Message deleted.").into();
+                    if was_pinned {
+                        let req_chat = chat_id.clone();
+                        let req_msg = message_id.clone();
+                        return Task::perform(
+                            background::run(move || {
+                                graph::set_chat_pinned_message(session, &req_chat, &req_msg, false)
+                            }),
+                            move |res| AppMessage::MessagePinFinished(epoch, chat_id, message_id, false, res),
+                        );
+                    }
                 }
                 Err(error) => state.status = error,
+            }
+            Task::none()
+        }
+        AppMessage::TogglePinnedBannerMenu => {
+            if state.shows_chat_conversation() {
+                state.pinned_banner_menu_open = !state.pinned_banner_menu_open;
+                if state.pinned_banner_menu_open {
+                    state.message_menu_for = None;
+                    state.chat_actions_open = false;
+                }
+            } else {
+                state.pinned_banner_menu_open = false;
+            }
+            Task::none()
+        }
+        AppMessage::ClosePinnedBannerMenu => {
+            state.pinned_banner_menu_open = false;
+            Task::none()
+        }
+        AppMessage::TogglePinnedMessagesPanel => {
+            state.pinned_banner_menu_open = false;
+            if state.shows_chat_conversation() {
+                state.pinned_messages_panel_open = !state.pinned_messages_panel_open;
+            } else {
+                state.pinned_messages_panel_open = false;
+            }
+            Task::none()
+        }
+        AppMessage::JumpToPinnedMessage(message_id) => {
+            state.pinned_banner_menu_open = false;
+            state.pinned_messages_panel_open = false;
+            if let Some(chat_id) = state.selected_chat.clone() {
+                state.conversation_surface = ConversationSurface::Chat;
+                state.conversation_surface_for = Some(chat_id);
+            }
+            update_inner(state, AppMessage::NavigateToMessage(message_id))
+        }
+        AppMessage::SetMessagePinned(message_id, pinned) => {
+            state.pinned_banner_menu_open = false;
+            if !state.shows_chat_conversation()
+                || message_id.is_empty()
+                || message_id.starts_with("local:")
+                || state.pending_pin_mutation.is_some()
+            {
+                return Task::none();
+            }
+            let Some(chat_id) = state.selected_chat.clone() else {
+                return Task::none();
+            };
+            if state.demo_mode {
+                let updated = state
+                    .chats
+                    .iter()
+                    .find(|chat| chat.id == chat_id)
+                    .map(|chat| graph::apply_pin_mutation(&chat.pinned_message_ids, &message_id, pinned))
+                    .unwrap_or_default();
+                if let Some(chat) = state.chats.iter_mut().find(|chat| chat.id == chat_id) {
+                    chat.pinned_message_ids = updated.clone();
+                }
+                if updated.is_empty() {
+                    state.pinned_messages_panel_open = false;
+                }
+                state.status = if pinned {
+                    tr("Message pinned for everyone in the demo.").into()
+                } else {
+                    tr("Message unpinned in the demo.").into()
+                };
+                return Task::none();
+            }
+            let Some(session) = state.session.clone() else {
+                state.status = tr("Sign in to pin messages.").into();
+                return Task::none();
+            };
+            let epoch = state.session_epoch;
+            let req_chat = chat_id.clone();
+            let req_msg = message_id.clone();
+            state.pending_pin_mutation = Some(PendingPinMutation {
+                epoch,
+                chat_id: chat_id.clone(),
+                message_id: message_id.clone(),
+                pinned,
+            });
+            state.status.clear();
+            Task::perform(
+                background::run(move || {
+                    graph::set_chat_pinned_message(session, &req_chat, &req_msg, pinned)
+                }),
+                move |result| {
+                    AppMessage::MessagePinFinished(epoch, chat_id, message_id, pinned, result)
+                },
+            )
+        }
+        AppMessage::MessagePinFinished(epoch, chat_id, message_id, pinned, result) => {
+            let matches_pending = state.pending_pin_mutation.as_ref().is_some_and(|pending| {
+                pending.epoch == epoch
+                    && pending.chat_id == chat_id
+                    && pending.message_id == message_id
+                    && pending.pinned == pinned
+            });
+            if epoch != state.session_epoch {
+                return Task::none();
+            }
+            if matches_pending {
+                state.pending_pin_mutation = None;
+            }
+            match result {
+                Ok((session, updated)) => {
+                    state.session = Some(session);
+                    if let Some(chat) = state.chats.iter_mut().find(|chat| chat.id == chat_id) {
+                        chat.pinned_message_ids = updated.clone();
+                    }
+                    if pinned
+                        && state.selected_chat.as_deref() == Some(chat_id.as_str())
+                        && let Some(msg) = state.messages.iter().find(|m| m.id == message_id).cloned()
+                    {
+                        let entry = state.pinned_messages_cache.entry(chat_id.clone()).or_default();
+                        entry.retain(|existing| existing.id != msg.id);
+                        entry.insert(0, msg);
+                    }
+                    if let Some(cached) = state.pinned_messages_cache.get_mut(&chat_id) {
+                        cached.retain(|message| updated.iter().any(|id| id == &message.id));
+                    }
+                    if state.selected_chat.as_deref() == Some(chat_id.as_str()) && updated.is_empty() {
+                        state.pinned_banner_menu_open = false;
+                        state.pinned_messages_panel_open = false;
+                    }
+                    if matches_pending {
+                        state.status = if pinned {
+                            tr("Message pinned for everyone.").into()
+                        } else {
+                            tr("Message unpinned.").into()
+                        };
+                    }
+                }
+                Err(error) => {
+                    if matches_pending {
+                        state.status = error;
+                    }
+                }
+            }
+            Task::none()
+        }
+        AppMessage::PinnedMessagesLoaded(epoch, sequence, chat_id, result) => {
+            if epoch != state.session_epoch || sequence != state.pinned_messages_sequence {
+                return Task::none();
+            }
+            if state.pinned_messages_loading_for.as_deref() == Some(chat_id.as_str()) {
+                state.pinned_messages_loading_for = None;
+            }
+            if let Ok((session, pinned_ids, fetched)) = result {
+                state.session = Some(session);
+                let mutating_this_chat = state
+                    .pending_pin_mutation
+                    .as_ref()
+                    .is_some_and(|pending| pending.chat_id == chat_id);
+                if !mutating_this_chat
+                    && let Some(chat) = state.chats.iter_mut().find(|chat| chat.id == chat_id)
+                {
+                    chat.pinned_message_ids = pinned_ids.clone();
+                }
+                let active_ids = state
+                    .chats
+                    .iter()
+                    .find(|chat| chat.id == chat_id)
+                    .map(|chat| chat.pinned_message_ids.clone())
+                    .unwrap_or(pinned_ids);
+                let entry = state.pinned_messages_cache.entry(chat_id.clone()).or_default();
+                for message in fetched {
+                    if let Some(slot) = entry.iter_mut().find(|existing| existing.id == message.id) {
+                        *slot = message;
+                    } else {
+                        entry.push(message);
+                    }
+                }
+                entry.retain(|message| active_ids.iter().any(|id| id == &message.id));
+                if state.selected_chat.as_deref() == Some(chat_id.as_str()) && active_ids.is_empty() {
+                    state.pinned_banner_menu_open = false;
+                    state.pinned_messages_panel_open = false;
+                }
             }
             Task::none()
         }
@@ -17221,17 +17613,25 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
             let chat_push_received = state.realtime_chat_dirty;
             let activity_push_received = state.realtime_activity_dirty;
             let call_history_push_received = state.realtime_call_history_dirty;
+            let pinned_push_received = std::mem::take(&mut state.realtime_pinned_dirty);
             let history_push_received = selected_conversation_has_realtime_changes(state);
             if !poll_due
                 && !receipt_due
                 && !chat_push_received
                 && !activity_push_received
                 && !call_history_push_received
+                && !pinned_push_received
                 && !history_push_received
             {
                 return Task::batch([presence_task, calendar_task, desktop_actions]);
             }
             let mut tasks = vec![presence_task, calendar_task, desktop_actions];
+            if pinned_push_received
+                && state.shows_chat_conversation()
+                && let Some(chat_id) = state.selected_chat.clone()
+            {
+                tasks.push(sync_pinned_messages_task(state, &chat_id, false));
+            }
             let mut messages_scheduled = false;
             if state.shows_chat_conversation()
                 && !state.loading_messages
@@ -17470,6 +17870,11 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
                     );
                     sync_active_calls_from_chats(state);
                     state.sync_failures = 0;
+                    if state.shows_chat_conversation()
+                        && let Some(selected_id) = state.selected_chat.clone()
+                    {
+                        post_refresh_tasks.push(sync_pinned_messages_task(state, &selected_id, false));
+                    }
                     if state.shows_chat_conversation()
                         && let Some(selected_id) = state.selected_chat.clone()
                         && state.chat_messages_loaded_for.as_deref() == Some(selected_id.as_str())
@@ -20638,6 +21043,8 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
                 && (state.section != Section::Calendar || state.settings_open);
             state.cancel_audio_test();
             state.chat_actions_open = false;
+            state.pinned_banner_menu_open = false;
+            state.pinned_messages_panel_open = false;
             state.new_message = Default::default();
             state.new_conversation_open = false;
             state.person_card = None;
@@ -20780,6 +21187,8 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
                 state.pending_global_message_jump = None;
             }
             state.chat_actions_open = false;
+            state.pinned_banner_menu_open = false;
+            state.pinned_messages_panel_open = false;
             state.composer_emoji_open = false;
             state.new_message = Default::default();
             state.new_conversation_open = false;
@@ -20943,11 +21352,13 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
                 };
                 let request_id = chat_id.clone();
                 let user = state.user_id.clone();
+                let pinned_task = sync_pinned_messages_task(state, &chat_id, true);
                 return Task::batch([
                     restore_scroll,
                     Task::perform(background::run_interactive(move || graph::load_chat_page(request_session, &request_id, &user, None)),
                         move |result| AppMessage::RefreshedMessages(epoch, chat_id.clone(), result)),
                     receipts_task,
+                    pinned_task,
                 ]);
             }
             state.loading_messages = true;
@@ -20958,9 +21369,11 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
             } else {
                 Task::none()
             };
+            let pinned_task = sync_pinned_messages_task(state, &chat_id, true);
             Task::batch([
                 load_chat_messages_task(state, session, chat_id, user_id),
                 receipts_task,
+                pinned_task,
             ])
         }
         AppMessage::SearchChanged(search) => {
@@ -22451,6 +22864,12 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
             state.pending_chat_mute = None;
             state.pending_chat_hide = None;
             state.chat_actions_open = false;
+            state.pinned_banner_menu_open = false;
+            state.pinned_messages_panel_open = false;
+            state.pinned_messages_cache.clear();
+            state.pinned_messages_loading_for = None;
+            state.pending_pin_mutation = None;
+            state.realtime_pinned_dirty = false;
             state.chat_list_filter = ChatListFilter::Recent;
             state.chat_organization=Default::default();
             state.chat_organization_store=None;
@@ -22536,12 +22955,14 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
                     .expect("session set after loading chats");
                 let user_id = state.user_id.clone();
                 state.loading_messages = true;
+                let pinned_task = sync_pinned_messages_task(state, &chat_id, true);
                 Task::batch([
                     drafts_task,
                     presence_task,
                     activity_task,
                     call_history_task,
                     load_chat_messages_task(state, session, chat_id, user_id),
+                    pinned_task,
                 ])
             } else {
                 Task::batch([drafts_task, presence_task, activity_task, call_history_task])
@@ -24065,6 +24486,12 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
             state.pending_chat_mute = None;
             state.pending_chat_hide = None;
             state.chat_actions_open = false;
+            state.pinned_banner_menu_open = false;
+            state.pinned_messages_panel_open = false;
+            state.pinned_messages_cache.clear();
+            state.pinned_messages_loading_for = None;
+            state.pending_pin_mutation = None;
+            state.realtime_pinned_dirty = false;
             state.chat_list_filter = ChatListFilter::Recent;
             state.chat_organization=Default::default();
             state.chat_organization_store=None;

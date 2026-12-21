@@ -11,7 +11,6 @@ pub enum Page {
     #[default]
     Main,
     Forward,
-    Pin,
     Translation,
     More,
 }
@@ -21,6 +20,7 @@ pub enum Action {
     Show(Page),
     Reply,
     Delete,
+    TogglePin,
     CopyLink,
     MarkUnread,
     Outlook,
@@ -44,7 +44,7 @@ pub fn shortcut(event: &iced::Event) -> Option<Action> {
     match key.as_ref() {
         Key::Character("q") => Some(Action::Reply),
         Key::Character("f") => Some(Action::Show(Page::Forward)),
-        Key::Character("p") => Some(Action::Show(Page::Pin)),
+        Key::Character("p") => Some(Action::TogglePin),
         Key::Character("u") => Some(Action::MarkUnread),
         Key::Named(Named::Delete) => Some(Action::Delete),
         _ => None,
@@ -169,12 +169,17 @@ pub fn view(state: &TeamsApp, message: &GraphMessage) -> Element<'static, AppMes
             if message_can_delete(message) && state.pending_message_mutation.is_none() {
                 actions = actions.push(item(Some(Icon::Delete), tr("Delete"), "Del", Action::Delete));
             }
+            let is_pinned = state.is_message_pinned_in_selected_chat(id);
             actions = actions
                 .push(item(
                     Some(Icon::Pin),
-                    tr("Pin for everyone"),
+                    if is_pinned {
+                        tr("Unpin")
+                    } else {
+                        tr("Pin for everyone")
+                    },
                     "P",
-                    Action::Show(Page::Pin),
+                    Action::TogglePin,
                 ))
                 .push(separator())
                 .push(item(
@@ -255,12 +260,8 @@ pub fn view(state: &TeamsApp, message: &GraphMessage) -> Element<'static, AppMes
                 ));
             }
         }
-        Page::Pin | Page::Translation => {
-            let prompt = if state.message_menu_page == Page::Pin {
-                tr("To pin this message for everyone, open its menu in Teams on the web.")
-            } else {
-                tr("To translate this message, open its menu in Teams on the web.")
-            };
+        Page::Translation => {
+            let prompt = tr("To translate this message, open its menu in Teams on the web.");
             actions = actions
                 .push(container(text(prompt).size(14).style(ui_text(Tone::MenuText))).padding(10))
                 .push(item(
@@ -351,13 +352,18 @@ pub fn update(state: &mut TeamsApp, action: Action) -> Task<AppMessage> {
                 .move_to(message_body::editor_cursor_at(&state.draft, end));
             Task::batch([open, edit, state.restore_composer_selection((end, end))])
         }
-        Action::OpenTeams if matches!(state.message_menu_page, Page::Pin | Page::Translation) => {
+        Action::OpenTeams if state.message_menu_page == Page::Translation => {
             drop(update_inner(state, AppMessage::CloseMessageMenu));
             update_inner(state, AppMessage::OpenMessageLink(message_link(&chat, &id)))
         }
         _ if state.message_menu_page != Page::Main => Task::none(),
         Action::Reply => update_inner(state, AppMessage::ReplyToMessage(id)),
         Action::Delete => update_inner(state, AppMessage::RequestMessageDelete(id)),
+        Action::TogglePin => {
+            let target_pinned = !state.is_message_pinned_in_selected_chat(&id);
+            drop(update_inner(state, AppMessage::CloseMessageMenu));
+            update_inner(state, AppMessage::SetMessagePinned(id, target_pinned))
+        }
         Action::MarkUnread => {
             if let Some(summary) = state.chats.iter_mut().find(|summary| summary.id == chat) {
                 summary.unread = Some(true);

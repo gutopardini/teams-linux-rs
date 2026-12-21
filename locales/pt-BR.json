@@ -1253,5 +1253,20 @@
   "There are already {count} people in the meeting. Your microphone is muted.": "Já há {count} pessoas na reunião. Ativamos o mudo do microfone.",
   "Recording is on": "Gravação ativada",
   "View profile": "Ver perfil",
-  "Message sent": "Mensagem enviada"
+  "Message sent": "Mensagem enviada",
+  "Pinned": "Fixada",
+  "Unpin": "Desafixar",
+  "View in chat": "Ver no chat",
+  "Attachment": "Anexo",
+  "Pinned message": "Mensagem fixada",
+  "Pinned message options": "Opções da mensagem fixada",
+  "Loading pinned message…": "Carregando mensagem fixada…",
+  "See all pinned messages ({count})": "Ver todas as mensagens fixadas ({count})",
+  "Pinned messages ({count})": "Mensagens fixadas ({count})",
+  "Unpin this message for everyone": "Desafixar esta mensagem para todos",
+  "Message pinned for everyone.": "Mensagem fixada para todos.",
+  "Message unpinned.": "Mensagem desafixada.",
+  "Message pinned for everyone in the demo.": "Mensagem fixada para todos na demonstração.",
+  "Message unpinned in the demo.": "Mensagem desafixada na demonstração.",
+  "Sign in to pin messages.": "Entre para fixar mensagens."
 }

@@ -31,6 +31,8 @@ struct Conversation {
     properties: Option<Value>,
     #[serde(rename = "activeMeetup")]
     active_meetup: Option<Value>,
+    #[serde(rename = "pinnedItems")]
+    pinned_items: Option<Value>,
     #[serde(rename = "lastMessage")]
     last_message: Option<NativeMessage>,
 }
@@ -1792,6 +1794,8 @@ pub struct ChatInfo {
     /// True when the conversation payload carried `threadProperties` (so an
     /// absent `active_call` means the service currently reports no live call).
     pub has_thread_properties: bool,
+    /// Ordered pinned message IDs from `threadProperties.pinnedItems` (newest pinned first).
+    pub pinned_items: Vec<String>,
     /// Per-user notification state when the service returned `properties.alerts`.
     pub muted: Option<bool>,
     /// Hidden state when the service returned the per-user `unpinnedTime` property.
@@ -2636,6 +2640,7 @@ pub fn parse_created_chat(value: &serde_json::Value) -> Result<ChatInfo> {
         is_meeting: false,
         active_call: None,
         has_thread_properties: false,
+        pinned_items: Vec::new(),
         muted: None,
         hidden: None,
         unread: None,
@@ -2788,6 +2793,7 @@ pub async fn create_one_to_one_chat_data(client: &TeamsClient, user: &str) -> Re
         is_meeting: false,
         active_call: None,
         has_thread_properties: false,
+        pinned_items: Vec::new(),
         muted: None,
         hidden: None,
         unread: None,
@@ -2919,6 +2925,7 @@ pub async fn create_group_chat_data(
         is_meeting: false,
         active_call: None,
         has_thread_properties: false,
+        pinned_items: Vec::new(),
         muted: None,
         hidden: None,
         unread: None,
@@ -3223,6 +3230,7 @@ fn conversation_info(conv: &Conversation, now_unix_secs: i64) -> Option<ChatInfo
             .is_some_and(|kind| kind.eq_ignore_ascii_case("meeting")),
         active_call: active_call_from_conversation(conv, now_unix_secs),
         has_thread_properties: conv.thread_properties.is_some() || conv.active_meetup.is_some(),
+        pinned_items: pinned_items_from_conversation(conv),
         muted: conv.properties.as_ref().and_then(alerts_muted),
         hidden: conv.properties.as_ref().and_then(conversation_hidden),
         unread: conv.show_red_dot.as_ref().and_then(Value::as_bool),
@@ -5870,7 +5878,7 @@ fn collect_thread_pins(v: &serde_json::Value, depth: usize, out: &mut Vec<Pinned
             }
         }
         serde_json::Value::Object(o) => {
-            let id = pin_field(o, &["messageId", "messageid", "id"])
+            let id = pin_field(o, &["itemId", "itemid", "messageId", "messageid", "id"])
                 .filter(|s| !s.contains(['/', '?', '#', ' ']));
             match id {
                 Some(message_id) => out.push(PinnedRef {
@@ -5897,21 +5905,138 @@ fn collect_thread_pins(v: &serde_json::Value, depth: usize, out: &mut Vec<Pinned
     }
 }
 
-/// Pins from a chat-service thread body (`GET /v1/threads/{id}`). The
-/// shape is undocumented, so this is tolerant: every `properties` key
-/// whose lowercase name contains "pinned" is read, its value a JSON
-/// string, an array, or comma-separated ids; object entries take
-/// `messageId|id` (+ optional pinnedBy/pinnedTime/sender/content).
-/// Deduplicated by message id, first wins. Pure (no network).
+fn is_pinned_items_key(key: &str) -> bool {
+    let lower = key.to_ascii_lowercase();
+    if lower.contains("unpinned") || lower.contains("consumptionhorizon") {
+        return false;
+    }
+    lower.contains("pinned")
+}
+
+/// Parse ordered pinned message IDs from a `pinnedItems` property value
+/// (JSON-encoded string `"[{"itemId":"...","itemType":"Message"}]"` or JSON array).
+/// Deduplicated, preserving order (index 0 = most recently pinned). Pure.
+pub fn parse_pinned_item_ids(value: &serde_json::Value) -> Vec<String> {
+    let mut refs = Vec::new();
+    collect_thread_pins(value, 0, &mut refs);
+    let mut seen = std::collections::HashSet::new();
+    refs.into_iter()
+        .map(|item| item.message_id)
+        .filter(|id| !id.is_empty() && seen.insert(id.clone()))
+        .collect()
+}
+
+fn pinned_items_from_conversation(conv: &Conversation) -> Vec<String> {
+    if let Some(props) = conv.thread_properties.as_ref() {
+        if let Some(value) = props
+            .extra
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("pinnedItems"))
+            .map(|(_, v)| v)
+        {
+            return parse_pinned_item_ids(value);
+        }
+    }
+    if let Some(value) = conv.pinned_items.as_ref() {
+        return parse_pinned_item_ids(value);
+    }
+    Vec::new()
+}
+
+/// Chat-service thread property PUT URL (`v1/threads/{id}/properties?name={name}`).
+pub fn thread_property_url(base: &str, thread_id: &str, property_name: &str) -> String {
+    format!(
+        "{}/v1/threads/{}/properties?name={}",
+        base.trim_end_matches('/'),
+        encode_uri_component(thread_id.trim()),
+        encode_uri_component(property_name)
+    )
+}
+
+/// JSON body for `PUT /v1/threads/{id}/properties?name=pinnedItems`.
+/// Official Teams stores `pinnedItems` as a JSON-encoded array of
+/// `{"itemId": "<id>", "itemType": "Message"}` objects, newest pinned first.
+pub fn pinned_items_property_body(message_ids: &[String]) -> serde_json::Value {
+    let items: Vec<serde_json::Value> = message_ids
+        .iter()
+        .map(|id| id.trim())
+        .filter(|id| !id.is_empty())
+        .map(|id| {
+            serde_json::json!({
+                "itemId": id,
+                "itemType": "Message",
+            })
+        })
+        .collect();
+    let encoded = serde_json::to_string(&items).unwrap_or_else(|_| "[]".to_string());
+    serde_json::json!({ "pinnedItems": encoded })
+}
+
+/// Read ordered pinned message IDs from `GET /v1/threads/{id}?view=msnp24Equivalent`.
+pub async fn read_thread_pinned_item_ids(
+    client: &TeamsClient,
+    chat_id: &str,
+) -> Result<Vec<String>> {
+    let chat_id = chat_id.trim();
+    if chat_id.is_empty() || chat_id.contains(['/', '?', '#', ' ']) {
+        bail!("bad chat id");
+    }
+    let url = format!(
+        "{}/v1/threads/{}?view=msnp24Equivalent",
+        client.chat_service_url().trim_end_matches('/'),
+        encode_uri_component(chat_id)
+    );
+    let value: serde_json::Value = client
+        .chat_get(&url)
+        .await?
+        .json()
+        .await
+        .context("Failed to parse thread response")?;
+    Ok(parse_thread_pins(&value)
+        .into_iter()
+        .map(|pin| pin.message_id)
+        .collect())
+}
+
+/// Persist the ordered pinned message IDs on a chat thread via ChatService
+/// `PUT /v1/threads/{id}/properties?name=pinnedItems`.
+pub async fn set_pinned_items_with_client(
+    client: &TeamsClient,
+    chat_id: &str,
+    message_ids: &[String],
+) -> Result<()> {
+    let chat_id = chat_id.trim();
+    if chat_id.is_empty() || chat_id.contains(['/', '?', '#', ' ']) {
+        bail!("bad chat id");
+    }
+    let url = thread_property_url(&client.chat_service_url(), chat_id, "pinnedItems");
+    let body = pinned_items_property_body(message_ids);
+    tracing::debug!("Updating pinnedItems at {}", url);
+    client.chat_put(&url, &body).await?;
+    Ok(())
+}
+
+/// Pins from a chat-service thread body (`GET /v1/threads/{id}`). Reads
+/// `pinnedItems` (official Teams `{itemId, itemType}` format) and legacy
+/// pinned keys while ignoring `consumptionHorizonForPinnedMessages` and
+/// `unpinnedTime`. Deduplicated by message id, first wins. Pure (no network).
 pub fn parse_thread_pins(value: &serde_json::Value) -> Vec<PinnedRef> {
     let props = value
-        .get("properties")
+        .get("threadProperties")
         .and_then(|p| p.as_object())
+        .or_else(|| value.get("properties").and_then(|p| p.as_object()))
         .or_else(|| value.as_object());
     let mut out = Vec::new();
     if let Some(props) = props {
+        if let Some(pinned_items) = props
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("pinnedItems"))
+            .map(|(_, v)| v)
+        {
+            collect_thread_pins(pinned_items, 0, &mut out);
+        }
         for (k, v) in props {
-            if k.to_lowercase().contains("pinned") {
+            if !k.eq_ignore_ascii_case("pinnedItems") && is_pinned_items_key(k) {
                 collect_thread_pins(v, 0, &mut out);
             }
         }
@@ -6222,6 +6347,34 @@ mod pinned_tests {
             graph_unpin_path("19:a@thread.v2", " pin-1 "),
             "/chats/19:a@thread.v2/pinnedMessages/pin-1"
         );
+    }
+
+    #[test]
+    fn pinned_items_official_schema_ignores_horizons_and_builds_put_payload() {
+        let thread = serde_json::json!({
+            "id": "19:a@thread.v2",
+            "threadProperties": {
+                "pinnedItems": "[{\"itemId\":\"1727000000900\",\"itemType\":\"Message\"},{\"itemId\":\"1727000000100\",\"itemType\":\"Message\"}]",
+                "consumptionHorizonForPinnedMessages": "1727000000999",
+                "unpinnedTime": "1727000000888"
+            }
+        });
+        let ids: Vec<_> = parse_thread_pins(&thread)
+            .into_iter()
+            .map(|p| p.message_id)
+            .collect();
+        assert_eq!(ids, ["1727000000900", "1727000000100"]);
+        assert_eq!(
+            thread_property_url("https://chat.example/", "19:a@thread.v2", "pinnedItems"),
+            "https://chat.example/v1/threads/19%3Aa%40thread.v2/properties?name=pinnedItems"
+        );
+        let body = pinned_items_property_body(&["1727000000900".into()]);
+        assert_eq!(
+            body["pinnedItems"].as_str(),
+            Some(r#"[{"itemId":"1727000000900","itemType":"Message"}]"#)
+        );
+        let empty = pinned_items_property_body(&[]);
+        assert_eq!(empty["pinnedItems"].as_str(), Some("[]"));
     }
 }
 

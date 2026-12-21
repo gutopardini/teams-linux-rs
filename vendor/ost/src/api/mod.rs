@@ -131,8 +131,10 @@ pub use chat::{
 };
 pub use chat::{
     PinSource, PinnedRef, chat_pinned_messages_data, chat_unpin_message_with_client,
-    fill_pin_from_message, graph_pins_path, graph_unpin_path, parse_graph_pins, parse_thread_pins,
-    pick_pins, thread_pins_url,
+    fill_pin_from_message, graph_pins_path, graph_unpin_path, parse_graph_pins,
+    parse_pinned_item_ids, parse_thread_pins, pick_pins, pinned_items_property_body,
+    read_thread_pinned_item_ids, set_pinned_items_with_client, thread_pins_url,
+    thread_property_url,
 };
 pub use files::{
     FileRecipient, UploadFileChanged, UploadOptions, UploadProgress, VerifiedLocalFile,
