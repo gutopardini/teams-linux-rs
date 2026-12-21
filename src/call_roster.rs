@@ -1186,7 +1186,7 @@ mod tests {
                     ]}}}
                 },
                 "8:orgid:alice": {
-                    "details": {"displayName": "Ana Paula"},
+                    "details": {"displayName": "Alice Souza"},
                     "endpoints": {"e1": {"call": {"mediaStreams": [
                         {"type": "video", "sourceId": 201, "direction": "sendonly"}
                     ]}}}
@@ -1198,7 +1198,7 @@ mod tests {
                     ]}}}
                 },
                 "8:orgid:clara": {
-                    "details": {"displayName": "Tiago"},
+                    "details": {"displayName": "Clara Mendes"},
                     "endpoints": {"e3": {"call": {"mediaStreams": [
                         {"type": "video", "sourceId": 403, "direction": "recvonly"}
                     ]}}}

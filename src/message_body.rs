@@ -8940,7 +8940,7 @@ mod tests {
     #[test]
     fn tables_auto_size_text_columns_for_wide_status_summaries() {
         let document = Document::from_html(
-            "<table><tr><th>Situação</th><th>Faturas</th><th>Valor (R$)</th><th>Cartão</th><th>Boleto</th><th>Próximo passo</th></tr><tr><td>Registro pendente no serviço de exemplo, em retentativa</td><td>6</td><td>R$ 726.65</td><td>6</td><td>0</td><td>Rotina de demonstração tenta de novo a partir de 21/11 às 08:00, mas o registro precisa ser atualizado antes</td></tr></table>",
+            "<table><tr><th>Situação</th><th>Itens</th><th>Total</th><th>Fila A</th><th>Fila B</th><th>Próximo passo</th></tr><tr><td>Registro pendente no serviço de exemplo, em retentativa</td><td>6</td><td>726.65</td><td>6</td><td>0</td><td>Rotina de demonstração tenta de novo a partir de 21/11 às 08:00, mas o registro precisa ser atualizado antes</td></tr></table>",
         )
         .unwrap();
         let table = document.blocks[0].table.as_ref().unwrap();
@@ -9541,13 +9541,13 @@ mod tests {
                     "style": "accent",
                     "bleed": true,
                     "items": [
-                        {"type": "TextBlock", "text": "🔵 Renovação de Ciclo", "weight": "Bolder", "size": "Medium"},
+                        {"type": "TextBlock", "text": "🔵 Resumo de Execução", "weight": "Bolder", "size": "Medium"},
                         {"type": "TextBlock", "text": "Rotina agendada · 2026-11-30 · cron 04:00 UTC", "size": "Small", "isSubtle": true, "spacing": "None"}
                     ]
                 },
                 {
                     "type": "TextBlock",
-                    "text": "O que é isto: o resultado do 1º disparo de cada ciclo que venceu hoje.",
+                    "text": "O que é isto: o resultado da primeira execução diária do pipeline de exemplo.",
                     "size": "Small",
                     "isSubtle": true,
                     "wrap": true
@@ -9576,14 +9576,14 @@ mod tests {
                             "width": "stretch",
                             "items": [
                                 {"type": "TextBlock", "text": "68.9%", "size": "ExtraLarge", "weight": "Bolder", "horizontalAlignment": "Center"},
-                                {"type": "TextBlock", "text": "Sucesso de pagamento", "size": "Small", "isSubtle": true, "horizontalAlignment": "Center", "spacing": "None"}
+                                {"type": "TextBlock", "text": "Taxa de conclusão", "size": "Small", "isSubtle": true, "horizontalAlignment": "Center", "spacing": "None"}
                             ]
                         }
                     ]
                 },
                 {
                     "type": "TextBlock",
-                    "text": "PROVISIONADAS: 185 · R$ 77.852,83",
+                    "text": "AGENDADOS: 185 · 77.852 itens",
                     "size": "Small",
                     "weight": "Bolder",
                     "color": "Accent",
@@ -9594,7 +9594,7 @@ mod tests {
                     "columns": [
                         {"type": "Column", "width": "stretch", "items": [
                             {"type": "TextBlock", "text": "104", "size": "ExtraLarge", "weight": "Bolder", "color": "Good", "horizontalAlignment": "Center"},
-                            {"type": "TextBlock", "text": "Pagas", "size": "Small", "isSubtle": true, "horizontalAlignment": "Center"}
+                            {"type": "TextBlock", "text": "Concluídos", "size": "Small", "isSubtle": true, "horizontalAlignment": "Center"}
                         ]},
                         {"type": "Column", "width": "stretch", "items": [
                             {"type": "TextBlock", "text": "25", "size": "ExtraLarge", "weight": "Bolder", "horizontalAlignment": "Center"},
@@ -9619,7 +9619,7 @@ mod tests {
                 },
                 {
                     "type": "TextBlock",
-                    "text": "DAS QUE FALHARAM HOJE",
+                    "text": "DOS QUE FALHARAM HOJE",
                     "size": "Small",
                     "weight": "Bolder",
                     "color": "Accent",
@@ -9628,14 +9628,14 @@ mod tests {
                 {
                     "type": "FactSet",
                     "facts": [
-                        {"title": "Entram no retry de amanhã, 11:00 UTC (só CC)", "value": "42"},
-                        {"title": "Esgotaram, mas voltam no próximo ciclo", "value": "5"},
-                        {"title": "Esgotaram no ÚLTIMO ciclo (não voltam)", "value": "0"}
+                        {"title": "Entram na fila de amanhã, 11:00 UTC", "value": "42"},
+                        {"title": "Esgotaram, mas voltam na próxima janela", "value": "5"},
+                        {"title": "Esgotaram na última janela (não voltam)", "value": "0"}
                     ]
                 },
                 {
                     "type": "TextBlock",
-                    "text": "RECUSAS POR CAUSA",
+                    "text": "ERROS POR CAUSA",
                     "size": "Small",
                     "weight": "Bolder",
                     "color": "Accent",
@@ -9643,7 +9643,7 @@ mod tests {
                 },
                 {
                     "type": "TextBlock",
-                    "text": "• 18x · 1016 · Saldo insuficiente\n• 9x · 1007 · Bloqueado/restrito\n• 7x · 2000 · Não autorizado",
+                    "text": "• 18x · 1016 · Limite atingido\n• 9x · 1007 · Bloqueado/restrito\n• 7x · 2000 · Não autorizado",
                     "size": "Small",
                     "wrap": true
                 },
@@ -9727,7 +9727,7 @@ mod tests {
             }
             other => panic!("expected right-aligned footer, got {other:?}"),
         }
-        assert!(card.lines.iter().any(|l| l.contains("Saldo insuficiente")));
+        assert!(card.lines.iter().any(|l| l.contains("Limite atingido")));
         assert!(card.lines.iter().any(|l| l.contains("Gerado em 30/11")));
         assert_eq!(card.fact_sets.len(), 1);
     }

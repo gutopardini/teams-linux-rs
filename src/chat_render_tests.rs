@@ -197,13 +197,13 @@ fn workflows_adaptive_card_renders_containers_colors_columns_and_facts() {
                 "style": "accent",
                 "bleed": true,
                 "items": [
-                    {"type": "TextBlock", "text": "🔵 Renovação de Ciclo", "weight": "Bolder", "size": "Medium"},
+                    {"type": "TextBlock", "text": "🔵 Resumo de Execução", "weight": "Bolder", "size": "Medium"},
                     {"type": "TextBlock", "text": "Rotina agendada · 2026-11-30 · cron 04:00 UTC", "size": "Small", "isSubtle": true, "spacing": "None"}
                 ]
             },
             {
                 "type": "TextBlock",
-                "text": "O que é isto: o resultado do 1º disparo de cada ciclo que venceu hoje. Mostra se o motor cobrou tudo que devia e como cada cobrança terminou.",
+                "text": "O que é isto: resumo demonstrativo da primeira execução diária do pipeline de exemplo e do desfecho de cada lote processado.",
                 "size": "Small",
                 "isSubtle": true,
                 "wrap": true
@@ -225,13 +225,13 @@ fn workflows_adaptive_card_renders_containers_colors_columns_and_facts() {
                     ]},
                     {"type": "Column", "width": "stretch", "items": [
                         {"type": "TextBlock", "text": "68.9%", "size": "ExtraLarge", "weight": "Bolder", "horizontalAlignment": "Center"},
-                        {"type": "TextBlock", "text": "Sucesso de pagamento", "size": "Small", "isSubtle": true, "horizontalAlignment": "Center", "spacing": "None"}
+                        {"type": "TextBlock", "text": "Taxa de conclusão", "size": "Small", "isSubtle": true, "horizontalAlignment": "Center", "spacing": "None"}
                     ]}
                 ]
             },
             {
                 "type": "TextBlock",
-                "text": "PROVISIONADAS: 185 · R$ 77.852,83",
+                "text": "AGENDADOS: 185 · 77.852 itens",
                 "size": "Small",
                 "weight": "Bolder",
                 "color": "Accent",
@@ -239,7 +239,7 @@ fn workflows_adaptive_card_renders_containers_colors_columns_and_facts() {
             },
             {
                 "type": "TextBlock",
-                "text": "Desfecho dos ciclos renovados hoje (soma = provisionadas):",
+                "text": "Desfecho dos lotes processados hoje (soma = agendados):",
                 "size": "Small",
                 "isSubtle": true,
                 "spacing": "None"
@@ -249,7 +249,7 @@ fn workflows_adaptive_card_renders_containers_colors_columns_and_facts() {
                 "columns": [
                     {"type": "Column", "width": "stretch", "items": [
                         {"type": "TextBlock", "text": "104", "size": "ExtraLarge", "weight": "Bolder", "color": "Good", "horizontalAlignment": "Center"},
-                        {"type": "TextBlock", "text": "Pagas", "size": "Small", "isSubtle": true, "horizontalAlignment": "Center", "spacing": "None"}
+                        {"type": "TextBlock", "text": "Concluídos", "size": "Small", "isSubtle": true, "horizontalAlignment": "Center", "spacing": "None"}
                     ]},
                     {"type": "Column", "width": "stretch", "items": [
                         {"type": "TextBlock", "text": "25", "size": "ExtraLarge", "weight": "Bolder", "horizontalAlignment": "Center"},
@@ -269,16 +269,16 @@ fn workflows_adaptive_card_renders_containers_colors_columns_and_facts() {
                 "type": "ColumnSet",
                 "columns": [
                     {"type": "Column", "width": "stretch", "items": [
-                        {"type": "TextBlock", "text": "✓ Entrou: **R$ 42.952,33**", "size": "Small", "color": "Good", "horizontalAlignment": "Center"}
+                        {"type": "TextBlock", "text": "✓ Processados: **42.952**", "size": "Small", "color": "Good", "horizontalAlignment": "Center"}
                     ]},
                     {"type": "Column", "width": "stretch", "items": [
-                        {"type": "TextBlock", "text": "✗ Em risco: **R$ 20.294,50**", "size": "Small", "color": "Attention", "horizontalAlignment": "Center"}
+                        {"type": "TextBlock", "text": "✗ Pendentes: **20.294**", "size": "Small", "color": "Attention", "horizontalAlignment": "Center"}
                     ]}
                 ]
             },
             {
                 "type": "TextBlock",
-                "text": "(8 canceladas no dia, fora do desfecho)",
+                "text": "(8 ignorados no dia, fora do desfecho)",
                 "size": "Small",
                 "isSubtle": true,
                 "spacing": "Small"
@@ -292,7 +292,7 @@ fn workflows_adaptive_card_renders_containers_colors_columns_and_facts() {
             },
             {
                 "type": "TextBlock",
-                "text": "DAS QUE FALHARAM HOJE",
+                "text": "DOS QUE FALHARAM HOJE",
                 "size": "Small",
                 "weight": "Bolder",
                 "color": "Accent",
@@ -308,14 +308,14 @@ fn workflows_adaptive_card_renders_containers_colors_columns_and_facts() {
             {
                 "type": "FactSet",
                 "facts": [
-                    {"title": "Entram no retry de amanhã, 11:00 UTC (só CC)", "value": "42"},
-                    {"title": "Esgotaram, mas voltam no próximo ciclo", "value": "5"},
-                    {"title": "Esgotaram no ÚLTIMO ciclo (não voltam)", "value": "0"}
+                    {"title": "Entram na fila de amanhã, 11:00 UTC", "value": "42"},
+                    {"title": "Esgotaram, mas voltam na próxima janela", "value": "5"},
+                    {"title": "Esgotaram na última janela (não voltam)", "value": "0"}
                 ]
             },
             {
                 "type": "TextBlock",
-                "text": "RECUSAS POR CAUSA",
+                "text": "ERROS POR CAUSA",
                 "size": "Small",
                 "weight": "Bolder",
                 "color": "Accent",
@@ -323,7 +323,7 @@ fn workflows_adaptive_card_renders_containers_colors_columns_and_facts() {
             },
             {
                 "type": "TextBlock",
-                "text": "• 18x · 1016 · Saldo insuficiente\n• 9x · 1007 · Bloqueado/restrito\n• 7x · 2000 · Não autorizado\n• 3x · 5000\n• 3x · 9200 · Erro externo irreversível\n• 2x · 1040",
+                "text": "• 18x · 1016 · Limite atingido\n• 9x · 1007 · Bloqueado/restrito\n• 7x · 2000 · Não autorizado\n• 3x · 5000\n• 3x · 9200 · Erro externo irreversível\n• 2x · 1040",
                 "size": "Small",
                 "wrap": true
             },
@@ -587,7 +587,7 @@ fn composer_multiline_selection_supports_out_of_bounds_drag_autoscroll_shift_cli
     let sample = concat!(
         "Bruno, tudo bem? Tenho 3 itens de revisão que saíram da validação da DEMO-1248 (sincronização de filas) e que precisam de uma decisão da equipe: manter ou arquivar cada entrada.\n",
         "\n",
-        "  Contexto: os 3 registros foram pausados automaticamente no serviço por causa de um ajuste na regra antiga, em que qualquer erro pausava o agendamento (corrigida na DEMO-1181). Nenhuma equipe pediu pausa. Só que a fila\n",
+        "  Contexto: os 3 registros foram pausados automaticamente no serviço por causa de um ajuste na regra antiga, em que qualquer erro pausava o agendamento (corrigido na DEMO-1181). Nenhuma equipe pediu pausa. Só que a fila\n",
         "  continuou ativa no agendador, então o registro aparece pausado no painel e a tarefa ainda pode disparar.\n",
         "\n",
         "  1) ITEM 1001 – lote demo_AAA11111\n",
@@ -597,11 +597,11 @@ fn composer_multiline_selection_supports_out_of_bounds_drag_autoscroll_shift_cli
         "  2) ITEM 1002 – lote demo_BBB22222\n",
         "  - Concluiu 10 das 12 etapas. Os 2 ajustes (03/09 e 03/11) foram de execução duplicada, ou seja, o fluxo não foi encerrado.\n",
         "  - Hoje está pausado na fila, sem disparos.\n",
-        "  - Tudo indica que deveria continuar ativa, mas vale confirmar com o cliente.\n",
+        "  - Tudo indica que deveria continuar ativo, mas vale confirmar com a equipe.\n",
         "\n",
         "  3) ITEM 1003 – lote demo_CCC33333 (anual)\n",
         "  - A janela de 2025 foi revertida por execução duplicada e a de 2026 por ajuste de teste.\n",
-        "  - Próxima tentativa só em 17/06/2027, então não é urgente."
+        "  - Próxima execução só em 17/06/2027, então não é urgente."
     );
     let mut renderer = headless_renderer();
     let mut state = TeamsApp::from_client_id(String::new());
@@ -962,7 +962,7 @@ fn composer_multiline_selection_supports_out_of_bounds_drag_autoscroll_shift_cli
             mouse::Cursor::Available(tenho_pt),
         )),
     );
-    let drag_word_pt = iced::Point::new(bounds.x + 215.0, bounds.y + 20.0); // mid "casos"
+    let drag_word_pt = iced::Point::new(bounds.x + 215.0, bounds.y + 20.0); // mid "itens"
     dispatch(
         &mut state,
         &mut tree,
@@ -974,7 +974,7 @@ fn composer_multiline_selection_supports_out_of_bounds_drag_autoscroll_shift_cli
     );
     let word_drag_sel = state.composer_content.selection().unwrap_or_default();
     assert_eq!(
-        word_drag_sel, "Tenho 3 casos",
+        word_drag_sel, "Tenho 3 itens",
         "double-click + drag must extend cleanly by whole words"
     );
     dispatch(
