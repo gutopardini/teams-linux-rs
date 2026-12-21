@@ -82,6 +82,7 @@ struct HandState {
 struct Person {
     id: String,
     label: String,
+    version: Option<u64>,
     audio_msis: Vec<u32>,
     #[cfg(feature = "libwebrtc-av")]
     video_msi: Option<u32>,
@@ -102,6 +103,10 @@ pub struct Roster {
     self_mri: String,
     people: Vec<Person>,
     endpoints: BTreeMap<(String, String), Endpoint>,
+    /// Highest `version` observed when a participant left (`state: "inactive"`),
+    /// matching Teams `tombstoneSequence` so out-of-order older deltas cannot
+    /// resurrect a departed participant.
+    tombstones: BTreeMap<String, u64>,
     /// `(participant id, state id)` pairs already lowered. The calling service
     /// often echoes the same `raiseHands` state once more after `removeState`.
     /// That echo must not put the hand back in the queue. A new state id does.
@@ -114,6 +119,7 @@ impl Roster {
             self_mri,
             people: Vec::new(),
             endpoints: BTreeMap::new(),
+            tombstones: BTreeMap::new(),
             dismissed_hands: Vec::new(),
         }
     }
@@ -435,8 +441,23 @@ fn apply_root(roster: &mut Roster, root: &Value) {
             continue;
         }
         if leaves(value) {
+            if let Some(version) = parse_version(value) {
+                if roster.is_stale_participant(&id, version) {
+                    continue;
+                }
+                roster.tombstones.insert(id.to_ascii_lowercase(), version);
+            }
             roster.people.retain(|person| person.id != id);
             continue;
+        }
+        if let Some(version) = parse_version(value) {
+            if roster.is_stale_participant(&id, version) {
+                if full {
+                    seen.push(id.clone());
+                }
+                continue;
+            }
+            roster.tombstones.remove(&id.to_ascii_lowercase());
         }
         seen.push(id.clone());
         let parsed = parse_person(&id, value, &roster.self_mri);
@@ -471,7 +492,7 @@ fn leaves(value: &Value) -> bool {
         return true;
     }
     let state = str_field(value, &["state", "status"]).unwrap_or_default();
-    if ["disconnected", "left", "removed", "terminated", "departed"]
+    if ["disconnected", "left", "removed", "terminated", "departed", "inactive"]
         .iter()
         .any(|marker| state.eq_ignore_ascii_case(marker))
     {
@@ -480,6 +501,29 @@ fn leaves(value: &Value) -> bool {
     // Empty endpoints can mean lobby or pre-media state. Departure requires
     // an explicit terminal state; a later full roster will drop stale entries.
     false
+}
+
+fn parse_version(value: &Value) -> Option<u64> {
+    value.get("version").and_then(parse_rank).filter(|&v| v > 0)
+}
+
+impl Roster {
+    fn is_stale_participant(&self, id: &str, version: u64) -> bool {
+        let key = id.to_ascii_lowercase();
+        if let Some(&tombstone) = self.tombstones.get(&key) {
+            if version <= tombstone {
+                return true;
+            }
+        }
+        if let Some(current) = self.people.iter().find(|p| p.id.eq_ignore_ascii_case(id)) {
+            if let Some(current_version) = current.version {
+                if version <= current_version {
+                    return true;
+                }
+            }
+        }
+        false
+    }
 }
 
 fn parse_person(id: &str, value: &Value, self_mri: &str) -> Person {
@@ -493,6 +537,7 @@ fn parse_person(id: &str, value: &Value, self_mri: &str) -> Person {
     let mut person = Person {
         id: id.to_owned(),
         label,
+        version: parse_version(value),
         audio_msis: Vec::new(),
         #[cfg(feature = "libwebrtc-av")]
         video_msi: None,
@@ -604,13 +649,16 @@ fn merge(current: &mut Person, incoming: Person, value: &Value, full: bool) {
     if incoming.is_waiting.is_some() {
         current.is_waiting = incoming.is_waiting;
     }
-    if has_published_states_field(value) {
+    if incoming.version.is_some() {
+        current.version = incoming.version;
+    }
+    if is_complete_participant_record(value, full) {
+        // In Teams Delta rosters, each participant entry with `version`, `state`,
+        // or both `details` + `endpoints` is a full participant snapshot
+        // (`Oo.fromRoster` in `calling-pluginless`): omitting `publishedStates`
+        // there means the participant currently has no published states (hand
+        // lowered). Minimal partial patches without those markers keep the hand.
         current.hand = incoming.hand;
-    } else if full {
-        // A full roster is the whole participant, not a media patch. An omitted
-        // `publishedStates` there means the hand is down. Deltas omit the field
-        // on mute and video updates and must keep the previous hand.
-        current.hand = HandState::default();
     }
     if incoming.meeting_role != MeetingRole::Unknown {
         current.meeting_role = incoming.meeting_role;
@@ -646,6 +694,13 @@ fn service_participant(id: &str, value: &Value) -> bool {
         .unwrap_or_default()
         .to_ascii_lowercase();
     matches!(kind.as_str(), "application" | "bot" | "server")
+}
+
+fn is_complete_participant_record(value: &Value, full: bool) -> bool {
+    full || has_published_states_field(value)
+        || value.get("version").is_some()
+        || value.get("state").is_some()
+        || (value.get("details").is_some() && value.get("endpoints").is_some())
 }
 
 fn has_published_states_field(value: &Value) -> bool {
@@ -1445,5 +1500,87 @@ mod tests {
             }
         }));
         assert_eq!(roster.sole_remote_unmuted_participant(), None);
+    }
+
+    #[test]
+    fn delta_participant_snapshot_omitting_published_states_lowers_hand_and_rejects_stale_versions() {
+        let mut roster = Roster::new("8:orgid:self".into());
+        roster.apply(&serde_json::json!({
+            "type": "Delta",
+            "sequenceNumber": 10,
+            "participants": {
+                "8:orgid:remote-a": {
+                    "state": "active",
+                    "version": 10,
+                    "details": {"displayName": "Remote Participant"},
+                    "publishedStates": [{"stateType": "raiseHands", "stateId": "st-r1", "typeRank": 1}],
+                    "endpoints": {"e1": {"call": {}}}
+                }
+            }
+        }));
+        assert!(roster.faces().iter().any(|f| f.participant_id == "8:orgid:remote-a" && f.hand_raised));
+
+        // When a remote participant lowers their hand, Teams sends a Delta with the updated full
+        // participant object (version 11, state active) and omits `publishedStates`.
+        roster.apply(&serde_json::json!({
+            "type": "Delta",
+            "sequenceNumber": 11,
+            "participants": {
+                "8:orgid:remote-a": {
+                    "state": "active",
+                    "version": 11,
+                    "details": {"displayName": "Remote Participant"},
+                    "endpoints": {"e1": {"call": {}}}
+                }
+            }
+        }));
+        let remote = roster.faces().into_iter().find(|f| f.participant_id == "8:orgid:remote-a").unwrap();
+        assert!(!remote.hand_raised, "omitted publishedStates on Delta participant snapshot must clear hand");
+
+        // An out-of-order older version (version 10) must not resurrect the lowered hand.
+        roster.apply(&serde_json::json!({
+            "type": "Delta",
+            "sequenceNumber": 10,
+            "participants": {
+                "8:orgid:remote-a": {
+                    "state": "active",
+                    "version": 10,
+                    "details": {"displayName": "Remote Participant"},
+                    "publishedStates": [{"stateType": "raiseHands", "stateId": "st-r1", "typeRank": 1}],
+                    "endpoints": {"e1": {"call": {}}}
+                }
+            }
+        }));
+        let remote = roster.faces().into_iter().find(|f| f.participant_id == "8:orgid:remote-a").unwrap();
+        assert!(!remote.hand_raised, "stale participant version must be ignored");
+
+        // `state: "inactive"` removes the participant and tombstones older versions.
+        roster.apply(&serde_json::json!({
+            "type": "Delta",
+            "sequenceNumber": 12,
+            "participants": {
+                "8:orgid:remote-a": {
+                    "state": "inactive",
+                    "version": 12,
+                    "details": {"displayName": "Remote Participant"}
+                }
+            }
+        }));
+        assert!(roster.faces().iter().all(|f| f.participant_id != "8:orgid:remote-a"));
+
+        // Older active version after departure must not resurrect the participant.
+        roster.apply(&serde_json::json!({
+            "type": "Delta",
+            "sequenceNumber": 11,
+            "participants": {
+                "8:orgid:remote-a": {
+                    "state": "active",
+                    "version": 11,
+                    "details": {"displayName": "Remote Participant"},
+                    "endpoints": {"e1": {"call": {}}}
+                }
+            }
+        }));
+        assert!(roster.faces().iter().all(|f| f.participant_id != "8:orgid:remote-a"));
     }
 }

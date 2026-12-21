@@ -1,4 +1,4 @@
-use super::{AccessToken, TeamsSession};
+use super::TeamsSession;
 
 /// Call services negotiate a token type for a specific source. Keep these
 /// separate from Graph so a Graph grant can never satisfy a call request.
@@ -37,6 +37,16 @@ pub(crate) struct CallingToken {
 }
 
 impl CallingToken {
+    #[cfg(test)]
+    pub(crate) fn fixture(token_type: CallingTokenType, value: &str, expires_in_secs: u64) -> Self {
+        Self {
+            source: CallingTokenSource::TrouterCallingWeb,
+            token_type,
+            value: value.to_owned(),
+            expires_in_secs,
+        }
+    }
+
     #[allow(dead_code)]
     pub(crate) fn expose_to_transport(&self) -> &str {
         &self.value
@@ -109,6 +119,18 @@ impl TeamsSession {
         crate::call_relay::RelayRequest::commercial(&self.config.authz_url,token)
     }
 
+    fn calling_token_refresher(&self) -> crate::call_session::TokenRefresher {
+        let session = self.clone();
+        std::sync::Arc::new(move |force_renew| {
+            session.calling_token(CallingTokenRequest {
+                source: CallingTokenSource::TrouterCallingWeb,
+                supported_types: &[CallingTokenType::Skype],
+                challenge: None,
+                force_renew,
+            })
+        })
+    }
+
     /// Reuse this authenticated Teams session and its regional discovery only.
     /// No Graph grant, browser, hardcoded cloud or application identity.
     pub(crate) fn native_meeting_transport(
@@ -139,7 +161,8 @@ impl TeamsSession {
             .map_err(|_| "Rota regional de chamada inválida.")?;
         let transport = route
             .transport(token)
-            .map_err(|_| "Credencial de chamada indisponível.")?;
+            .map_err(|_| "Credencial de chamada indisponível.")?
+            .with_token_refresher(self.calling_token_refresher());
         Ok((route, transport))
     }
 
@@ -158,6 +181,7 @@ impl TeamsSession {
         let origin = crate::call_session::ServiceOrigin::from_calling_url(url)
             .map_err(|_| "Rota de chamada inválida.")?;
         crate::call_session::CallTransport::new(origin, token)
+            .map(|transport| transport.with_token_refresher(self.calling_token_refresher()))
             .map_err(|_| "Credencial de chamada indisponível.".to_owned())
     }
 
@@ -189,7 +213,7 @@ impl TeamsSession {
         for token_type in &request.supported_types[..fallback_limit] {
             let (value, expires_in_secs) = match token_type {
                 CallingTokenType::Aad => {
-                    if request.force_renew || !tokens.aad.valid() {
+                    if request.force_renew || !tokens.aad.valid_for(super::NATIVE_TOKEN_MARGIN) {
                         tokens.aad = self
                             .refresh_grant(&mut tokens, &self.config.scope, "Token AAD de chamada")
                             .map_err(CallingTokenError::RenewalFailed)?;
@@ -200,7 +224,11 @@ impl TeamsSession {
                     if request.force_renew {
                         tokens.skype = None;
                     }
-                    if !tokens.skype.as_ref().is_some_and(AccessToken::valid) {
+                    if !tokens
+                        .skype
+                        .as_ref()
+                        .is_some_and(|token| token.valid_for(super::NATIVE_TOKEN_MARGIN))
+                    {
                         self.ensure_skype(&mut tokens)
                             .map_err(CallingTokenError::RenewalFailed)?;
                     }
