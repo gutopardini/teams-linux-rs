@@ -1244,6 +1244,7 @@ pub struct RecentChatEventFingerprints {
 
 #[derive(Debug, Clone)]
 struct RecentMessageEdit {
+    importance: Option<ost::api::MessageImportance>,
     conversation_id: String,
     message_id: String,
     body: String,
@@ -1259,10 +1260,20 @@ pub struct RecentMessageEdits {
 }
 
 impl RecentMessageEdits {
-    pub fn remember_rich(&mut self,conversation_id:&str,message_id:&str,body:&str,document:Option<std::sync::Arc<crate::message_body::Document>>)->bool {
+    pub fn remember_rich(
+        &mut self,
+        conversation_id: &str,
+        message_id: &str,
+        body: &str,
+        document: Option<std::sync::Arc<crate::message_body::Document>>,
+        importance: ost::api::MessageImportance,
+    ) -> bool {
         if document.as_ref().is_some_and(|doc|doc.estimated_heap_bytes()>64*1024) {return false;}
         if !self.remember(conversation_id,message_id,body) {return false;}
-        if let Some(entry)=self.entries.back_mut() {entry.document=document;}
+        if let Some(entry) = self.entries.back_mut() {
+            entry.document = document;
+            entry.importance = Some(importance);
+        }
         true
     }
     pub fn remember(&mut self, conversation_id: &str, message_id: &str, body: &str) -> bool {
@@ -1288,6 +1299,7 @@ impl RecentMessageEdits {
             entry.conversation_id != conversation_id || entry.message_id != message_id
         });
         self.entries.push_back(RecentMessageEdit {
+            importance: None,
             conversation_id: conversation_id.to_owned(),
             message_id: message_id.to_owned(),
             body: body.to_owned(),
@@ -1322,11 +1334,15 @@ impl RecentMessageEdits {
                 continue;
             };
             let entry = &self.entries[index];
-            if message.is_deleted || !message.is_mine || (message.body == entry.body && (entry.document.is_none() || message.rich==entry.document)) {
+            let matches = message.body == entry.body
+                && (entry.document.is_none() || message.rich == entry.document)
+                && entry.importance.is_none_or(|value| value == message.importance);
+            if message.is_deleted || !message.is_mine || matches {
                 confirmed.insert((entry.conversation_id.clone(), entry.message_id.clone()));
             } else {
                 message.body.clone_from(&entry.body);
                 message.rich.clone_from(&entry.document);
+                if let Some(value) = entry.importance { message.importance = value; }
             }
         }
         self.entries.retain(|entry| {
@@ -1649,7 +1665,7 @@ mod tests {
     fn formatted_edit_keeps_its_document_until_the_server_echo_confirms_it() {
         let document=std::sync::Arc::new(crate::message_body::Document::from_html("<p><b>Changed</b></p>").unwrap());
         let mut edits=RecentMessageEdits::default();
-        assert!(edits.remember_rich("chat","message","Changed",Some(document.clone())));
+        assert!(edits.remember_rich("chat","message","Changed",Some(document.clone()), Default::default()));
         let mut page=vec![GraphMessage{id:"message".into(),body:"Changed".into(),is_mine:true,..Default::default()}];
         edits.reconcile_page("chat",&mut page);
         assert_eq!(page[0].rich,Some(document));

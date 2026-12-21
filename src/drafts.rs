@@ -5,7 +5,7 @@ use sha2::{Digest, Sha256};
 #[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt;
 use std::{
-    collections::{BTreeSet, HashMap},
+    collections::{BTreeSet, HashMap, HashSet},
     fs::{self, OpenOptions},
     io::Write,
     path::{Path, PathBuf},
@@ -22,6 +22,7 @@ const MAX_STORED_IMAGE_TOTAL: usize = 128 * 1024 * 1024;
 pub struct DraftSnapshot {
     pub text: HashMap<String, String>,
     pub formatting: HashMap<String, ComposerFormatting>,
+    pub important: HashSet<String>,
     pub images: HashMap<String, Vec<images::StagedImage>>,
 }
 
@@ -29,6 +30,7 @@ pub struct DraftSnapshot {
 pub struct LoadedDrafts {
     pub text: HashMap<String, String>,
     pub formatting: HashMap<String, ComposerFormatting>,
+    pub important: HashSet<String>,
     pub images: HashMap<String, Vec<images::StagedImage>>,
     pub skipped_images: usize,
 }
@@ -51,6 +53,8 @@ struct DraftRecord {
     text: String,
     #[serde(default)]
     formatting: ComposerFormatting,
+    #[serde(default)]
+    important: bool,
     #[serde(default)]
     images: Vec<StoredImage>,
 }
@@ -115,7 +119,12 @@ impl DraftStore {
                 continue;
             }
             normalize_formatting(&mut record.formatting, &record.text);
-            loaded.text.insert(record.key.clone(), record.text);
+            if record.important {
+                loaded.important.insert(record.key.clone());
+            }
+            if !record.text.is_empty() {
+                loaded.text.insert(record.key.clone(), record.text);
+            }
             if !record.formatting.is_empty() {
                 loaded
                     .formatting
@@ -177,6 +186,7 @@ impl DraftStore {
         let mut keys = BTreeSet::new();
         keys.extend(snapshot.text.keys().cloned());
         keys.extend(snapshot.formatting.keys().cloned());
+        keys.extend(snapshot.important.iter().cloned());
         keys.extend(snapshot.images.keys().cloned());
         if keys.len() > MAX_DRAFTS {
             return Err("Há rascunhos demais para salvar localmente.".into());
@@ -193,7 +203,7 @@ impl DraftStore {
                 .get(&key)
                 .map(Vec::as_slice)
                 .unwrap_or_default();
-            if text.is_empty() && formatting.is_empty() && pictures.is_empty() {
+            if text.is_empty() && formatting.is_empty() && pictures.is_empty() && !snapshot.important.contains(&key) {
                 continue;
             }
             if key.len() > 8192 || pictures.len() > images::MAX_IMAGES {
@@ -224,10 +234,12 @@ impl DraftStore {
                     uploaded: picture.uploaded,
                 });
             }
+            let important = snapshot.important.contains(&key);
             records.push(DraftRecord {
                 key,
                 text,
                 formatting,
+                important,
                 images: stored_images,
             });
         }
@@ -418,6 +430,7 @@ mod tests {
         let store = temp_store("roundtrip");
         let snapshot = DraftSnapshot {
             text: HashMap::from([("chat:one".into(), "Olá 👋".into())]),
+            important: HashSet::from(["chat:one".into()]),
             formatting: HashMap::from([(
                 "chat:one".into(),
                 ComposerFormatting {
@@ -455,11 +468,28 @@ mod tests {
         let loaded = store.load().unwrap();
         assert_eq!(loaded.text, snapshot.text);
         assert_eq!(loaded.formatting, snapshot.formatting);
+        assert_eq!(loaded.important, snapshot.important);
         assert!(loaded.images.is_empty());
         assert_eq!(loaded.skipped_images, 0);
 
         store.save(&DraftSnapshot::default()).unwrap();
-        assert!(store.load().unwrap().text.is_empty());
+        let empty = store.load().unwrap();
+        assert!(empty.text.is_empty());
+        assert!(empty.important.is_empty());
+        let _ = fs::remove_dir_all(&store.directory);
+    }
+
+    #[test]
+    fn important_without_text_remains_a_valid_delivery_option() {
+        let store = temp_store("important-empty");
+        let snapshot = DraftSnapshot {
+            important: HashSet::from(["chat:empty".into()]),
+            ..Default::default()
+        };
+        store.save(&snapshot).unwrap();
+        let loaded = store.load().unwrap();
+        assert!(loaded.text.is_empty());
+        assert_eq!(loaded.important, snapshot.important);
         let _ = fs::remove_dir_all(&store.directory);
     }
 

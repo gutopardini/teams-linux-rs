@@ -78,6 +78,14 @@ pub(crate) enum Icon {
     CalendarAdd,
     EmojiClock,
     EmojiEdit,
+    ComposeFormat,
+    ComposeEmoji,
+    ComposeAttach,
+    ComposeSend,
+    ComposeAdd,
+    Importance,
+    LoopComponent,
+    VideoClip,
     EmojiFace,
     EmojiHands,
     EmojiPeople,
@@ -90,9 +98,14 @@ pub(crate) enum Icon {
     AudioWave,
     CallEnd,
     ShareScreen,
+    Forward,
+    Pin,
+    Mail,
+    Unread,
+    Translate,
 }
 
-const ICONS: [Icon; 80] = [
+const ICONS: [Icon; 93] = [
     Icon::Camera,
     Icon::CameraOff,
     Icon::Microphone,
@@ -161,6 +174,14 @@ const ICONS: [Icon; 80] = [
     Icon::CalendarAdd,
     Icon::EmojiClock,
     Icon::EmojiEdit,
+    Icon::ComposeFormat,
+    Icon::ComposeEmoji,
+    Icon::ComposeAttach,
+    Icon::ComposeSend,
+    Icon::ComposeAdd,
+    Icon::Importance,
+    Icon::LoopComponent,
+    Icon::VideoClip,
     Icon::EmojiFace,
     Icon::EmojiHands,
     Icon::EmojiPeople,
@@ -173,6 +194,11 @@ const ICONS: [Icon; 80] = [
     Icon::AudioWave,
     Icon::CallEnd,
     Icon::ShareScreen,
+    Icon::Forward,
+    Icon::Pin,
+    Icon::Mail,
+    Icon::Unread,
+    Icon::Translate,
 ];
 
 fn icon_bytes(icon: Icon) -> &'static [u8] {
@@ -245,6 +271,14 @@ fn icon_bytes(icon: Icon) -> &'static [u8] {
         Icon::Preview => include_bytes!("../assets/icons/preview.svg"),
         Icon::EmojiEdit => include_bytes!("../assets/icons/emoji-edit.svg"),
         Icon::EmojiClock => include_bytes!("../assets/icons/emoji-clock.svg"),
+        Icon::ComposeFormat => include_bytes!("../assets/icons/compose-format.svg"),
+        Icon::ComposeEmoji => include_bytes!("../assets/icons/compose-emoji.svg"),
+        Icon::ComposeAttach => include_bytes!("../assets/icons/compose-attach.svg"),
+        Icon::ComposeSend => include_bytes!("../assets/icons/compose-send.svg"),
+        Icon::ComposeAdd => include_bytes!("../assets/icons/compose-add.svg"),
+        Icon::Importance => include_bytes!("../assets/icons/importance.svg"),
+        Icon::LoopComponent => include_bytes!("../assets/icons/loop-component.svg"),
+        Icon::VideoClip => include_bytes!("../assets/icons/video-clip.svg"),
         Icon::EmojiFace => include_bytes!("../assets/icons/emoji-face.svg"),
         Icon::EmojiHands => include_bytes!("../assets/icons/emoji-hands.svg"),
         Icon::EmojiPeople => include_bytes!("../assets/icons/emoji-people.svg"),
@@ -257,6 +291,11 @@ fn icon_bytes(icon: Icon) -> &'static [u8] {
         Icon::AudioWave => include_bytes!("../assets/icons/audio-wave.svg"),
         Icon::CallEnd => include_bytes!("../assets/icons/call-end.svg"),
         Icon::ShareScreen => include_bytes!("../assets/icons/share-screen.svg"),
+        Icon::Forward => include_bytes!("../assets/icons/forward.svg"),
+        Icon::Pin => include_bytes!("../assets/icons/pin.svg"),
+        Icon::Mail => include_bytes!("../assets/icons/mail.svg"),
+        Icon::Unread => include_bytes!("../assets/icons/unread.svg"),
+        Icon::Translate => include_bytes!("../assets/icons/translate.svg"),
     }
 }
 
@@ -384,7 +423,7 @@ pub(crate) fn reaction_glyph(emoji: &str, size: f32) -> Element<'static, AppMess
 }
 
 /// One reaction, drawn as a circle. The color bitmap hangs off the left of its
-/// advance, so the line box is shifted until the face meets the middle of the ring.
+/// advance, so shift the line box to center the face inside the button.
 pub(crate) fn single_reaction_glyph(emoji: &str, bounds: f32) -> Element<'static, AppMessage> {
     let face = (bounds * 16.0 / 26.0).round().max(12.0);
     let nudge = 1.0;
@@ -405,21 +444,26 @@ pub(crate) fn single_reaction_glyph(emoji: &str, bounds: f32) -> Element<'static
 pub(crate) fn reaction_chip_style(
     selected: bool,
 ) -> impl Fn(&Theme, button::Status) -> button::Style {
-    move |theme, status| {
-        let mut style = ui_button(
-            if selected { Tone::Selected } else { Tone::Surface },
-            Tone::Hover,
-            Tone::Text,
-            13.0,
-        )(theme, status);
-        style.border = Border::default().rounded(13).width(if selected { 1.5 } else { 1.0 }).color(
-            tone(
-                theme,
-                if selected { Tone::Accent } else { Tone::MenuBorder },
-            ),
-        );
-        style
+    ui_button(
+        if selected { Tone::Outgoing } else { Tone::Surface },
+        Tone::Hover,
+        Tone::Text,
+        13.0,
+    )
+}
+
+pub(crate) fn message_actions_style(theme: &Theme) -> container::Style {
+    container::Style {
+        border: Border::default().rounded(4),
+        ..message_popup_style(theme)
     }
+}
+
+pub(crate) const REACTION_SIZE: f32 = 20.0;
+
+// The smiley occupies 21 of the SVG's 24 units, while the emoji font fills its box.
+pub(crate) fn add_reaction_icon_size(face: f32) -> f32 {
+    (face * 24.0 / 21.0).round()
 }
 
 pub(crate) fn message_action_icon(
@@ -427,10 +471,33 @@ pub(crate) fn message_action_icon(
     label: impl Into<std::borrow::Cow<'static, str>>,
     action: Option<AppMessage>,
 ) -> Element<'static, AppMessage> {
-    let quote = matches!(&icon, Icon::QuoteReply);
+    action_button(icon, label.into(), action, Tone::Secondary)
+}
+
+pub(crate) fn more_message_actions(id: String, open: bool) -> Element<'static, AppMessage> {
+    action_button(
+        Icon::More,
+        tr("More options").into(),
+        Some(AppMessage::OpenMessageMenu(id)),
+        if open { Tone::Accent } else { Tone::Secondary },
+    )
+}
+
+fn action_button(
+    icon: Icon,
+    label: std::borrow::Cow<'static, str>,
+    action: Option<AppMessage>,
+    role: Tone,
+) -> Element<'static, AppMessage> {
+    let role = if action.is_some() { role } else { Tone::Muted };
+    let size = match icon {
+        Icon::Reaction => add_reaction_icon_size(REACTION_SIZE),
+        Icon::Edit | Icon::More | Icon::QuoteReply => 20.0,
+        _ => 18.0,
+    };
     hint(
         button(
-            container(icon_tone(icon, Tone::Secondary, if quote { 20.0 } else { 18.0 }))
+            container(icon_tone(icon, role, size))
                 .width(Fill)
                 .height(Fill)
                 .center_x(Fill)
@@ -441,7 +508,7 @@ pub(crate) fn message_action_icon(
         .padding(0)
         .on_press_maybe(action)
         .style(ui_button(Tone::Transparent, Tone::Hover, Tone::Text, 4.0)),
-        label.into(),
+        label,
     )
 }
 
@@ -560,7 +627,7 @@ fn tinted_svg(source: &[u8], color: Color) -> svg::Handle {
 pub(crate) fn toolbar_icon(icon_type: Icon) -> Element<'static, AppMessage> {
     let label = match icon_type {
         Icon::Calls => tr("Calls are in development"),
-        Icon::NewChat => tr("New chat"),
+        Icon::NewChat => tr("New message"),
         Icon::Search => tr("Search in this conversation is in development"),
         _ => tr("More options are in development"),
     };
@@ -576,6 +643,18 @@ pub(crate) fn toolbar_icon(icon_type: Icon) -> Element<'static, AppMessage> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reactions_are_borderless_and_keep_selection_visible() {
+        for theme in [Theme::Light, Theme::Dark] {
+            assert_eq!(message_actions_style(&theme).border.width, 0.0);
+            let regular = reaction_chip_style(false)(&theme, button::Status::Active);
+            let selected = reaction_chip_style(true)(&theme, button::Status::Active);
+            assert_eq!(regular.border.width, 0.0);
+            assert_eq!(selected.border.width, 0.0);
+            assert_ne!(regular.background, selected.background);
+        }
+    }
 
     #[test]
     fn icon_order_matches_discriminant() {

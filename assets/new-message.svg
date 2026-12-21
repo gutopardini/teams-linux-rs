@@ -1,0 +1,24 @@
+<svg viewBox="0 0 240 240" xmlns="http://www.w3.org/2000/svg" width="240" height="240">
+  <defs>
+    <linearGradient id="bubble" x1=".85" y1=".14" x2=".12" y2=".9">
+      <stop stop-color="#585762"/><stop offset=".55" stop-color="#444350"/><stop offset="1" stop-color="#8063ad"/>
+    </linearGradient>
+    <linearGradient id="reply" x1=".2" y1="0" x2=".75" y2="1">
+      <stop stop-color="#ffe589"/><stop offset=".6" stop-color="#fab221"/><stop offset="1" stop-color="#ffde53"/>
+    </linearGradient>
+    <radialGradient id="violet" cx=".62" cy=".24" r=".79">
+      <stop stop-color="#f3deff"/><stop offset=".72" stop-color="#9253ed"/><stop offset="1" stop-color="#ea83ea"/>
+    </radialGradient>
+    <radialGradient id="lime" cx=".62" cy=".24" r=".79">
+      <stop stop-color="#f4ff9b"/><stop offset=".72" stop-color="#93b53f"/><stop offset="1" stop-color="#c0cf68"/>
+    </radialGradient>
+    <radialGradient id="gold" cx=".62" cy=".24" r=".79">
+      <stop stop-color="#fff4ab"/><stop offset=".72" stop-color="#f6a000"/><stop offset="1" stop-color="#ffcf4a"/>
+    </radialGradient>
+  </defs>
+  <path fill="url(#bubble)" d="M44 190A101 101 0 1 1 78 213L45 226Q35 230 38 219Z"/>
+  <path fill="#242131" opacity=".4" d="M103 157Q103 114 157 81V56L213 92 157 139V118Q133 145 103 157"/>
+  <path fill="url(#reply)" d="M103 144Q102 96 156 72V46L213 83 156 126V104Q138 140 103 144"/>
+  <g fill="#241e36" opacity=".5"><ellipse cx="28" cy="145" rx="12" ry="17"/><ellipse cx="57" cy="145" rx="12" ry="17"/><ellipse cx="86" cy="145" rx="12" ry="17"/></g>
+  <circle cx="22" cy="135" r="13" fill="url(#violet)"/><circle cx="51" cy="135" r="13" fill="url(#lime)"/><circle cx="80" cy="135" r="13" fill="url(#gold)"/>
+</svg>

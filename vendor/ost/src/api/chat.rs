@@ -832,6 +832,17 @@ pub async fn thread_reply_rich_with_client_id(
     body_html: &str,
     client_message_id: &str,
 ) -> Result<SentMessage> {
+    thread_reply_with_importance(client, channel_id, root_id, body_html, client_message_id, MessageImportance::Normal).await
+}
+
+pub async fn thread_reply_with_importance(
+    client: &TeamsClient,
+    channel_id: &str,
+    root_id: &str,
+    body_html: &str,
+    client_message_id: &str,
+    importance: MessageImportance,
+) -> Result<SentMessage> {
     if !is_channel_conversation_id(channel_id) {
         bail!("not a channel conversation id");
     }
@@ -842,13 +853,9 @@ pub async fn thread_reply_rich_with_client_id(
         bail!("empty message body");
     }
     let url = thread_reply_url(&client.chat_service_url(), channel_id, root_id);
-    post_with_receipt(
-        client,
-        &url,
-        send_message_html_body(body_html),
-        client_message_id,
-    )
-    .await
+    let mut body = send_message_html_body(body_html);
+    importance.apply_to_chat(&mut body);
+    post_with_receipt(client, &url, body, client_message_id).await
 }
 
 /// The message carrying `client_message_id` in one page, if any (pure).
@@ -1807,6 +1814,19 @@ pub enum MessageImportance {
     Urgent,
 }
 
+impl MessageImportance {
+    /// Chat Service carries priority alongside mentions, files and quoted messages.
+    /// Leave ordinary messages unchanged, including payloads without properties.
+    pub fn apply_to_chat(self, body: &mut Value) {
+        let priority = match self {
+            Self::Normal => return,
+            Self::High => "high",
+            Self::Urgent => "urgent",
+        };
+        body["properties"]["importance"] = Value::from(priority);
+    }
+}
+
 /// A single message for TUI display.
 pub struct MessageInfo {
     /// Server message id; embedders match realtime edits by this.
@@ -1932,8 +1952,11 @@ fn message_property<'a>(message: &'a NativeMessage, key: &str) -> Option<&'a Val
 }
 
 fn message_importance(message: &NativeMessage) -> MessageImportance {
-    let Some(Value::String(text)) = message_property(message, "importance") else {
-        return MessageImportance::Normal;
+    let text = match message_property(message, "importance") {
+        Some(Value::String(text)) => text,
+        Some(Value::Number(n)) if n.as_u64() == Some(2) => return MessageImportance::High,
+        Some(Value::Number(n)) if n.as_u64() == Some(3) => return MessageImportance::Urgent,
+        _ => return MessageImportance::Normal,
     };
     match text.trim().to_ascii_lowercase().as_str() {
         "high" => MessageImportance::High,
