@@ -1665,6 +1665,7 @@ pub fn send(
     mut pictures: Vec<StagedImage>,
     client_id: &str,
     retry_publication: bool,
+    importance: ost::api::MessageImportance,
 ) -> Result<SendResult, SendError> {
     let mut publication_started = retry_publication;
     let outcome = (|| {
@@ -1695,6 +1696,7 @@ pub fn send(
             images,
             client_id,
             &session.account_hint().1,
+            importance,
         )
     })();
     match outcome {
@@ -1721,8 +1723,10 @@ fn publish(
     images: Vec<InlineImage>,
     client_id: &str,
     display_name: &str,
+    importance: ost::api::MessageImportance,
 ) -> Result<GraphMessage, String> {
     let mut body = message_body(caption, &images, client_id);
+    importance.apply_to_chat(&mut body);
     body["imdisplayname"] = json!(display_name);
     let rich = body["content"]
         .as_str()
@@ -1759,6 +1763,7 @@ fn publish(
         date: now.format("%d/%m/%Y").to_string(),
         author: "Você".into(),
         time: now.format("%H:%M").to_string(),
+        importance,
         body: caption.into(),
         is_mine: true,
         rich,
@@ -2842,6 +2847,7 @@ mod tests {
             let mut bytes = Vec::new();
             request.as_reader().read_to_end(&mut bytes).unwrap();
             let body: Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(body["properties"]["importance"], "high");
             assert_eq!(body["amsreferences"], json!(["0-first", "0-second"]));
             let content = body["content"].as_str().unwrap();
             assert!(content.find("0-first").unwrap() < content.find("0-second").unwrap());
@@ -2877,8 +2883,10 @@ mod tests {
             images,
             "image-batch",
             "Fixture",
+            ost::api::MessageImportance::High,
         )
         .unwrap();
+        assert_eq!(message.importance, ost::api::MessageImportance::High);
         assert_eq!(message.id, "published-two-images");
         assert_eq!(message.images[0].id, "0-first");
         assert_eq!(message.images[1].id, "0-second");
@@ -3001,6 +3009,7 @@ mod tests {
             vec![picture.remote.clone().unwrap()],
             "image-client-1",
             "Fixture",
+            Default::default(),
         )
         .unwrap();
         assert_eq!(message.id, "987");

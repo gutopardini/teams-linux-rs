@@ -54,6 +54,13 @@ pub struct ChatLivenessSignal {
     pub active_call: Option<ost::api::ActiveCallInfo>,
 }
 
+/// Pinned message list update extracted from a Trouter thread/conversation update.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChatPinnedItemsSignal {
+    pub conversation_id: String,
+    pub pinned_message_ids: Vec<String>,
+}
+
 /// A typed call event that turns the meeting recording indicator on or off.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MeetingRecordingSignal {
@@ -437,6 +444,134 @@ fn visit_chat_liveness(
         serde_json::Value::String(encoded) => {
             if let Ok(decoded) = serde_json::from_str::<serde_json::Value>(encoded) {
                 visit_chat_liveness(&decoded, depth + 1, visited, now_unix_secs, signals);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Extract `pinnedItems` updates from Trouter `ThreadUpdate`,
+/// `ConversationUpdate`, and `ConversationFullUpdate` events.
+/// Only emits a signal when the `pinnedItems` key is explicitly present so
+/// unrelated thread updates never overwrite existing pinned messages.
+pub fn chat_pinned_items_signals(payload_json: &str) -> Vec<ChatPinnedItemsSignal> {
+    if payload_json.len() > 1024 * 1024 {
+        return Vec::new();
+    }
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(payload_json) else {
+        return Vec::new();
+    };
+    let mut signals = Vec::new();
+    let mut visited = 0;
+    visit_chat_pinned_items(&value, 0, &mut visited, &mut signals);
+    signals
+}
+
+fn pinned_items_from_resource(
+    resource: &serde_json::Value,
+    depth: usize,
+) -> Option<Vec<String>> {
+    if depth > 4 {
+        return None;
+    }
+    if let Some(encoded) = resource.as_str() {
+        let decoded = serde_json::from_str::<serde_json::Value>(encoded).ok()?;
+        return pinned_items_from_resource(&decoded, depth + 1);
+    }
+    let object = resource.as_object()?;
+    for key in ["threadProperties", "properties"] {
+        if let Some(props) = object
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(key))
+            .and_then(|(_, v)| v.as_object())
+        {
+            if let Some(pinned) = props
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("pinnedItems"))
+                .map(|(_, v)| v)
+            {
+                return Some(ost::api::parse_pinned_item_ids(pinned));
+            }
+        }
+    }
+    if let Some(pinned) = object
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("pinnedItems"))
+        .map(|(_, v)| v)
+    {
+        return Some(ost::api::parse_pinned_item_ids(pinned));
+    }
+    if let Some(conversation) = object
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("conversation"))
+        .map(|(_, v)| v)
+    {
+        return pinned_items_from_resource(conversation, depth + 1);
+    }
+    None
+}
+
+fn pinned_items_event_conversation_id(event: &serde_json::Value) -> Option<String> {
+    if let Some(id) = liveness_event_conversation_id(event) {
+        return Some(id);
+    }
+    let object = event.as_object()?;
+    let resource = object
+        .iter()
+        .find(|(key, _)| key.eq_ignore_ascii_case("resource"))
+        .map(|(_, value)| value)
+        .unwrap_or(event);
+    object_string(resource, "id")
+        .filter(|id| crate::graph::is_self_chat_thread(id))
+        .map(str::to_owned)
+}
+
+fn visit_chat_pinned_items(
+    value: &serde_json::Value,
+    depth: usize,
+    visited: &mut usize,
+    signals: &mut Vec<ChatPinnedItemsSignal>,
+) {
+    if depth > MAX_CHAT_EVENT_DEPTH
+        || *visited >= MAX_CHAT_EVENT_VISITED_NODES
+        || signals.len() >= MAX_CHAT_EVENT_CONVERSATIONS
+    {
+        return;
+    }
+    *visited += 1;
+    match value {
+        serde_json::Value::Object(object) => {
+            if event_type(object).is_some_and(is_liveness_event_type) {
+                if let Some(conversation_id) = pinned_items_event_conversation_id(value) {
+                    if let Some(resource) = object
+                        .iter()
+                        .find(|(k, _)| k.eq_ignore_ascii_case("resource"))
+                        .map(|(_, v)| v)
+                    {
+                        if let Some(pinned_message_ids) = pinned_items_from_resource(resource, 0) {
+                            let signal = ChatPinnedItemsSignal {
+                                conversation_id,
+                                pinned_message_ids,
+                            };
+                            if !signals.contains(&signal) {
+                                signals.push(signal);
+                            }
+                        }
+                    }
+                }
+            }
+            for child in object.values() {
+                visit_chat_pinned_items(child, depth + 1, visited, signals);
+            }
+        }
+        serde_json::Value::Array(items) => {
+            for child in items {
+                visit_chat_pinned_items(child, depth + 1, visited, signals);
+            }
+        }
+        serde_json::Value::String(encoded) => {
+            if let Ok(decoded) = serde_json::from_str::<serde_json::Value>(encoded) {
+                visit_chat_pinned_items(&decoded, depth + 1, visited, signals);
             }
         }
         _ => {}
@@ -1244,6 +1379,7 @@ pub struct RecentChatEventFingerprints {
 
 #[derive(Debug, Clone)]
 struct RecentMessageEdit {
+    importance: Option<ost::api::MessageImportance>,
     conversation_id: String,
     message_id: String,
     body: String,
@@ -1259,10 +1395,20 @@ pub struct RecentMessageEdits {
 }
 
 impl RecentMessageEdits {
-    pub fn remember_rich(&mut self,conversation_id:&str,message_id:&str,body:&str,document:Option<std::sync::Arc<crate::message_body::Document>>)->bool {
+    pub fn remember_rich(
+        &mut self,
+        conversation_id: &str,
+        message_id: &str,
+        body: &str,
+        document: Option<std::sync::Arc<crate::message_body::Document>>,
+        importance: ost::api::MessageImportance,
+    ) -> bool {
         if document.as_ref().is_some_and(|doc|doc.estimated_heap_bytes()>64*1024) {return false;}
         if !self.remember(conversation_id,message_id,body) {return false;}
-        if let Some(entry)=self.entries.back_mut() {entry.document=document;}
+        if let Some(entry) = self.entries.back_mut() {
+            entry.document = document;
+            entry.importance = Some(importance);
+        }
         true
     }
     pub fn remember(&mut self, conversation_id: &str, message_id: &str, body: &str) -> bool {
@@ -1288,6 +1434,7 @@ impl RecentMessageEdits {
             entry.conversation_id != conversation_id || entry.message_id != message_id
         });
         self.entries.push_back(RecentMessageEdit {
+            importance: None,
             conversation_id: conversation_id.to_owned(),
             message_id: message_id.to_owned(),
             body: body.to_owned(),
@@ -1322,11 +1469,15 @@ impl RecentMessageEdits {
                 continue;
             };
             let entry = &self.entries[index];
-            if message.is_deleted || !message.is_mine || (message.body == entry.body && (entry.document.is_none() || message.rich==entry.document)) {
+            let matches = message.body == entry.body
+                && (entry.document.is_none() || message.rich == entry.document)
+                && entry.importance.is_none_or(|value| value == message.importance);
+            if message.is_deleted || !message.is_mine || matches {
                 confirmed.insert((entry.conversation_id.clone(), entry.message_id.clone()));
             } else {
                 message.body.clone_from(&entry.body);
                 message.rich.clone_from(&entry.document);
+                if let Some(value) = entry.importance { message.importance = value; }
             }
         }
         self.entries.retain(|entry| {
@@ -1649,7 +1800,7 @@ mod tests {
     fn formatted_edit_keeps_its_document_until_the_server_echo_confirms_it() {
         let document=std::sync::Arc::new(crate::message_body::Document::from_html("<p><b>Changed</b></p>").unwrap());
         let mut edits=RecentMessageEdits::default();
-        assert!(edits.remember_rich("chat","message","Changed",Some(document.clone())));
+        assert!(edits.remember_rich("chat","message","Changed",Some(document.clone()), Default::default()));
         let mut page=vec![GraphMessage{id:"message".into(),body:"Changed".into(),is_mine:true,..Default::default()}];
         edits.reconcile_page("chat",&mut page);
         assert_eq!(page[0].rich,Some(document));
@@ -2100,5 +2251,46 @@ mod tests {
             parsed[0].participant_details[0].mri.as_deref(),
             Some("8:orgid:11111111-1111-4111-8111-111111111111")
         );
+    }
+
+    #[test]
+    fn pinned_items_signals_parse_thread_updates_and_ignore_unrelated_properties() {
+        let pinned = serde_json::json!({
+            "resourceType": "ThreadUpdate",
+            "resource": {
+                "id": "19:alerts@thread.v2",
+                "threadProperties": {
+                    "pinnedItems": "[{\"itemId\":\"1727000000555\",\"itemType\":\"Message\"}]"
+                }
+            }
+        });
+        let signals = chat_pinned_items_signals(&pinned.to_string());
+        assert_eq!(signals.len(), 1);
+        assert_eq!(signals[0].conversation_id, "19:alerts@thread.v2");
+        assert_eq!(signals[0].pinned_message_ids, ["1727000000555"]);
+
+        let cleared = serde_json::json!({
+            "resourceType": "ConversationUpdate",
+            "resource": {
+                "id": "19:alerts@thread.v2",
+                "threadProperties": {
+                    "pinnedItems": "[]"
+                }
+            }
+        });
+        let cleared_signals = chat_pinned_items_signals(&cleared.to_string());
+        assert_eq!(cleared_signals.len(), 1);
+        assert!(cleared_signals[0].pinned_message_ids.is_empty());
+
+        let topic_only = serde_json::json!({
+            "resourceType": "ThreadUpdate",
+            "resource": {
+                "id": "19:alerts@thread.v2",
+                "threadProperties": {
+                    "topic": "Projeto Aurora"
+                }
+            }
+        });
+        assert!(chat_pinned_items_signals(&topic_only.to_string()).is_empty());
     }
 }

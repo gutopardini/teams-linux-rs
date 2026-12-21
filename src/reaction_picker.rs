@@ -43,7 +43,7 @@ pub fn view(state: &TeamsApp, message: &GraphMessage) -> Element<'static, AppMes
                         .width(36).height(40).padding(3).on_press_maybe((enabled || state.reaction_customizing).then_some(action))
                         .style(ui_button(Tone::Transparent,Tone::Hover,Tone::Text,4.0)),preferences::SkinTone::ALL[tone].label()));
                 }
-                container(tones).padding(6).style(message_popup_style).into()
+                container(tones).padding(6).style(icons::message_actions_style).into()
             });
             cells=cells.push(composer_popover::view_with_close(cell,popup,false,AppMessage::CloseReactionTone));
         }
@@ -90,7 +90,7 @@ pub fn view(state: &TeamsApp, message: &GraphMessage) -> Element<'static, AppMes
         ]).padding([0,18]),
         container(divider()).padding([0,10]),
         container(categories).padding([4,10]).height(60).center_y(60),
-    ]).padding(iced::Padding {bottom:3.0,..Default::default()}).width(384).style(message_popup_style).into()
+    ]).padding(iced::Padding {bottom:3.0,..Default::default()}).width(384).style(icons::message_actions_style).into()
 }
 
 #[cfg(test)]
