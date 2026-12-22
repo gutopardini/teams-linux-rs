@@ -63,17 +63,23 @@ pub fn open(state: &mut TeamsApp) -> Task<AppMessage> {
 
 // Keep locally suggested rows in place as the directory fills in their details.
 pub fn merge_people(state: &mut TeamsApp, people: Vec<PersonSearchResult>) {
+    merge_people_ranked(state, people, false);
+}
+
+// Merge directory results while preserving keyboard highlight. When the remote
+// source is M365 affinity-ranked (3S / SearchV2 / Graph /me/people), its order
+// takes precedence and any remaining local matches stay appended at the end.
+pub fn merge_people_ranked(
+    state: &mut TeamsApp,
+    people: Vec<PersonSearchResult>,
+    remote_ranked: bool,
+) {
     let selected = state
         .new_message
         .highlight
         .and_then(|i| recipients(state).get(i).cloned());
-    for person in people {
-        if let Some(existing) = state.people_search_results.iter_mut().find(|p| p.id == person.id) {
-            *existing = person;
-        } else {
-            state.people_search_results.push(person);
-        }
-    }
+    let local = std::mem::take(&mut state.people_search_results);
+    state.people_search_results = crate::merge_ranked_people(local, people, remote_ranked);
     if let Some(target) = selected {
         state.new_message.highlight = recipients(state).iter().position(|row| row == &target);
     }

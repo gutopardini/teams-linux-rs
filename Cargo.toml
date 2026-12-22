@@ -53,6 +53,7 @@ tiny_http = "0.12"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 ashpd = { version = "=0.12.0", default-features = false, features = ["tokio", "raw_handle", "wayland"] }
+smithay-clipboard = "0.7.3"
 
 [build-dependencies]
 sha2 = "0.10.9"
@@ -61,3 +62,4 @@ sha2 = "0.10.9"
 webrtc-sys = { path = "vendor/webrtc-sys" }
 iced_core = { path = "vendor/iced-core" }
 iced_graphics = { path = "vendor/iced-graphics" }
+smithay-clipboard = { path = "vendor/smithay-clipboard" }

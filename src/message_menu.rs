@@ -18,6 +18,7 @@ pub enum Action {
     Show(Page),
     Reply,
     CopyMessage,
+    CopyImage,
     CopyLink,
     Edit,
     Delete,
@@ -123,6 +124,14 @@ pub fn view(state: &TeamsApp, message: &GraphMessage) -> Element<'static, AppMes
                 Tone::Text,
             ));
         }
+        if let Some(first_image) = message.images.first() {
+            actions = actions.push(message_menu_action(
+                Icon::Copy,
+                tr("Copy image"),
+                Some(AppMessage::CopyChatImage(first_image.url.clone())),
+                Tone::Text,
+            ));
+        }
         return panel(
             actions
                 .push(message_menu_action(
@@ -164,8 +173,16 @@ pub fn view(state: &TeamsApp, message: &GraphMessage) -> Element<'static, AppMes
                     tr("Copy message"),
                     "",
                     Action::CopyMessage,
-                ))
-                .push(item(Some(Icon::Link), tr("Copy link"), "", Action::CopyLink));
+                ));
+            if !message.images.is_empty() {
+                actions = actions.push(item(
+                    Some(Icon::Copy),
+                    tr("Copy image"),
+                    "",
+                    Action::CopyImage,
+                ));
+            }
+            actions = actions.push(item(Some(Icon::Link), tr("Copy link"), "", Action::CopyLink));
             if message_can_edit(message) && state.pending_message_mutation.is_none() {
                 actions = actions.push(item(Some(Icon::Edit), tr("Edit"), "", Action::Edit));
             }
@@ -300,6 +317,14 @@ pub fn update(state: &mut TeamsApp, action: Action) -> Task<AppMessage> {
         _ if state.message_menu_page != Page::Main => Task::none(),
         Action::Reply => update_inner(state, AppMessage::ReplyToMessage(id)),
         Action::CopyMessage => update_inner(state, AppMessage::CopyMessage(id)),
+        Action::CopyImage => {
+            let url = message.images.first().map(|image| image.url.clone());
+            drop(update_inner(state, AppMessage::CloseMessageMenu));
+            match url {
+                Some(url) => update_inner(state, AppMessage::CopyChatImage(url)),
+                None => Task::none(),
+            }
+        }
         Action::Edit => update_inner(state, AppMessage::BeginMessageEdit(id)),
         Action::Delete => update_inner(state, AppMessage::RequestMessageDelete(id)),
         Action::TogglePin => {

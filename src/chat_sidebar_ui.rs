@@ -221,6 +221,7 @@ pub fn view(state: &TeamsApp, width: iced::Length) -> Element<'static, AppMessag
                 team_id: None,
                 channel_id: None,
                 sender: message.author.clone(),
+                sender_id: message.author_id.clone(),
                 timestamp: message.timestamp.clone(),
                 preview: message.body.clone(),
                 subject: None,
@@ -495,6 +496,16 @@ fn chat_row_in(
     };
     let chat_details = column![heading, preview_row].spacing(2).width(Fill);
     let menu_open = state.chat_menu_for.as_deref() == Some(chat.id.as_str());
+    let can_drop = !state.is_left_chat(&chat.id)
+        && !(state.image_viewer.is_some()
+            || state.schedule_open
+            || state.group_details_open
+            || state.leave_chat_dialog.is_some()
+            || state.draft_discard_for.is_some()
+            || state.app_menu.surface.is_some());
+    let drop_targeted = can_drop
+        && state.file_drag_hovered
+        && state.file_drag_target_chat.as_deref() == Some(chat.id.as_str());
     let row_button = button(row![
         sidebar_avatar(state, chat),
         hint(chat_details, accessibility_hint),
@@ -503,18 +514,36 @@ fn chat_row_in(
         .height(CHAT_ROW_HEIGHT)
         .padding(iced::Padding { top: 8.0, right: 12.0, bottom: 8.0, left: 20.0 })
         .on_press(AppMessage::SelectConversation(chat.id.clone()))
-        .style(ui_button(
-            if selected {
-                if menu_open { Tone::SelectedHover } else { Tone::Selected }
-            } else if menu_open {
-                Tone::Hover
-            } else {
-                Tone::Transparent
-            },
-            if selected { Tone::SelectedHover } else { Tone::Hover },
-            Tone::Text,
-            7.0,
-        ));
+        .style(move |theme, status| {
+            let mut style = ui_button(
+                if drop_targeted {
+                    Tone::PickerSelected
+                } else if selected {
+                    if menu_open { Tone::SelectedHover } else { Tone::Selected }
+                } else if menu_open {
+                    Tone::Hover
+                } else {
+                    Tone::Transparent
+                },
+                if drop_targeted {
+                    Tone::PickerSelected
+                } else if selected {
+                    Tone::SelectedHover
+                } else {
+                    Tone::Hover
+                },
+                Tone::Text,
+                7.0,
+            )(theme, status);
+            if drop_targeted {
+                style.border = iced::Border {
+                    color: crate::appearance::tone(theme, Tone::Accent),
+                    width: 2.0,
+                    radius: 7.0.into(),
+                };
+            }
+            style
+        });
     let chat_id = chat.id.clone();
     let mask_tone = if selected { Tone::SelectedHover } else { Tone::Hover };
     let build_more = move || {
@@ -540,16 +569,17 @@ fn chat_row_in(
             .into()
     };
     let popup = menu_open.then(|| chat_row_menu(state, chat));
-    let hover_enabled = !(state.group_details_open
-        || state.new_conversation_open
-        || state.image_viewer.is_some()
-        || state.profile_menu_open
-        || state.person_card.is_some()
-        || state.app_menu.surface.is_some()
-        || state.leave_chat_dialog.is_some()
-        || state.draft_discard_for.is_some())
+    let hover_enabled = !state.file_drag_hovered
+        && !(state.group_details_open
+            || state.new_conversation_open
+            || state.image_viewer.is_some()
+            || state.profile_menu_open
+            || state.person_card.is_some()
+            || state.app_menu.surface.is_some()
+            || state.leave_chat_dialog.is_some()
+            || state.draft_discard_for.is_some())
         && (state.chat_menu_for.is_none() || menu_open);
-    message_actions::view(
+    let row_el = message_actions::view(
         row_button,
         build_more,
         popup,
@@ -560,7 +590,270 @@ fn chat_row_in(
             force_visible: menu_open,
             reaction_picker: false,
         },
-    )
+    );
+    file_drop_row(chat.id.clone(), state.file_drag_hovered, can_drop, row_el)
+}
+
+#[derive(Default)]
+struct FileDropRowState {
+    chat_id: String,
+    hovered: bool,
+}
+
+struct FileDropRow<'a> {
+    chat_id: String,
+    drag_active: bool,
+    can_drop: bool,
+    content: Element<'a, AppMessage>,
+}
+
+fn file_drop_row<'a>(
+    chat_id: String,
+    drag_active: bool,
+    can_drop: bool,
+    content: Element<'a, AppMessage>,
+) -> Element<'a, AppMessage> {
+    Element::new(FileDropRow {
+        chat_id,
+        drag_active,
+        can_drop,
+        content,
+    })
+}
+
+impl<'a> iced::advanced::Widget<AppMessage, iced::Theme, iced::Renderer> for FileDropRow<'a> {
+    fn tag(&self) -> iced::advanced::widget::tree::Tag {
+        iced::advanced::widget::tree::Tag::of::<FileDropRowState>()
+    }
+
+    fn state(&self) -> iced::advanced::widget::tree::State {
+        iced::advanced::widget::tree::State::new(FileDropRowState {
+            chat_id: self.chat_id.clone(),
+            hovered: false,
+        })
+    }
+
+    fn children(&self) -> Vec<iced::advanced::widget::Tree> {
+        vec![iced::advanced::widget::Tree::new(&self.content)]
+    }
+
+    fn diff(&self, tree: &mut iced::advanced::widget::Tree) {
+        tree.diff_children(std::slice::from_ref(&self.content));
+    }
+
+    fn size(&self) -> iced::Size<iced::Length> {
+        self.content.as_widget().size()
+    }
+
+    fn layout(
+        &mut self,
+        tree: &mut iced::advanced::widget::Tree,
+        renderer: &iced::Renderer,
+        limits: &iced::advanced::layout::Limits,
+    ) -> iced::advanced::layout::Node {
+        self.content
+            .as_widget_mut()
+            .layout(&mut tree.children[0], renderer, limits)
+    }
+
+    fn update(
+        &mut self,
+        tree: &mut iced::advanced::widget::Tree,
+        event: &iced::Event,
+        layout: iced::advanced::Layout<'_>,
+        cursor: iced::advanced::mouse::Cursor,
+        renderer: &iced::Renderer,
+        clipboard: &mut dyn iced::advanced::Clipboard,
+        shell: &mut iced::advanced::Shell<'_, AppMessage>,
+        viewport: &iced::Rectangle,
+    ) {
+        self.content.as_widget_mut().update(
+            &mut tree.children[0],
+            event,
+            layout,
+            cursor,
+            renderer,
+            clipboard,
+            shell,
+            viewport,
+        );
+        let state = tree.state.downcast_mut::<FileDropRowState>();
+        if state.chat_id != self.chat_id {
+            state.chat_id = self.chat_id.clone();
+            state.hovered = false;
+        }
+        match event {
+            iced::Event::Window(
+                iced::window::Event::FilesHoveredLeft | iced::window::Event::FileDropped(_),
+            ) => {
+                state.hovered = false;
+            }
+            iced::Event::Window(iced::window::Event::FileHovered(_)) if self.can_drop => {
+                let over = cursor.is_over(layout.bounds());
+                if over != state.hovered {
+                    state.hovered = over;
+                    shell.publish(AppMessage::FileDragTargetChat(self.chat_id.clone(), over));
+                }
+            }
+            iced::Event::Mouse(iced::mouse::Event::CursorMoved { .. })
+                if self.drag_active && self.can_drop =>
+            {
+                let over = cursor.is_over(layout.bounds());
+                if over != state.hovered {
+                    state.hovered = over;
+                    shell.publish(AppMessage::FileDragTargetChat(self.chat_id.clone(), over));
+                }
+            }
+            iced::Event::Mouse(iced::mouse::Event::CursorLeft) if state.hovered => {
+                state.hovered = false;
+                shell.publish(AppMessage::FileDragTargetChat(self.chat_id.clone(), false));
+            }
+            _ => {}
+        }
+    }
+
+    fn mouse_interaction(
+        &self,
+        tree: &iced::advanced::widget::Tree,
+        layout: iced::advanced::Layout<'_>,
+        cursor: iced::advanced::mouse::Cursor,
+        viewport: &iced::Rectangle,
+        renderer: &iced::Renderer,
+    ) -> iced::advanced::mouse::Interaction {
+        self.content.as_widget().mouse_interaction(
+            &tree.children[0],
+            layout,
+            cursor,
+            viewport,
+            renderer,
+        )
+    }
+
+    fn draw(
+        &self,
+        tree: &iced::advanced::widget::Tree,
+        renderer: &mut iced::Renderer,
+        theme: &iced::Theme,
+        style: &iced::advanced::renderer::Style,
+        layout: iced::advanced::Layout<'_>,
+        cursor: iced::advanced::mouse::Cursor,
+        viewport: &iced::Rectangle,
+    ) {
+        self.content.as_widget().draw(
+            &tree.children[0],
+            renderer,
+            theme,
+            style,
+            layout,
+            cursor,
+            viewport,
+        );
+    }
+
+    fn operate(
+        &mut self,
+        tree: &mut iced::advanced::widget::Tree,
+        layout: iced::advanced::Layout<'_>,
+        renderer: &iced::Renderer,
+        operation: &mut dyn iced::advanced::widget::Operation,
+    ) {
+        if self.can_drop {
+            let mut target = DropRowMeta {
+                chat_id: self.chat_id.clone(),
+            };
+            operation.custom(None, layout.bounds(), &mut target);
+        }
+        self.content
+            .as_widget_mut()
+            .operate(&mut tree.children[0], layout, renderer, operation);
+    }
+
+    fn overlay<'b>(
+        &'b mut self,
+        tree: &'b mut iced::advanced::widget::Tree,
+        layout: iced::advanced::Layout<'b>,
+        renderer: &iced::Renderer,
+        viewport: &iced::Rectangle,
+        translation: iced::Vector,
+    ) -> Option<iced::advanced::overlay::Element<'b, AppMessage, iced::Theme, iced::Renderer>> {
+        self.content.as_widget_mut().overlay(
+            &mut tree.children[0],
+            layout,
+            renderer,
+            viewport,
+            translation,
+        )
+    }
+}
+
+struct DropRowMeta {
+    chat_id: String,
+}
+
+pub(crate) struct HitTestDropChat {
+    point: iced::Point,
+    chat_list_viewport: Option<iced::Rectangle>,
+    chat_list_translation: iced::Vector,
+    matched: Option<String>,
+}
+
+pub(crate) fn hit_test_drop_chat(point: iced::Point) -> HitTestDropChat {
+    HitTestDropChat {
+        point,
+        chat_list_viewport: None,
+        chat_list_translation: iced::Vector::ZERO,
+        matched: None,
+    }
+}
+
+impl iced::advanced::widget::Operation<Option<String>> for HitTestDropChat {
+    fn traverse(
+        &mut self,
+        operate: &mut dyn FnMut(&mut dyn iced::advanced::widget::Operation<Option<String>>),
+    ) {
+        operate(self);
+    }
+
+    fn scrollable(
+        &mut self,
+        id: Option<&iced::advanced::widget::Id>,
+        bounds: iced::Rectangle,
+        _content_bounds: iced::Rectangle,
+        translation: iced::Vector,
+        _state: &mut dyn iced::advanced::widget::operation::Scrollable,
+    ) {
+        if id == Some(&iced::advanced::widget::Id::new("chat-list")) {
+            self.chat_list_viewport = Some(bounds);
+            self.chat_list_translation = translation;
+        }
+    }
+
+    fn custom(
+        &mut self,
+        _id: Option<&iced::advanced::widget::Id>,
+        bounds: iced::Rectangle,
+        state: &mut dyn std::any::Any,
+    ) {
+        if self.matched.is_some() {
+            return;
+        }
+        let Some(viewport) = self.chat_list_viewport else {
+            return;
+        };
+        if !viewport.contains(self.point) {
+            return;
+        }
+        let content_point = self.point + self.chat_list_translation;
+        if bounds.contains(content_point) {
+            if let Some(meta) = state.downcast_ref::<DropRowMeta>() {
+                self.matched = Some(meta.chat_id.clone());
+            }
+        }
+    }
+
+    fn finish(&self) -> iced::advanced::widget::operation::Outcome<Option<String>> {
+        iced::advanced::widget::operation::Outcome::Some(self.matched.clone())
+    }
 }
 
 fn chat_menu_item(
@@ -1024,28 +1317,46 @@ fn chat_preview_line(
 }
 
 pub(crate) fn typing_dots(phase: u8, accent: bool) -> Element<'static, AppMessage> {
-    let active = usize::from(phase) % 4;
-    let mut dots = row![].spacing(5).align_y(Alignment::Center);
+    let active = usize::from(phase) % 3;
+    let mut dots = row![]
+        .spacing(if accent { 3 } else { 4 })
+        .align_y(Alignment::Center);
     for index in 0..3 {
         let on = active == index;
+        let (dot_width, dot_height, slot_width) = if accent {
+            if on { (10.0, 6.5, 10.0) } else { (7.0, 7.0, 10.0) }
+        } else if on {
+            (7.5, 5.5, 8.0)
+        } else {
+            (5.5, 5.5, 8.0)
+        };
+        let radius = dot_height / 2.0;
+        let dot = container(space::horizontal())
+            .width(dot_width)
+            .height(dot_height)
+            .style(ui_surface(
+                if on && accent {
+                    Tone::Accent
+                } else if on {
+                    Tone::Text
+                } else {
+                    Tone::Muted
+                },
+                false,
+                radius,
+            ));
         dots = dots.push(
-            container(space::horizontal())
-                .width(8)
-                .height(8)
-                .style(ui_surface(
-                    if on && accent {
-                        Tone::Accent
-                    } else if on {
-                        Tone::Text
-                    } else {
-                        Tone::Muted
-                    },
-                    false,
-                    3.0,
-                )),
+            container(dot)
+                .width(slot_width)
+                .height(10)
+                .center_x(slot_width)
+                .center_y(10),
         );
     }
-    container(dots).height(18).align_y(Alignment::Center).into()
+    container(dots)
+        .height(if accent { 20 } else { 18 })
+        .align_y(Alignment::Center)
+        .into()
 }
 
 pub fn grouped(state: &TeamsApp) -> bool {

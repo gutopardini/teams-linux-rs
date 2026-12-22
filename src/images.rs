@@ -14,10 +14,10 @@ use std::{
 
 const MAX_BYTES: usize = 32 * 1024 * 1024;
 const MAX_CLIPBOARD_BYTES: usize = 2 * 1024 * 1024;
-const MAX_CACHE_BYTES: usize = 32 * 1024 * 1024;
-const MAX_CACHE_ENTRIES: usize = 64;
-const MAX_GIF_FRAMES: usize = 90;
-const MAX_GIF_FRAME_BYTES: usize = 24 * 1024 * 1024;
+const MAX_CACHE_BYTES: usize = 96 * 1024 * 1024;
+const MAX_CACHE_ENTRIES: usize = 96;
+const MAX_GIF_FRAMES: usize = 60;
+const MAX_GIF_FRAME_BYTES: usize = 8 * 1024 * 1024;
 pub const MAX_IMAGES: usize = 8;
 pub const INLINE_MAX_WIDTH: f32 = 400.0;
 pub const INLINE_MAX_HEIGHT: f32 = 640.0;
@@ -883,6 +883,15 @@ fn decoded_preview(
     ))
 }
 
+fn gif_chat_bitmap(image: image_codec::DynamicImage) -> image_codec::RgbaImage {
+    if image.width() <= 400 && image.height() <= 400 {
+        return image.to_rgba8();
+    }
+    image
+        .resize(400, 400, image_codec::imageops::FilterType::Triangle)
+        .to_rgba8()
+}
+
 fn decode_gif_animation(bytes: &[u8]) -> Option<GifAnimation> {
     use image_codec::{AnimationDecoder, ImageDecoder};
 
@@ -899,14 +908,16 @@ fn decode_gif_animation(bytes: &[u8]) -> Option<GifAnimation> {
     let mut total_bytes = 0usize;
     let mut duration = Duration::ZERO;
     for result in decoder.into_frames().take(MAX_GIF_FRAMES) {
-        let frame = result.ok()?;
+        let Ok(frame) = result else {
+            break;
+        };
         let (numerator, denominator) = frame.delay().numer_denom_ms();
         let delay = Duration::from_millis(
             if denominator == 0 { 100 } else { numerator / denominator }.clamp(20, 1_000) as u64,
         );
-        let pixels = preview_bitmap(image_codec::DynamicImage::ImageRgba8(frame.into_buffer()));
+        let pixels = gif_chat_bitmap(image_codec::DynamicImage::ImageRgba8(frame.into_buffer()));
         let bytes = pixels.as_raw().len();
-        if total_bytes.saturating_add(bytes) > MAX_GIF_FRAME_BYTES {
+        if total_bytes.saturating_add(bytes) > MAX_GIF_FRAME_BYTES && !frames.is_empty() {
             break;
         }
         total_bytes += bytes;
@@ -1572,6 +1583,7 @@ fn is_teams_media_url(url: &url::Url) -> bool {
 fn is_public_gif_url(url: &url::Url) -> bool {
     let host = url.host_str().unwrap_or("").to_ascii_lowercase();
     let giphy_cdn = host == "media.giphy.com"
+        || host == "i.giphy.com"
         || host.strip_prefix("media").is_some_and(|suffix| {
             let (number, domain) = suffix.split_once('.').unwrap_or(("", ""));
             !number.is_empty()
@@ -1579,12 +1591,13 @@ fn is_public_gif_url(url: &url::Url) -> bool {
                 && domain == "giphy.com"
         });
     let tenor_cdn = matches!(host.as_str(), "media.tenor.com" | "c.tenor.com");
+    let path = url.path().to_ascii_lowercase();
     url.scheme() == "https"
         && url.username().is_empty()
         && url.password().is_none()
         && url.port_or_known_default() == Some(443)
         && (giphy_cdn || tenor_cdn)
-        && url.path().to_ascii_lowercase().ends_with(".gif")
+        && (path.ends_with(".gif") || path.ends_with(".webp"))
 }
 
 fn build_agent() -> ureq::Agent {
@@ -2012,8 +2025,14 @@ fn race_originals(session: TeamsSession, urls: &[String]) -> Result<OriginalImag
     let mut last_error = "Não foi possível carregar a imagem.".to_owned();
     let mut remaining = started;
     while remaining > 0 {
-        let Ok(result) = receiver.recv_timeout(VIEWER_FETCH_TIMEOUT + Duration::from_secs(2))
-        else {
+        // Once we already have a full-size decode, only wait briefly for any
+        // slightly sharper sibling view instead of stalling for 14 seconds.
+        let wait = if best.is_some() {
+            Duration::from_millis(180)
+        } else {
+            VIEWER_FETCH_TIMEOUT + Duration::from_secs(2)
+        };
+        let Ok(result) = receiver.recv_timeout(wait) else {
             break;
         };
         remaining -= 1;
@@ -2069,6 +2088,125 @@ fn download_bytes_with_timeout(
     Ok(bytes)
 }
 
+fn picker_bitmap(image: image_codec::DynamicImage) -> image_codec::RgbaImage {
+    if image.width() <= 160 && image.height() <= 120 {
+        return image.to_rgba8();
+    }
+    image
+        .resize(160, 120, image_codec::imageops::FilterType::Triangle)
+        .to_rgba8()
+}
+
+fn decode_gif_picker_animation(bytes: &[u8]) -> Option<GifAnimation> {
+    use image_codec::{AnimationDecoder, ImageDecoder};
+
+    let mut decoder = image_codec::codecs::gif::GifDecoder::new(Cursor::new(bytes)).ok()?;
+    let (width, height) = decoder.dimensions();
+    check_dimensions(width, height).ok()?;
+    let mut limits = image_codec::Limits::default();
+    limits.max_alloc = Some(64 * 1024 * 1024);
+    limits.max_image_width = Some(16_384);
+    limits.max_image_height = Some(16_384);
+    decoder.set_limits(limits).ok()?;
+
+    const PICKER_MAX_FRAMES: usize = 12;
+    const PICKER_MAX_BYTES: usize = 900 * 1024;
+
+    let mut frames = Vec::new();
+    let mut total_bytes = 0usize;
+    let mut duration = Duration::ZERO;
+    for result in decoder.into_frames().take(PICKER_MAX_FRAMES) {
+        let Ok(frame) = result else {
+            break;
+        };
+        let (numerator, denominator) = frame.delay().numer_denom_ms();
+        let delay = Duration::from_millis(
+            if denominator == 0 { 100 } else { numerator / denominator }.clamp(40, 1_000) as u64,
+        );
+        let pixels = picker_bitmap(image_codec::DynamicImage::ImageRgba8(frame.into_buffer()));
+        let bytes = pixels.as_raw().len();
+        if total_bytes.saturating_add(bytes) > PICKER_MAX_BYTES && !frames.is_empty() {
+            break;
+        }
+        total_bytes += bytes;
+        duration = duration.saturating_add(delay);
+        frames.push(GifFrame {
+            handle: Handle::from_rgba(pixels.width(), pixels.height(), pixels.into_raw()),
+            delay,
+        });
+    }
+    (frames.len() > 1).then_some(GifAnimation {
+        frames,
+        duration,
+        started_at: Instant::now(),
+    })
+}
+
+pub fn decode_image_bytes(bytes: &[u8]) -> Result<LoadedImage, String> {
+    let (handle, width, height, estimated_bytes, animation) = decoded_preview(bytes)?;
+    Ok(LoadedImage {
+        handle,
+        width,
+        height,
+        estimated_bytes,
+        animation,
+    })
+}
+
+pub fn download_public_gif_preview(url: &str) -> Result<LoadedImage, String> {
+    let bytes = download_public_gif_bytes(url, Duration::from_secs(15))?;
+    if bytes.len() > MAX_BYTES {
+        return Err("O GIF ultrapassa o limite de 32 MB.".into());
+    }
+    let reader = || {
+        image_codec::ImageReader::new(Cursor::new(&bytes))
+            .with_guessed_format()
+            .map_err(|_| "Imagem inválida.".to_owned())
+    };
+    let (width, height) = reader()?
+        .into_dimensions()
+        .map_err(|_| "Não foi possível ler o GIF.".to_owned())?;
+    check_dimensions(width, height)?;
+    if let Some(animation) = decode_gif_picker_animation(&bytes) {
+        let first = animation.frames.first().expect("animated GIF has a frame");
+        let handle = first.handle.clone();
+        let pixels = animation
+            .frames
+            .iter()
+            .map(|frame| match &frame.handle {
+                Handle::Rgba { pixels, .. } => pixels.len(),
+                _ => 0,
+            })
+            .sum();
+        return Ok(LoadedImage {
+            handle,
+            width,
+            height,
+            estimated_bytes: pixels,
+            animation: Some(Arc::new(animation)),
+        });
+    }
+    let mut reader = reader()?;
+    let mut limits = image_codec::Limits::default();
+    limits.max_alloc = Some(128 * 1024 * 1024);
+    limits.max_image_width = Some(16384);
+    limits.max_image_height = Some(16384);
+    reader.limits(limits);
+    let pixels = picker_bitmap(
+        reader
+            .decode()
+            .map_err(|_| "Não foi possível decodificar o GIF.".to_owned())?,
+    );
+    let estimated_bytes = pixels.as_raw().len();
+    Ok(LoadedImage {
+        handle: Handle::from_rgba(pixels.width(), pixels.height(), pixels.into_raw()),
+        width,
+        height,
+        estimated_bytes,
+        animation: None,
+    })
+}
+
 fn download_public_gif_bytes(url: &str, timeout: Duration) -> Result<Vec<u8>, String> {
     let mut current = url::Url::parse(url).map_err(|_| "Endereço de imagem inesperado.".to_owned())?;
     for _ in 0..=3 {
@@ -2077,6 +2215,8 @@ fn download_public_gif_bytes(url: &str, timeout: Duration) -> Result<Vec<u8>, St
         }
         let mut response = agent()
             .get(current.as_str())
+            .header("Accept", "image/webp,image/gif,image/*;q=0.8")
+            .header("User-Agent", "Mozilla/5.0")
             .config()
             .timeout_global(Some(timeout))
             .build()
@@ -2331,7 +2471,7 @@ mod tests {
     #[test]
     fn media_cache_evicts_to_stay_within_its_decoded_rgba_budget() {
         let mut cache = MediaCache::default();
-        let preview_bytes = 20 * 1024 * 1024;
+        let preview_bytes = (MAX_CACHE_BYTES / 2) + 1024 * 1024;
         cache.complete("first".into(), Some(cache_image(preview_bytes)));
         assert_eq!(cache.estimated_bytes(), preview_bytes);
 
@@ -2340,6 +2480,17 @@ mod tests {
         assert!(cache.get("second").is_some());
         assert_eq!(cache.estimated_bytes(), preview_bytes);
         assert!(cache.estimated_bytes() <= MAX_CACHE_BYTES);
+    }
+
+    #[test]
+    fn media_cache_keeps_multiple_animated_gifs_simultaneously() {
+        let mut cache = MediaCache::default();
+        for idx in 0..10 {
+            cache.complete(format!("gif-{idx}"), Some(cache_image(MAX_GIF_FRAME_BYTES)));
+        }
+        for idx in 0..10 {
+            assert!(cache.get(&format!("gif-{idx}")).is_some(), "gif-{idx} should stay cached");
+        }
     }
 
     #[test]

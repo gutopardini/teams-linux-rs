@@ -7809,20 +7809,31 @@ pub fn inline_image_view(
         crate::images::INLINE_MAX_HEIGHT,
     );
     let preview: Element<'static, AppMessage> = if let Some(loaded) = cached {
-        let open = button(
+        let framed = container(
             image(loaded.frame_at(std::time::Instant::now()).clone())
                 .width(width)
                 .height(height)
                 .content_fit(iced::ContentFit::Contain),
         )
-        .padding(0)
-        .on_press(AppMessage::OpenInlineImage(inline.url.clone()))
-        .style(crate::appearance::ui_button(
-            Tone::Transparent,
-            Tone::Transparent,
-            Tone::Text,
-            6.0,
-        ));
+        .width(width)
+        .height(height)
+        .clip(true)
+        .style(|theme| container::Style {
+            border: Border::default()
+                .rounded(8.0)
+                .width(1.0)
+                .color(tone(theme, Tone::Border)),
+            ..Default::default()
+        });
+        let open = button(framed)
+            .padding(0)
+            .on_press(AppMessage::OpenInlineImage(inline.url.clone()))
+            .style(crate::appearance::ui_button(
+                Tone::Transparent,
+                Tone::Transparent,
+                Tone::Text,
+                8.0,
+            ));
         tooltip(
             open,
             text("Abrir imagem original").size(12),

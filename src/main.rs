@@ -79,6 +79,7 @@ mod composer_frame;
 mod i18n;
 mod emoji;
 mod emoji_picker;
+mod giphy;
 mod external_browser;
 mod composer_popover;
 mod paste;
@@ -99,15 +100,17 @@ mod icons;
 mod message_search;
 mod single_instance;
 mod tray;
+mod video_player;
 pub(crate) use icons::{
     brand_logo, hint, icon_tint, icon_tone, message_action_icon, message_menu_action,
     message_popup_style, presence_icon, reaction_chip_style, reaction_glyph, single_reaction_glyph, spinner, toolbar_icon,
     Icon,
 };
 pub(crate) use message_search::{
-    global_people_result_is_current, global_search_query_ready, highlighted_line,
-    merge_global_message_results, message_search_match_indices, message_search_selected_index,
-    newest_unloaded_search_match, search_highlight_spans, search_result_date,
+    collect_chat_search_hits, global_people_result_is_current, global_search_query_ready,
+    highlighted_line, highlighted_snippet, merge_global_message_results,
+    message_search_match_indices, message_search_selected_index, newest_unloaded_search_match,
+    search_highlight_spans, search_result_date,
 };
 
 use appearance::{
@@ -652,6 +655,19 @@ enum AppMessage {
     FocusMessageSearch,
     MessageSearchChanged(String),
     NavigateMessageSearch(i8),
+    ToggleChatSearchAttachmentFilter,
+    ToggleChatSearchMentionsFilter,
+    ClearChatSearch,
+    ChatMessageSearchLoaded(
+        u64,
+        u64,
+        String,
+        String,
+        usize,
+        Result<(TeamsSession, graph::MessageSearchPage), String>,
+    ),
+    LoadMoreChatMessageSearch,
+    OpenChatSearchHit(String),
     NavigateMessageSelection(i8),
     OpenSelectedMessageMenu,
     CopySelectedMessage,
@@ -834,7 +850,7 @@ enum AppMessage {
         Result<(TeamsSession, Vec<graph::PersonSearchResult>), String>,
     ),
     ScheduleCommitPerson,
-    SchedulePickPerson(String, String),
+    SchedulePickPerson(calendar::ScheduleAttendee),
     ScheduleRemoveAttendee(usize),
     ScheduleAttendeeRequired(usize, bool),
     ScheduleLocationChanged(String),
@@ -1105,11 +1121,26 @@ enum AppMessage {
     DocumentUploadProgress(u64, u64, String, u64, u64),
     DocumentUploadFinished(u64, String, String, DocumentUploadOutcome),
     FileDragState(iced::window::Id, bool),
+    FileDragTargetChat(String, bool),
+    WaylandFileDragHover(iced::Point),
+    WaylandFileDragLeft,
+    WaylandFilesDropped(iced::Point, Vec<std::path::PathBuf>),
+    FileDragHitResolved(u64, Option<String>),
+    CompleteFileDrop(Option<String>, Vec<std::path::PathBuf>),
     LoadInlineImage(String),
     CancelQueuedInlineImage(String),
     RetryInlineImage(String),
     InlineImageLoaded(u64, String, Result<images::LoadedImage, String>),
     GifAnimationTick,
+    VideoThumbnailLoaded(String, Option<images::LoadedImage>),
+    OpenVideoPlayer(ost::api::ChatFileRef),
+    VideoFileDownloaded(u64, String, Result<(TeamsSession, std::path::PathBuf), String>),
+    VideoPlayerTick,
+    ToggleVideoPlayPause,
+    SeekVideo(f64),
+    ToggleVideoMute,
+    SetVideoVolume(f64),
+    CloseVideoPlayer,
     DismissIncomingCall(String),
     AnswerIncomingCall { id: String, with_video: bool },
     DeclineIncomingCall(String),
@@ -1131,6 +1162,8 @@ enum AppMessage {
     ResetImageZoom,
     CopyOriginalImage,
     OriginalImageCopied(String, Result<(), String>),
+    CopyChatImage(String),
+    ChatImageCopied(String, Result<Option<images::OriginalImage>, String>),
     SaveOriginalImage,
     OriginalImageSaved(String, Result<Option<std::path::PathBuf>, String>),
     OriginalImageLoaded(u64, String, Result<images::OriginalImage, String>),
@@ -1172,6 +1205,23 @@ enum AppMessage {
     EmojiSearchChanged(String),
     EmojiCategorySelected(emoji::Category),
     InsertComposerEmoji(String),
+    GifSearchLoaded(
+        u64,
+        u64,
+        String,
+        Result<(TeamsSession, Vec<giphy::GifItem>), String>,
+    ),
+    GifPreviewLoaded(String, Option<images::LoadedImage>),
+    SelectComposerGif(giphy::GifItem),
+    RemoveComposerGif,
+    GifMessageSent(
+        u64,
+        String,
+        String,
+        giphy::GifItem,
+        String,
+        Result<(TeamsSession, GraphMessage), String>,
+    ),
     ToggleDraftPreview,
     ApplyDraftMark(message_body::InlineMark),
     ToggleDraftList(message_body::ListKind),
@@ -1805,34 +1855,316 @@ fn loaded_reaction_person(
     })
 }
 
+fn person_matches_query(display_name: &str, email: &str, query: &str) -> bool {
+    let query = query.trim();
+    if query.is_empty() {
+        return true;
+    }
+    chat_sidebar_ui::title_matches_query(display_name, query)
+        || (!email.is_empty() && email.to_lowercase().contains(&query.to_lowercase()))
+}
+
+fn known_email_for_person(state: &TeamsApp, person_id: &str) -> Option<String> {
+    for event in &state.calendar_events {
+        for attendee in &event.attendees {
+            if attendee.person_id.as_deref() == Some(person_id) && !attendee.email.is_empty() {
+                return Some(attendee.email.clone());
+            }
+        }
+    }
+    None
+}
+
 fn local_search_people(state: &TeamsApp, query: &str) -> Vec<PersonSearchResult> {
-    let query = query.to_lowercase();
+    let trimmed = query.trim();
+    let query_lower = trimmed.to_lowercase();
     let owner = avatars::person_id(&state.user_id);
     let mut seen = HashSet::new();
-    state
-        .chats
-        .iter()
-        .filter(|chat| {
-            !chat.is_group
-                && chat_matches_filter(chat, ChatListFilter::Recent)
-                && !graph::is_self_chat_thread(&chat.id)
-                && chat_sidebar_ui::title_matches_query(&chat.title, &query)
-        })
-        .filter_map(|chat| {
-            let id = state.chat_person_id(chat)?;
-            if Some(&id) == owner.as_ref() || !seen.insert(id.clone()) {
-                return None;
-            }
-            let info = chat_sidebar_ui::hover_directory(state, &id, &chat.id);
-            Some(PersonSearchResult {
+    let mut results = Vec::new();
+
+    // 1. Recent 1:1 chats (already ordered by recency/pinning in state.chats).
+    for chat in &state.chats {
+        if chat.is_group
+            || !chat_matches_filter(chat, ChatListFilter::Recent)
+            || graph::is_self_chat_thread(&chat.id)
+        {
+            continue;
+        }
+        let Some(id) = state.chat_person_id(chat) else {
+            continue;
+        };
+        if Some(&id) == owner.as_ref() {
+            continue;
+        }
+        let info = chat_sidebar_ui::hover_directory(state, &id, &chat.id);
+        let email = info
+            .as_ref()
+            .and_then(|entry| entry.email.clone())
+            .or_else(|| known_email_for_person(state, &id))
+            .unwrap_or_default();
+        if !person_matches_query(&chat.title, &email, &query_lower) {
+            continue;
+        }
+        if seen.insert(id.clone()) {
+            results.push(PersonSearchResult {
                 id,
                 display_name: chat.title.clone(),
-                email: info.as_ref().and_then(|entry| entry.email.clone()).unwrap_or_default(),
+                email,
                 job_title: info.and_then(|entry| entry.job_title),
-            })
-        })
-        .take(20)
-        .collect()
+            });
+            if results.len() >= 20 {
+                return results;
+            }
+        }
+    }
+
+    // Zero-state New Chat intentionally lists only recent 1:1 chats.
+    if query_lower.is_empty() {
+        return results;
+    }
+
+    // 2. Recent group chat participants (ordered by group chat recency).
+    for chat in state
+        .chats
+        .iter()
+        .filter(|chat| chat.is_group && chat_matches_filter(chat, ChatListFilter::Recent))
+    {
+        let Some(info) = state.avatars.group_info(&chat.id) else {
+            continue;
+        };
+        for member in info.members.iter().chain(&info.roster_names) {
+            let Some(id) = avatars::person_id(&member.id) else {
+                continue;
+            };
+            if Some(&id) == owner.as_ref() || member.name.trim().is_empty() {
+                continue;
+            }
+            let email = known_email_for_person(state, &id).unwrap_or_default();
+            if !person_matches_query(&member.name, &email, &query_lower) {
+                continue;
+            }
+            if seen.insert(id.clone()) {
+                results.push(PersonSearchResult {
+                    id,
+                    display_name: member.name.clone(),
+                    email,
+                    job_title: None,
+                });
+                if results.len() >= 20 {
+                    return results;
+                }
+            }
+        }
+    }
+
+    // 3. Frequent calendar meeting co-attendees with known person IDs.
+    let mut cal_counts: HashMap<String, (usize, PersonSearchResult)> = HashMap::new();
+    for event in &state.calendar_events {
+        for attendee in &event.attendees {
+            let Some(id) = attendee.person_id.as_deref().and_then(avatars::person_id) else {
+                continue;
+            };
+            if Some(&id) == owner.as_ref() || seen.contains(&id) {
+                continue;
+            }
+            if !person_matches_query(&attendee.name, &attendee.email, &query_lower) {
+                continue;
+            }
+            cal_counts
+                .entry(id.clone())
+                .and_modify(|(count, _)| *count += 1)
+                .or_insert_with(|| {
+                    (
+                        1,
+                        PersonSearchResult {
+                            id,
+                            display_name: attendee.name.clone(),
+                            email: attendee.email.clone(),
+                            job_title: attendee.job_title.clone(),
+                        },
+                    )
+                });
+        }
+    }
+    let mut cal_people: Vec<_> = cal_counts.into_values().collect();
+    cal_people.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.display_name.cmp(&b.1.display_name)));
+    for (_, person) in cal_people {
+        if results.len() >= 20 {
+            break;
+        }
+        if seen.insert(person.id.clone()) {
+            results.push(person);
+        }
+    }
+
+    results
+}
+
+fn local_search_calendar_attendees(
+    state: &TeamsApp,
+    query: &str,
+) -> Vec<calendar::ScheduleAttendee> {
+    let trimmed = query.trim();
+    if trimmed.chars().count() < 2 {
+        return Vec::new();
+    }
+    let query_lower = trimmed.to_lowercase();
+    let self_email = state.user_email.trim().to_ascii_lowercase();
+    let mut seen_emails = HashSet::new();
+    let mut results = Vec::new();
+
+    for person in local_search_people(state, trimmed) {
+        if let Ok(attendee) = calendar::attendee_from_directory_person(
+            Some(person.id),
+            &person.display_name,
+            &person.email,
+            person.job_title,
+        ) {
+            let key = attendee.email.to_ascii_lowercase();
+            if key != self_email && seen_emails.insert(key) {
+                results.push(attendee);
+                if results.len() >= 10 {
+                    return results;
+                }
+            }
+        }
+    }
+
+    // Also include frequent calendar co-attendees and organizers even when
+    // their event payload only carried name + email.
+    let mut cal_counts: HashMap<String, (usize, calendar::ScheduleAttendee)> = HashMap::new();
+    for event in &state.calendar_events {
+        for attendee in &event.attendees {
+            let key = attendee.email.to_ascii_lowercase();
+            if key == self_email || seen_emails.contains(&key) {
+                continue;
+            }
+            if !person_matches_query(&attendee.name, &attendee.email, &query_lower) {
+                continue;
+            }
+            cal_counts
+                .entry(key)
+                .and_modify(|(count, existing)| {
+                    *count += 1;
+                    if existing.person_id.is_none() {
+                        existing.person_id = attendee.person_id.clone();
+                    }
+                })
+                .or_insert_with(|| (1, attendee.clone()));
+        }
+        if let Some(org_email) = event.organizer_address.as_deref() {
+            let org_name = event.organizer.as_deref().unwrap_or(org_email);
+            if let Ok(org) = calendar::attendee_from_person(org_name, org_email) {
+                let key = org.email.to_ascii_lowercase();
+                if key != self_email
+                    && !seen_emails.contains(&key)
+                    && person_matches_query(&org.name, &org.email, &query_lower)
+                {
+                    cal_counts
+                        .entry(key)
+                        .and_modify(|(count, _)| *count += 1)
+                        .or_insert_with(|| (1, org));
+                }
+            }
+        }
+    }
+    let mut cal_attendees: Vec<_> = cal_counts.into_values().collect();
+    cal_attendees.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.name.cmp(&b.1.name)));
+    for (_, attendee) in cal_attendees {
+        if results.len() >= 10 {
+            break;
+        }
+        if seen_emails.insert(attendee.email.to_ascii_lowercase()) {
+            results.push(attendee);
+        }
+    }
+
+    results
+}
+
+fn enrich_person(target: &mut PersonSearchResult, source: &PersonSearchResult) {
+    if target.email.is_empty() && !source.email.is_empty() {
+        target.email = source.email.clone();
+    }
+    if target.job_title.is_none() && source.job_title.is_some() {
+        target.job_title = source.job_title.clone();
+    }
+    if target.display_name.is_empty() && !source.display_name.is_empty() {
+        target.display_name = source.display_name.clone();
+    }
+}
+
+/// Merge local proximity matches with remote directory/Substrate results.
+/// When `remote_ranked` is true (Substrate 3S / MT SearchV2 / Graph /me/people),
+/// the server's M365 affinity ordering takes priority and local-only matches are
+/// appended at the end. When `remote_ranked` is false (unranked Graph /users
+/// fallback), local recent-chat/meeting proximity matches stay on top.
+pub(crate) fn merge_ranked_people(
+    local: Vec<PersonSearchResult>,
+    remote: Vec<PersonSearchResult>,
+    remote_ranked: bool,
+) -> Vec<PersonSearchResult> {
+    let (primary, secondary) = if remote_ranked {
+        (remote, local)
+    } else {
+        (local, remote)
+    };
+    let mut merged: Vec<PersonSearchResult> = Vec::with_capacity(primary.len() + secondary.len());
+    let mut by_id: HashMap<String, usize> = HashMap::new();
+    for person in primary {
+        if let Some(&idx) = by_id.get(&person.id) {
+            enrich_person(&mut merged[idx], &person);
+        } else {
+            by_id.insert(person.id.clone(), merged.len());
+            merged.push(person);
+        }
+    }
+    for person in secondary {
+        if let Some(&idx) = by_id.get(&person.id) {
+            // When remote is unranked and local came first, still prefer remote's
+            // richer directory details (email, job_title) while keeping local rank.
+            enrich_person(&mut merged[idx], &person);
+        } else {
+            by_id.insert(person.id.clone(), merged.len());
+            merged.push(person);
+        }
+    }
+    merged
+}
+
+fn merge_ranked_calendar_attendees(
+    local: Vec<calendar::ScheduleAttendee>,
+    remote: Vec<calendar::ScheduleAttendee>,
+    remote_ranked: bool,
+) -> Vec<calendar::ScheduleAttendee> {
+    let (primary, secondary) = if remote_ranked {
+        (remote, local)
+    } else {
+        (local, remote)
+    };
+    let mut merged: Vec<calendar::ScheduleAttendee> = Vec::new();
+    let mut by_email: HashMap<String, usize> = HashMap::new();
+    let mut insert = |attendee: calendar::ScheduleAttendee| {
+        let key = attendee.email.to_ascii_lowercase();
+        if let Some(&idx) = by_email.get(&key) {
+            if merged[idx].person_id.is_none() {
+                merged[idx].person_id = attendee.person_id;
+            }
+            if merged[idx].job_title.is_none() {
+                merged[idx].job_title = attendee.job_title;
+            }
+        } else if merged.len() < 10 {
+            by_email.insert(key, merged.len());
+            merged.push(attendee);
+        }
+    };
+    for attendee in primary {
+        insert(attendee);
+    }
+    for attendee in secondary {
+        insert(attendee);
+    }
+    merged
 }
 
 fn reveal_history_message(state: &TeamsApp, index: usize) -> Task<AppMessage> {
@@ -2210,6 +2542,16 @@ struct ImageViewer {
     zoom: f32,
 }
 
+struct VideoPlayerModal {
+    key: String,
+    name: String,
+    browser_url: Option<String>,
+    loading: bool,
+    error: Option<String>,
+    handle: Option<video_player::VideoPlayerHandle>,
+    snapshot: video_player::VideoFrameSnapshot,
+}
+
 impl ImageViewer {
     fn current(&self) -> Option<&images::InlineImage> {
         self.images.get(self.index)
@@ -2320,10 +2662,16 @@ struct TeamsApp {
     image_import_active_for: Option<(u64, String)>,
     image_file_picker_open: bool,
     file_drag_hovered: bool,
+    file_drag_target_chat: Option<String>,
+    file_drag_cursor: Option<iced::Point>,
+    file_drag_hit_sequence: u64,
     image_attempts: HashMap<String, ImageAttempt>,
     pending_image_send: Option<PendingImageSend>,
     media: images::MediaCache,
     image_viewer: Option<ImageViewer>,
+    original_images_cache: Vec<(String, images::OriginalImage)>,
+    video_thumbnails: images::MediaCache,
+    video_player: Option<VideoPlayerModal>,
     incoming_call_notices: VecDeque<IncomingCallNotice>,
     message_toasts: VecDeque<MessageToast>,
     message_toast_sequence: u64,
@@ -2420,6 +2768,15 @@ struct TeamsApp {
     emoji_tab: emoji_picker::Tab,
     emoji_query: String,
     emoji_category: emoji::Category,
+    gif_results: Vec<giphy::GifItem>,
+    gif_trending_cache: Option<Vec<giphy::GifItem>>,
+    gif_loading: bool,
+    gif_error: Option<String>,
+    gif_query_loaded: Option<String>,
+    gif_search_sequence: u64,
+    gif_search_cancel: Option<tokio::sync::oneshot::Sender<()>>,
+    gif_previews: images::MediaCache,
+    gif_drafts: HashMap<String, giphy::GifItem>,
     draft_preview_open: bool,
     link_editor_open: bool,
     link_url: String,
@@ -2580,6 +2937,13 @@ struct TeamsApp {
     message_search_result_index: usize,
     pending_conversation_search: Option<PendingConversationSearch>,
     conversation_search_feedback: Option<String>,
+    chat_search_results: Vec<graph::MessageSearchResult>,
+    chat_search_filters: graph::ChatSearchFilters,
+    chat_search_loading: bool,
+    chat_search_error: Option<String>,
+    chat_search_next_from: Option<usize>,
+    chat_search_sequence: u64,
+    chat_search_cancel: Option<tokio::sync::oneshot::Sender<()>>,
     chat_messages_loaded_for: Option<String>,
     pending_global_message_jump: Option<PendingGlobalMessageJump>,
     pending_reply_origin_navigation: Option<PendingReplyOriginNavigation>,
@@ -3955,6 +4319,19 @@ impl TeamsApp {
             return Task::none();
         };
         let url = image.url.clone();
+        if let Some((_, cached)) = self
+            .original_images_cache
+            .iter()
+            .find(|(cached_url, _)| cached_url == &url)
+            .cloned()
+        {
+            if let Some(viewer) = &mut self.image_viewer {
+                viewer.original = Some(cached);
+                viewer.loading = false;
+                viewer.error = None;
+            }
+            return Task::none();
+        }
         let Some(session) = self.session.clone() else {
             if let Some(viewer) = &mut self.image_viewer {
                 viewer.loading = false;
@@ -3965,9 +4342,18 @@ impl TeamsApp {
         let epoch = self.session_epoch;
         let request_url = url.clone();
         Task::perform(
-            background::run(move || images::download_original(session, &request_url)),
+            background::run_interactive(move || images::download_original(session, &request_url)),
             move |result| AppMessage::OriginalImageLoaded(epoch, url, result),
         )
+    }
+
+    fn remember_original_image(&mut self, url: String, image: images::OriginalImage) {
+        self.original_images_cache
+            .retain(|(existing, _)| existing != &url);
+        self.original_images_cache.push((url, image));
+        while self.original_images_cache.len() > 12 {
+            self.original_images_cache.remove(0);
+        }
     }
 
     fn navigate_image(&mut self, delta: i8) -> Task<AppMessage> {
@@ -4244,7 +4630,9 @@ impl TeamsApp {
         items.into()
     }
 
-    // One index per history build, no lookup request or per-reactor history scan.
+    // Official Teams-style typing indicator: circular avatar(s) peeking from the
+    // top-left edge of the composer beside the 3-dot wave, with the accessible
+    // "{name} is typing" string on hover instead of noisy inline text.
     fn typing_banner(&self, chat_id: &str) -> Option<Element<'static, AppMessage>> {
         let senders = self.typing_indicators.senders(chat_id, Instant::now());
         if senders.is_empty() {
@@ -4252,48 +4640,59 @@ impl TeamsApp {
         }
         let mut people = Vec::new();
         let mut names = None;
+        let fallback_direct_title = self
+            .chats
+            .iter()
+            .find(|chat| chat.id == chat_id && !chat.is_group)
+            .and_then(|chat| sender_names::known(&chat.title))
+            .map(str::to_owned);
         for sender in &senders {
             let direct_name = sender.display_name.as_deref().and_then(sender_names::known);
             let resolved = direct_name.map(str::to_owned).unwrap_or_else(|| {
                 let names = names.get_or_insert_with(|| self.identity_names());
                 sender_names::resolve("", Some(&sender.person_id), names)
             });
-            if let Some(name) = sender_names::known(&resolved) {
-                people.push((sender.person_id.clone(), name.to_owned()));
-            }
+            let name = sender_names::known(&resolved)
+                .map(str::to_owned)
+                .or_else(|| (senders.len() == 1).then(|| fallback_direct_title.clone()).flatten())
+                .unwrap_or_default();
+            people.push((sender.person_id.clone(), name));
         }
-        if people.is_empty() && senders.len() == 1 {
-            if let Some(chat) = self.chats.iter().find(|chat| chat.id == chat_id && !chat.is_group)
-                && let Some(name) = sender_names::known(&chat.title)
-            {
-                people.push((senders[0].person_id.clone(), name.to_owned()));
-            }
-        }
-        let label = match people.as_slice() {
+        let named: Vec<&str> = people
+            .iter()
+            .filter_map(|(_, name)| (!name.is_empty()).then_some(name.as_str()))
+            .collect();
+        let tooltip = match named.as_slice() {
             [] => tr("Someone is typing").to_owned(),
-            [one] => i18n::format("{name} is typing", &[("name", &one.1)]),
+            [one] => i18n::format("{name} is typing", &[("name", one)]),
             [first, second] => i18n::format("{first} and {second} are typing", &[
-                ("first", &first.1), ("second", &second.1),
+                ("first", first),
+                ("second", second),
             ]),
             _ => tr("Several people are typing").to_owned(),
         };
-        let mut line = row![].spacing(8).align_y(Alignment::Center);
-        if let [one] = people.as_slice() {
-            line = line.push(self.typing_avatar(&one.1, &one.0));
+        let mut avatars_row = row![].spacing(4).align_y(Alignment::End);
+        for (person_id, name) in people.iter().take(3) {
+            let label = if name.is_empty() { "?" } else { name.as_str() };
+            avatars_row = avatars_row.push(self.typing_avatar(label, person_id));
         }
-        line = line
-            .push(
-                text(label)
-                    .size(13)
-                    .style(ui_text(Tone::Secondary)),
-            )
-            .push(chat_sidebar_ui::typing_dots(self.typing_pulse, true));
-        Some(line.into())
+        let indicator = row![
+            avatars_row,
+            container(chat_sidebar_ui::typing_dots(self.typing_pulse, true))
+                .padding(iced::Padding {
+                    top: 4.0,
+                    ..Default::default()
+                }),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center);
+        Some(hint(indicator, tooltip))
     }
 
     fn typing_avatar(&self, label: &str, person_id: &str) -> Element<'static, AppMessage> {
-        const SIZE: f32 = 22.0;
-        if let Some(photo) = self.avatars.photo(person_id) {
+        const SIZE: f32 = 32.0;
+        const PEEK_HEIGHT: f32 = 26.0;
+        let circle: Element<'static, AppMessage> = if let Some(photo) = self.avatars.photo(person_id) {
             image(photo.clone())
                 .width(SIZE)
                 .height(SIZE)
@@ -4302,7 +4701,13 @@ impl TeamsApp {
                 .into()
         } else {
             avatar(label, SIZE)
-        }
+        };
+        container(circle)
+            .width(SIZE)
+            .height(PEEK_HEIGHT)
+            .align_y(iced::alignment::Vertical::Top)
+            .clip(true)
+            .into()
     }
 
     fn identity_names(&self) -> HashMap<String, String> {
@@ -4531,6 +4936,33 @@ impl TeamsApp {
                         .map(|sender| AvatarTarget::Person(sender.person_id)),
                 );
             }
+            if self.message_search_open && !self.chat_search_results.is_empty() {
+                wanted.extend(
+                    self.chat_search_results
+                        .iter()
+                        .take(25)
+                        .filter_map(|hit| hit.sender_id.as_deref().and_then(avatars::person_id))
+                        .map(AvatarTarget::Person),
+                );
+            }
+        }
+        if !self.global_people_results.is_empty() {
+            wanted.extend(
+                self.global_people_results
+                    .iter()
+                    .take(12)
+                    .filter_map(|person| avatars::person_id(&person.id))
+                    .map(AvatarTarget::Person),
+            );
+        }
+        if self.schedule_open {
+            wanted.extend(
+                self.schedule_people_results
+                    .iter()
+                    .chain(self.schedule_attendees.iter())
+                    .filter_map(|person| person.person_id.as_deref().and_then(avatars::person_id))
+                    .map(AvatarTarget::Person),
+            );
         }
         if self.new_conversation_open {
             wanted.extend(
@@ -4639,8 +5071,31 @@ impl TeamsApp {
         let epoch = self.session_epoch;
         let owner = self.user_id.clone();
         let scheduled = self.avatars.schedule(wanted);
-        let names = scheduled.iter().any(|target| matches!(target, AvatarTarget::Person(_)))
+        let mut names = scheduled.iter().any(|target| matches!(target, AvatarTarget::Person(_)))
             .then(|| self.identity_names()).unwrap_or_default();
+        if !names.is_empty() || scheduled.iter().any(|target| matches!(target, AvatarTarget::Person(_))) {
+            for person in self
+                .people_search_results
+                .iter()
+                .chain(self.global_people_results.iter())
+                .chain(self.group_search_results.iter())
+                .chain(self.call_dial_results.iter())
+                .chain(self.speed_dial_results.iter())
+            {
+                if let Some(id) = avatars::person_id(&person.id) {
+                    names.entry(id).or_insert_with(|| person.display_name.clone());
+                }
+            }
+            for person in self
+                .schedule_people_results
+                .iter()
+                .chain(self.schedule_attendees.iter())
+            {
+                if let Some(id) = person.person_id.as_deref().and_then(avatars::person_id) {
+                    names.entry(id).or_insert_with(|| person.name.clone());
+                }
+            }
+        }
         Task::batch(scheduled.into_iter().map(|target| {
             let session = session.clone();
             let owner = owner.clone();
@@ -6137,10 +6592,16 @@ impl TeamsApp {
             image_import_active_for: None,
             image_file_picker_open: false,
             file_drag_hovered: false,
+            file_drag_target_chat: None,
+            file_drag_cursor: None,
+            file_drag_hit_sequence: 0,
             image_attempts: HashMap::new(),
             pending_image_send: None,
             media: images::MediaCache::default(),
             image_viewer: None,
+            original_images_cache: Vec::new(),
+            video_thumbnails: images::MediaCache::default(),
+            video_player: None,
             incoming_call_notices: VecDeque::new(),
             message_toasts: VecDeque::new(),
             message_toast_sequence: 0,
@@ -6238,6 +6699,15 @@ impl TeamsApp {
             emoji_tab: emoji_picker::Tab::default(),
             emoji_query: String::new(),
             emoji_category: emoji::Category::default(),
+            gif_results: Vec::new(),
+            gif_trending_cache: None,
+            gif_loading: false,
+            gif_error: None,
+            gif_query_loaded: None,
+            gif_search_sequence: 0,
+            gif_search_cancel: None,
+            gif_previews: images::MediaCache::default(),
+            gif_drafts: HashMap::new(),
             draft_preview_open: false,
             link_editor_open: false,
             link_url: String::new(),
@@ -6396,6 +6866,13 @@ impl TeamsApp {
             message_search_result_index: 0,
             pending_conversation_search: None,
             conversation_search_feedback: None,
+            chat_search_results: Vec::new(),
+            chat_search_filters: graph::ChatSearchFilters::default(),
+            chat_search_loading: false,
+            chat_search_error: None,
+            chat_search_next_from: None,
+            chat_search_sequence: 0,
+            chat_search_cancel: None,
             chat_messages_loaded_for: None,
             pending_global_message_jump: None,
             pending_reply_origin_navigation: None,
@@ -6720,6 +7197,7 @@ impl TeamsApp {
                     team_id: None,
                     channel_id: None,
                     sender: "Marina Costa".into(),
+                    sender_id: None,
                     timestamp: "2026-11-14T15:00:00Z".into(),
                     preview: "o registro dns do ambiente de teste precisa de conferência".into(),
                     subject: None,
@@ -6730,6 +7208,7 @@ impl TeamsApp {
                     team_id: None,
                     channel_id: None,
                     sender: "Paulo Nunes".into(),
+                    sender_id: None,
                     timestamp: "2026-11-12T09:00:00Z".into(),
                     preview: "confere o DNS antes de publicar a prévia".into(),
                     subject: None,
@@ -7827,6 +8306,7 @@ impl TeamsApp {
         let chat_reactions = matches!(section, Section::Chats | Section::Activity) && remote;
         let editable = chat_reactions && message_can_edit(message);
         let can_edit = self.pending_message_mutation.is_none();
+        let first_image_url = message.images.first().map(|image| image.url.clone());
         let menu_open = self.message_menu_for.as_ref() == Some(&id) && self.reaction_picker_for.is_none();
         let can_toggle = chat_reactions && self.pending_reactions.len() < MAX_PENDING_REACTIONS
             && !self.selected_chat.as_deref().is_some_and(|chat_id| {
@@ -7863,6 +8343,13 @@ impl TeamsApp {
                 }
                 tools = tools.push(message_action_icon(Icon::Reaction, tr("More reactions"), Some(AppMessage::OpenReactionPicker(id.clone()))));
                 tools = tools.push(message_menu::vertical_separator());
+                if let Some(url) = first_image_url.clone() {
+                    tools = tools.push(message_action_icon(
+                        Icon::Copy,
+                        tr("Copy image"),
+                        Some(AppMessage::CopyChatImage(url)),
+                    ));
+                }
                 tools = tools.push(if editable {
                     message_action_icon(Icon::Edit, tr("Edit"), can_edit.then(|| AppMessage::BeginMessageEdit(id.clone())))
                 } else {
@@ -8508,7 +8995,10 @@ impl TeamsApp {
                 if images::file_preview_url(file).is_some_and(|url| message.images.iter().any(|image| image.url == url)) {
                     continue;
                 }
-                if let Some(preview) = images::attachment_thumbnail(file, &message.images) {
+                if video_player::is_video_file(&file.name) {
+                    let width = (content_width - 20.0).clamp(220.0, 380.0);
+                    body = body.push(video_attachment_card(self, file, width));
+                } else if let Some(preview) = images::attachment_thumbnail(file, &message.images) {
                     let width = images::FILE_THUMBNAIL_WIDTH.min((content_width - 20.0).max(1.0));
                     body = body.push(column![
                         file_attachment_card(file, width),
@@ -8521,21 +9011,30 @@ impl TeamsApp {
             }
             let menu_open = self.message_menu_for.as_deref() == Some(message.id.as_str());
             let text_card_width = message.rich.as_deref().and_then(message_body::Document::standalone_text_card_width);
+            let standalone_image = !message.is_deleted
+                && !message.images.is_empty()
+                && message.body.trim().is_empty()
+                && message.files.is_empty()
+                && message.quoted_body.is_none()
+                && message.forwarded.is_none();
             let bubble_width = message_body::bubble_width(width, message.is_mine, compact);
             let text_with_file = !message.files.is_empty() && !message.body.trim().is_empty();
             let expand_bubble = !message.is_deleted && text_with_file;
+            let bubble_tone = if standalone_image {
+                Tone::Transparent
+            } else if message.is_mine {
+                Tone::Outgoing
+            } else {
+                Tone::Incoming
+            };
             let mut bubble = container(if expand_bubble { body.width(Fill) } else { body })
-                .padding(if text_card_width.is_some() { [0, 0] } else { [10, 14] })
+                .padding(if text_card_width.is_some() || standalone_image {
+                    [0, 0]
+                } else {
+                    [10, 14]
+                })
                 .max_width(text_card_width.unwrap_or(bubble_width).min(bubble_width))
-                .style(ui_surface(
-                        if message.is_mine {
-                            Tone::Outgoing
-                        } else {
-                            Tone::Incoming
-                        },
-                        false,
-                        8.0,
-                    ));
+                .style(ui_surface(bubble_tone, false, 8.0));
             if expand_bubble {
                 bubble = bubble.width(bubble_width);
             }
@@ -10034,6 +10533,10 @@ impl TeamsApp {
             });
         let drafts_ready = self.drafts_loaded || self.demo_mode;
         let draft_empty = self.draft.trim().is_empty();
+        let staged_gif = current_draft_key
+            .as_deref()
+            .and_then(|key| self.gif_drafts.get(key));
+        let has_gif = staged_gif.is_some();
         let can_send = drafts_ready
             && !selected_chat_hidden
             && !self.sending_message
@@ -10043,9 +10546,10 @@ impl TeamsApp {
             && !self.image_file_picker_open
             && self.image_import_active_for.is_none()
             && self.image_import_queue.is_empty()
-            && (!draft_empty || has_pictures || has_document)
+            && (!draft_empty || has_pictures || has_document || has_gif)
             && !(has_document && has_pictures)
-            && !(self.active_channel_reply_target().is_some() && (has_pictures || has_document));
+            && !(self.active_channel_reply_target().is_some()
+                && (has_pictures || has_document || has_gif));
         let formatting = self.active_formatting();
         let send_label = if self.sending_message {
             tr("Sending…")
@@ -10564,6 +11068,66 @@ impl TeamsApp {
                     .style(ui_text(Tone::Muted)),
             );
         }
+        if let Some(gif) = staged_gif {
+            let (preview_w, preview_h) = images::fit_size(
+                gif.width as f32,
+                gif.height as f32,
+                220.0,
+                140.0,
+                false,
+            );
+            let now = Instant::now();
+            let thumb: Element<'_, AppMessage> = if let Some(loaded) = self
+                .gif_previews
+                .get(&gif.preview_url)
+                .or_else(|| self.media.get(&gif.compose_url))
+            {
+                image(loaded.frame_at(now).clone())
+                    .width(preview_w)
+                    .height(preview_h)
+                    .content_fit(iced::ContentFit::Contain)
+                    .into()
+            } else {
+                container(text("GIF").size(14).style(ui_text(Tone::Muted)))
+                    .width(preview_w)
+                    .height(preview_h)
+                    .center_x(preview_w)
+                    .center_y(preview_h)
+                    .style(ui_surface(Tone::Surface, true, 6.0))
+                    .into()
+            };
+            compose = compose.push(
+                container(
+                    column![
+                        thumb,
+                        row![
+                            text(format!("GIF · {}", gif.title))
+                                .size(11)
+                                .style(ui_text(Tone::Muted))
+                                .width(Fill),
+                            button(text(tr("Remove")).size(11))
+                                .padding(4)
+                                .on_press_maybe(
+                                    (!self.sending_message)
+                                        .then_some(AppMessage::RemoveComposerGif)
+                                )
+                                .style(ui_button(
+                                    Tone::Transparent,
+                                    Tone::Hover,
+                                    Tone::Secondary,
+                                    4.0,
+                                )),
+                        ]
+                        .spacing(8)
+                        .align_y(Alignment::Center),
+                    ]
+                    .spacing(4),
+                )
+                .max_width(280)
+                .padding(8)
+                .style(ui_surface(Tone::Canvas, true, 6.0)),
+            );
+        }
         let emoji_button = hint(
             button(icon_tone(
                 Icon::ComposeEmoji,
@@ -10581,7 +11145,7 @@ impl TeamsApp {
                 if self.composer_emoji_open { Tone::Accent } else { Tone::Secondary },
                 6.0,
             )),
-            tr("Insert emoji"),
+            tr("Insert emoji or GIF"),
         );
         let mut controls = iced::widget::Row::new().spacing(2).align_y(Alignment::Center);
         if !expanded {
@@ -10629,7 +11193,7 @@ impl TeamsApp {
         let composer: Element<'_, AppMessage> = column![
             container(typing_slot)
                 .padding(if has_typing_banner {
-                    iced::Padding { left: 30.0, bottom: 4.0, ..Default::default() }
+                    iced::Padding { left: 18.0, bottom: 0.0, ..Default::default() }
                 } else {
                     iced::Padding::default()
                 })
@@ -10793,134 +11357,10 @@ impl TeamsApp {
                 );
             }
         }
-        if self.message_search_open && self.shows_chat_conversation() {
-            let matches = message_search_match_indices(messages, &self.message_search_query);
-            let current = message_search_selected_index(
-                messages,
-                &matches,
-                self.selected_message.as_deref(),
-                self.message_search_result_index,
-            );
-            let status = if self.message_search_query.trim().is_empty() {
-                tr("Type to search loaded messages.").to_owned()
-            } else if matches.is_empty() {
-                tr("No matching messages in loaded history.").to_owned()
-            } else {
-                format!(
-                    "{} de {} resultados",
-                    current.unwrap_or_default() + 1,
-                    matches.len()
-                )
-            };
-            let searching_older = self
-                .pending_conversation_search
-                .as_ref()
-                .is_some_and(|search| {
-                    search.epoch == self.session_epoch
-                        && self.selected_chat.as_deref() == Some(search.chat_id.as_str())
-                        && self.message_search_query.trim() == search.query
-                });
-            let status = self
-                .conversation_search_feedback
-                .as_ref()
-                .map(|feedback| format!("{status} · {feedback}"))
-                .unwrap_or(status);
-            let older_messages = self.history_before.is_some();
-            let load_older_label = if searching_older {
-                tr("Searching older messages…")
-            } else if self.loading_history {
-                tr("Loading older messages…")
-            } else if self.message_search_query.trim().is_empty() {
-                tr("Load older messages")
-            } else {
-                tr("Search older messages")
-            };
-            let controls = row![
-                text_input(tr("Search in this chat"), &self.message_search_query)
-                    .id("message-search")
-                    .on_input(AppMessage::MessageSearchChanged)
-                    .on_submit(AppMessage::NavigateMessageSearch(1))
-                    .size(14)
-                    .padding([8, 10])
-                    .style(ui_input(false))
-                    .width(Fill),
-                hint(
-                    button(text("‹").size(18))
-                        .padding([10, 10])
-                        .on_press_maybe((!matches.is_empty())
-                            .then_some(AppMessage::NavigateMessageSearch(-1)))
-                        .style(ui_button(
-                            Tone::Transparent,
-                            Tone::Hover,
-                            Tone::Secondary,
-                            6.0,
-                        )),
-                    "Resultado anterior",
-                ),
-                hint(
-                    button(text("›").size(18))
-                        .padding([10, 10])
-                        .on_press_maybe((!matches.is_empty())
-                            .then_some(AppMessage::NavigateMessageSearch(1)))
-                        .style(ui_button(
-                            Tone::Transparent,
-                            Tone::Hover,
-                            Tone::Secondary,
-                            6.0,
-                        )),
-                    tr("Next result"),
-                ),
-                hint(
-                    button(text("×").size(18))
-                        .padding([10, 10])
-                        .on_press(AppMessage::ToggleMessageSearch)
-                        .style(ui_button(
-                            Tone::Transparent,
-                            Tone::Hover,
-                            Tone::Secondary,
-                            6.0,
-                        )),
-                    tr("Close search"),
-                ),
-            ]
-            .spacing(4)
-            .align_y(Alignment::Center);
-            content = content.push(
-                container(
-                    column![
-                        controls,
-                        text(status).size(11).style(ui_text(Tone::Secondary)),
-                        if older_messages {
-                            row![
-                                button(text(load_older_label).size(12))
-                                    .padding([6, 10])
-                                    .on_press_maybe(
-                                        (!self.loading_history
-                                            && self.pending_conversation_search.is_none())
-                                        .then_some(AppMessage::SearchOlderMessages),
-                                    )
-                                    .style(ui_button(
-                                        Tone::Transparent,
-                                        Tone::Hover,
-                                        Tone::Secondary,
-                                        6.0,
-                                    )),
-                                text(tr("Search checks up to 12 older pages at a time."))
-                                    .size(11)
-                                    .style(ui_text(Tone::Secondary)),
-                            ]
-                            .spacing(8)
-                            .align_y(Alignment::Center)
-                        } else {
-                            row![].into()
-                        },
-                    ]
-                    .spacing(4),
-                )
-                .padding([8, 16])
-                .width(Fill)
-                .style(ui_surface(Tone::Surface, false, 0.0)),
-            );
+        let find_in_chat_side =
+            self.message_search_open && self.shows_chat_conversation() && !compact && size.width >= 780.0;
+        if self.message_search_open && self.shows_chat_conversation() && !find_in_chat_side {
+            content = content.push(self.find_in_chat_panel(messages, false));
         }
         if self.shows_chat_conversation()
             && self.active_conversation_surface() == ConversationSurface::Shared
@@ -10986,12 +11426,32 @@ impl TeamsApp {
             .spacing(0)
             .width(Fill)
             .height(Fill);
-            let transcript: Element<'_, AppMessage> = if left_chat_id.is_none() && self.file_drag_hovered && self.draft_key().is_some() {
+            let transcript: Element<'_, AppMessage> = if left_chat_id.is_none()
+                && self.file_drag_hovered
+                && self.file_drag_target_chat.is_none()
+                && self.draft_key().is_some()
+            {
                 stack![transcript, share_in_chat_overlay()].width(Fill).height(Fill).into()
             } else {
                 transcript.into()
             };
-            content = content.push(transcript);
+            if find_in_chat_side {
+                let divider = container(space::vertical())
+                    .width(1)
+                    .height(Fill)
+                    .style(ui_surface(Tone::Border, false, 0.0));
+                content = content.push(
+                    row![
+                        container(transcript).width(Fill).height(Fill),
+                        divider,
+                        self.find_in_chat_panel(messages, true),
+                    ]
+                    .width(Fill)
+                    .height(Fill),
+                );
+            } else {
+                content = content.push(transcript);
+            }
         }
         if !self.status.is_empty() {
             content = content.push(
@@ -11008,6 +11468,343 @@ impl TeamsApp {
             .height(Fill)
             .style(ui_surface(Tone::Canvas, false, 0.0))
             .into()
+    }
+
+    fn find_in_chat_panel<'a>(
+        &'a self,
+        messages: &'a [GraphMessage],
+        side_panel: bool,
+    ) -> Element<'a, AppMessage> {
+        let query = self.message_search_query.trim();
+        let matches = message_search_match_indices(messages, &self.message_search_query);
+        let current = message_search_selected_index(
+            messages,
+            &matches,
+            self.selected_message.as_deref(),
+            self.message_search_result_index,
+        );
+        let hits = collect_chat_search_hits(
+            messages,
+            &self.chat_search_results,
+            query,
+            self.chat_search_filters,
+            &self.user_id,
+            &self.user_name,
+        );
+        let searching_older = self
+            .pending_conversation_search
+            .as_ref()
+            .is_some_and(|search| {
+                search.epoch == self.session_epoch
+                    && self.selected_chat.as_deref() == Some(search.chat_id.as_str())
+                    && query == search.query
+            });
+        let status = if query.is_empty() {
+            tr("Type to search in this chat.").to_owned()
+        } else if self.chat_search_loading && hits.is_empty() {
+            tr("Searching chat history…").to_owned()
+        } else if hits.is_empty() {
+            tr("No matching messages.").to_owned()
+        } else if !matches.is_empty() && hits.len() == matches.len() {
+            format!(
+                "{} de {} resultados",
+                current.unwrap_or_default() + 1,
+                matches.len()
+            )
+        } else if self.chat_search_loading {
+            format!("{} resultados · {}", hits.len(), tr("Searching chat history…"))
+        } else {
+            format!("{} resultados", hits.len())
+        };
+        let status = self
+            .conversation_search_feedback
+            .as_ref()
+            .map(|feedback| format!("{status} · {feedback}"))
+            .unwrap_or(status);
+        let older_messages = self.history_before.is_some();
+        let load_older_label = if searching_older {
+            tr("Searching older messages…")
+        } else if self.loading_history {
+            tr("Loading older messages…")
+        } else if query.is_empty() {
+            tr("Load older messages")
+        } else {
+            tr("Search older messages")
+        };
+
+        let mut search_bar_row = row![
+            text_input(tr("Find in chat"), &self.message_search_query)
+                .id("message-search")
+                .on_input(AppMessage::MessageSearchChanged)
+                .on_submit(AppMessage::NavigateMessageSearch(1))
+                .size(14)
+                .padding([8, 10])
+                .style(|theme, status| text_input::Style {
+                    background: Color::TRANSPARENT.into(),
+                    border: Border::default(),
+                    ..ui_input(false)(theme, status)
+                })
+                .width(Fill),
+        ]
+        .align_y(Alignment::Center);
+        if !self.message_search_query.is_empty() {
+            search_bar_row = search_bar_row.push(
+                button(
+                    text(tr("Clear"))
+                        .size(12)
+                        .style(ui_text(Tone::Accent)),
+                )
+                .padding([4, 8])
+                .on_press(AppMessage::ClearChatSearch)
+                .style(ui_button(
+                    Tone::Transparent,
+                    Tone::Hover,
+                    Tone::Accent,
+                    4.0,
+                )),
+            );
+        }
+        let search_input = container(search_bar_row).style(|theme| container::Style {
+            background: Some(Background::Color(tone(theme, Tone::Canvas))),
+            border: Border::default()
+                .rounded(6.0)
+                .width(1.0)
+                .color(tone(theme, Tone::MenuBorder)),
+            ..Default::default()
+        });
+
+        let filter_pill = |label: &'static str, active: bool, msg: Option<AppMessage>| {
+            let bg = if active {
+                Tone::Selected
+            } else {
+                Tone::Canvas
+            };
+            let fg = if active { Tone::Accent } else { Tone::Text };
+            let mut btn = button(text(label).size(12).style(ui_text(fg)))
+                .padding([5, 10])
+                .style(ui_button(bg, Tone::Hover, fg, 14.0));
+            if let Some(msg) = msg {
+                btn = btn.on_press(msg);
+            }
+            btn
+        };
+        let filters_row = row![
+            filter_pill(tr("Messages"), true, None),
+            filter_pill(
+                tr("Attachment"),
+                self.chat_search_filters.has_attachment,
+                Some(AppMessage::ToggleChatSearchAttachmentFilter),
+            ),
+            filter_pill(
+                tr("@Mentions"),
+                self.chat_search_filters.mentions_me,
+                Some(AppMessage::ToggleChatSearchMentionsFilter),
+            ),
+            space::horizontal(),
+            hint(
+                button(text("‹").size(16))
+                    .padding([4, 6])
+                    .on_press_maybe(
+                        (!matches.is_empty()).then_some(AppMessage::NavigateMessageSearch(-1))
+                    )
+                    .style(ui_button(
+                        Tone::Transparent,
+                        Tone::Hover,
+                        Tone::Secondary,
+                        4.0,
+                    )),
+                "Resultado anterior",
+            ),
+            hint(
+                button(text("›").size(16))
+                    .padding([4, 6])
+                    .on_press_maybe(
+                        (!matches.is_empty()).then_some(AppMessage::NavigateMessageSearch(1))
+                    )
+                    .style(ui_button(
+                        Tone::Transparent,
+                        Tone::Hover,
+                        Tone::Secondary,
+                        4.0,
+                    )),
+                tr("Next result"),
+            ),
+        ]
+        .spacing(6)
+        .align_y(Alignment::Center);
+
+        let close_button = hint(
+            button(text("×").size(18))
+                .padding([6, 8])
+                .on_press(AppMessage::ToggleMessageSearch)
+                .style(ui_button(
+                    Tone::Transparent,
+                    Tone::Hover,
+                    Tone::Secondary,
+                    6.0,
+                )),
+            tr("Close search"),
+        );
+
+        let mut panel = column![].spacing(10);
+        if side_panel {
+            panel = panel.push(
+                row![
+                    text(tr("Find in chat"))
+                        .size(16)
+                        .font(semibold())
+                        .style(ui_text(Tone::Text)),
+                    space::horizontal(),
+                    close_button,
+                ]
+                .align_y(Alignment::Center),
+            );
+            panel = panel.push(search_input);
+            panel = panel.push(filters_row);
+        } else {
+            panel = panel.push(
+                row![search_input, close_button]
+                    .spacing(6)
+                    .align_y(Alignment::Center),
+            );
+            panel = panel.push(filters_row);
+        }
+
+        if query.is_empty() || hits.is_empty() || self.chat_search_loading || self.conversation_search_feedback.is_some() {
+            panel = panel.push(text(status).size(11).style(ui_text(Tone::Secondary)));
+        }
+        if let Some(err) = &self.chat_search_error {
+            panel = panel.push(text(err.as_str()).size(11).style(ui_text(Tone::Muted)));
+        }
+
+        if !query.is_empty() && !hits.is_empty() {
+            let mut list = column![].spacing(0).width(Fill);
+            let mut current_group = String::new();
+            for hit in hits {
+                if !hit.month_group.is_empty() && hit.month_group != current_group {
+                    current_group = hit.month_group.clone();
+                    list = list.push(
+                        container(
+                            text(current_group.clone())
+                                .size(12)
+                                .style(ui_text(Tone::Secondary)),
+                        )
+                        .padding(iced::Padding {
+                            top: 10.0,
+                            right: 4.0,
+                            bottom: 4.0,
+                            left: 4.0,
+                        }),
+                    );
+                }
+                let selected = self.selected_message.as_deref() == Some(hit.message_id.as_str());
+                let author = if hit.author.trim().is_empty() {
+                    tr("Message").to_owned()
+                } else {
+                    hit.author.clone()
+                };
+                let avatar = self.person_avatar(
+                    if hit.is_mine {
+                        self.user_name.as_str()
+                    } else {
+                        author.as_str()
+                    },
+                    hit.sender_id.as_deref(),
+                    32.0,
+                );
+                let header = row![
+                    text(author)
+                        .size(13)
+                        .font(semibold())
+                        .style(ui_text(Tone::Text))
+                        .width(Fill),
+                    text(hit.timestamp_label)
+                        .size(11)
+                        .style(ui_text(Tone::Muted)),
+                ]
+                .spacing(6)
+                .align_y(Alignment::Center);
+                let mut text_col = column![header].spacing(3).width(Fill);
+                if !hit.preview.is_empty() {
+                    text_col = text_col.push(highlighted_snippet(&hit.preview, query, 13.0));
+                }
+                let row_content = row![avatar, text_col]
+                    .spacing(10)
+                    .align_y(Alignment::Start)
+                    .width(Fill);
+                let bg = if selected {
+                    Tone::PickerSelected
+                } else {
+                    Tone::Transparent
+                };
+                list = list.push(
+                    button(row_content)
+                        .width(Fill)
+                        .padding([10, 6])
+                        .on_press(AppMessage::OpenChatSearchHit(hit.message_id))
+                        .style(ui_button(bg, Tone::Hover, Tone::Text, 6.0)),
+                );
+                list = list.push(divider());
+            }
+            if self.chat_search_next_from.is_some() && !self.chat_search_loading {
+                list = list.push(
+                    container(
+                        button(text(tr("Load more results")).size(12))
+                            .width(Fill)
+                            .padding([8, 10])
+                            .on_press(AppMessage::LoadMoreChatMessageSearch)
+                            .style(ui_button(
+                                Tone::Transparent,
+                                Tone::Hover,
+                                Tone::Accent,
+                                6.0,
+                            )),
+                    )
+                    .padding([6, 0]),
+                );
+            }
+            let scroll = scrollable(list)
+                .id("chat-search-results")
+                .direction(scroll_axis())
+                .style(ui_scroll);
+            if side_panel {
+                panel = panel.push(scroll.height(Fill));
+            } else {
+                panel = panel.push(container(scroll).max_height(220));
+            }
+        } else if side_panel {
+            panel = panel.push(space::vertical());
+        }
+
+        if older_messages {
+            panel = panel.push(
+                row![
+                    button(text(load_older_label).size(12))
+                        .padding([6, 10])
+                        .on_press_maybe(
+                            (!self.loading_history && self.pending_conversation_search.is_none())
+                                .then_some(AppMessage::SearchOlderMessages),
+                        )
+                        .style(ui_button(
+                            Tone::Transparent,
+                            Tone::Hover,
+                            Tone::Secondary,
+                            6.0,
+                        )),
+                ]
+                .align_y(Alignment::Center),
+            );
+        }
+
+        let mut box_view = container(panel)
+            .padding(if side_panel { [12, 14] } else { [8, 16] })
+            .style(ui_surface(Tone::Surface, false, 0.0));
+        if side_panel {
+            box_view = box_view.width(348).height(Fill);
+        } else {
+            box_view = box_view.width(Fill);
+        }
+        box_view.into()
     }
 
     fn conversation_view(&self, size: iced::Size, compact: bool) -> Element<'_, AppMessage> {
@@ -12631,6 +13428,18 @@ fn populate_schedule_from_event(state: &mut TeamsApp, event: &calendar::Calendar
     }
     state.schedule_online = event.is_online;
     state.schedule_attendees = event.attendees.clone();
+    for attendee in &mut state.schedule_attendees {
+        if attendee.person_id.is_none() {
+            if let Some(found) = state
+                .global_people_results
+                .iter()
+                .chain(state.people_search_results.iter())
+                .find(|p| !p.email.is_empty() && p.email.eq_ignore_ascii_case(&attendee.email))
+            {
+                attendee.person_id = avatars::person_id(&found.id);
+            }
+        }
+    }
     state.schedule_location = event
         .location
         .as_deref()
@@ -12713,6 +13522,7 @@ fn open_edit_calendar_event(
     });
     Task::batch([
         position_schedule_hours(minutes),
+        state.avatar_tasks(),
         Task::perform(
             background::run(move || calendar_transport::load_event(session, target_event_id)),
             move |result| AppMessage::ScheduleEditLoaded(epoch, sequence, result),
@@ -12774,15 +13584,23 @@ fn schedule_people_query(state: &mut TeamsApp, value: String) -> Task<AppMessage
         let _ = cancel.send(());
     }
     state.schedule_people_sequence = state.schedule_people_sequence.wrapping_add(1);
-    if state.schedule_people_query.trim().chars().count() < 2 || state.demo_mode {
+    let trimmed = state.schedule_people_query.trim().to_owned();
+    if trimmed.chars().count() < 2 {
         state.schedule_people_loading = false;
         state.schedule_people_results.clear();
         return Task::none();
     }
+    // Show close colleagues from recent chats & meetings immediately while
+    // Substrate / SearchV2 fetches full affinity-ranked results.
+    state.schedule_people_results = local_search_calendar_attendees(state, &trimmed);
+    let avatars = state.avatar_tasks();
+    if state.demo_mode {
+        state.schedule_people_loading = false;
+        return avatars;
+    }
     let Some(session) = state.session.clone() else {
         state.schedule_people_loading = false;
-        state.schedule_people_results.clear();
-        return Task::none();
+        return avatars;
     };
     state.schedule_people_loading = true;
     let sequence = state.schedule_people_sequence;
@@ -12793,16 +13611,19 @@ fn schedule_people_query(state: &mut TeamsApp, value: String) -> Task<AppMessage
     state.schedule_people_cancel = Some(cancel);
     // The directory call has to run on the network runtime. Awaiting it on the
     // interface executor never finishes, so the card stays on "Buscando…".
-    Task::perform(
-        background::run(move || {
-            std::thread::sleep(std::time::Duration::from_millis(280));
-            if cancellation.try_recv() != Err(tokio::sync::oneshot::error::TryRecvError::Empty) {
-                return Err(tr("Search canceled.").into());
-            }
-            graph::search_people(session, &request_query)
-        }),
-        move |result| AppMessage::SchedulePeopleLoaded(epoch, sequence, query, result),
-    )
+    Task::batch([
+        avatars,
+        Task::perform(
+            background::run(move || {
+                std::thread::sleep(std::time::Duration::from_millis(280));
+                if cancellation.try_recv() != Err(tokio::sync::oneshot::error::TryRecvError::Empty) {
+                    return Err(tr("Search canceled.").into());
+                }
+                graph::search_people(session, &request_query)
+            }),
+            move |result| AppMessage::SchedulePeopleLoaded(epoch, sequence, query, result),
+        ),
+    ])
 }
 
 fn submit_schedule(state: &mut TeamsApp) -> Task<AppMessage> {
@@ -13024,12 +13845,18 @@ fn sync_pinned_messages_task(
     let request_chat_id = chat_id.clone();
     let user_id = state.user_id.clone();
     state.pinned_messages_loading_for = Some(chat_id.clone());
-    Task::perform(
-        background::run(move || {
-            graph::load_pinned_messages(session, &request_chat_id, &user_id, &known_ids, &loaded_ids)
-        }),
-        move |result| AppMessage::PinnedMessagesLoaded(epoch, sequence, chat_id, result),
-    )
+    let work = move || {
+        graph::load_pinned_messages(session, &request_chat_id, &user_id, &known_ids, &loaded_ids)
+    };
+    if force {
+        Task::perform(background::run_interactive(work), move |result| {
+            AppMessage::PinnedMessagesLoaded(epoch, sequence, chat_id, result)
+        })
+    } else {
+        Task::perform(background::run(work), move |result| {
+            AppMessage::PinnedMessagesLoaded(epoch, sequence, chat_id, result)
+        })
+    }
 }
 
 fn load_chat_messages_task(
@@ -13177,6 +14004,196 @@ fn global_message_search_task(
     )
 }
 
+const CHAT_MESSAGE_SEARCH_PAGE_SIZE: usize = 20;
+
+fn cancel_chat_search_request(state: &mut TeamsApp) {
+    if let Some(cancel) = state.chat_search_cancel.take() {
+        let _ = cancel.send(());
+    }
+}
+
+fn reset_chat_search_results(state: &mut TeamsApp) {
+    cancel_chat_search_request(state);
+    state.chat_search_sequence = state.chat_search_sequence.wrapping_add(1);
+    state.chat_search_results.clear();
+    state.chat_search_loading = false;
+    state.chat_search_error = None;
+    state.chat_search_next_from = None;
+}
+
+async fn cancellable_chat_message_search(
+    session: TeamsSession,
+    chat_id: String,
+    query: String,
+    from: usize,
+    filters: graph::ChatSearchFilters,
+    debounce: bool,
+    mut cancellation: tokio::sync::oneshot::Receiver<()>,
+) -> Result<(TeamsSession, graph::MessageSearchPage), String> {
+    if debounce {
+        tokio::select! {
+            biased;
+            _ = &mut cancellation => return Err(tr("Search canceled.").into()),
+            _ = futures_timer::Delay::new(Duration::from_millis(260)) => {}
+        }
+    }
+    graph::search_chat_messages_cancellable(
+        session,
+        &chat_id,
+        &query,
+        from,
+        CHAT_MESSAGE_SEARCH_PAGE_SIZE,
+        filters,
+        cancellation,
+    )
+    .await
+}
+
+fn chat_message_search_task(
+    session: TeamsSession,
+    epoch: u64,
+    sequence: u64,
+    chat_id: String,
+    query: String,
+    from: usize,
+    filters: graph::ChatSearchFilters,
+    debounce: bool,
+    cancellation: tokio::sync::oneshot::Receiver<()>,
+) -> Task<AppMessage> {
+    let result_chat_id = chat_id.clone();
+    let result_query = query.clone();
+    Task::perform(
+        background::run_interactive(move || {
+            graph::runtime()?.block_on(cancellable_chat_message_search(
+                session,
+                chat_id,
+                query,
+                from,
+                filters,
+                debounce,
+                cancellation,
+            ))
+        }),
+        move |result| {
+            AppMessage::ChatMessageSearchLoaded(
+                epoch,
+                sequence,
+                result_chat_id,
+                result_query,
+                from,
+                result,
+            )
+        },
+    )
+}
+
+fn cancel_gif_search(state: &mut TeamsApp) {
+    if let Some(cancel) = state.gif_search_cancel.take() {
+        let _ = cancel.send(());
+    }
+    state.gif_loading = false;
+}
+
+fn gif_preview_tasks(state: &mut TeamsApp) -> Task<AppMessage> {
+    let mut urls = Vec::new();
+    if state.composer_emoji_open
+        && matches!(
+            state.emoji_tab,
+            emoji_picker::Tab::All | emoji_picker::Tab::Gifs
+        )
+    {
+        let limit = if state.emoji_tab == emoji_picker::Tab::All {
+            6
+        } else {
+            state.gif_results.len()
+        };
+        for gif in state.gif_results.iter().take(limit) {
+            urls.push(gif.preview_url.clone());
+        }
+    }
+    if let Some(key) = state.draft_key()
+        && let Some(gif) = state.gif_drafts.get(&key)
+    {
+        urls.push(gif.preview_url.clone());
+    }
+    let mut tasks = Vec::new();
+    for url in urls {
+        if state.gif_previews.request(&url) {
+            let fetch_url = url.clone();
+            tasks.push(Task::perform(
+                background::run_interactive_value(move || {
+                    images::download_public_gif_preview(&fetch_url).ok()
+                }),
+                move |handle| AppMessage::GifPreviewLoaded(url, handle.ok().flatten()),
+            ));
+        }
+    }
+    Task::batch(tasks)
+}
+
+async fn cancellable_gif_search(
+    session: TeamsSession,
+    query: String,
+    locale: String,
+    debounce: bool,
+    mut cancellation: tokio::sync::oneshot::Receiver<()>,
+) -> Result<(TeamsSession, Vec<giphy::GifItem>), String> {
+    if debounce {
+        tokio::select! {
+            biased;
+            _ = &mut cancellation => return Err(tr("Search canceled.").into()),
+            _ = futures_timer::Delay::new(Duration::from_millis(260)) => {}
+        }
+    }
+    giphy::search_gifs_cancellable(session, &query, &locale, cancellation).await
+}
+
+fn schedule_gif_search(state: &mut TeamsApp, debounce: bool) -> Task<AppMessage> {
+    let query = state.emoji_query.trim().to_owned();
+    if state.demo_mode {
+        cancel_gif_search(state);
+        state.gif_error = None;
+        state.gif_query_loaded = Some(query.clone());
+        state.gif_results = giphy::demo_gifs(&query);
+        return Task::none();
+    }
+    if query.is_empty()
+        && let Some(cached) = state.gif_trending_cache.clone()
+    {
+        cancel_gif_search(state);
+        state.gif_error = None;
+        state.gif_query_loaded = Some(String::new());
+        state.gif_results = cached;
+        return gif_preview_tasks(state);
+    }
+    if state.gif_query_loaded.as_deref() == Some(query.as_str())
+        && (!state.gif_results.is_empty() || state.gif_loading)
+    {
+        return gif_preview_tasks(state);
+    }
+    let Some(session) = state.session.clone() else {
+        return Task::none();
+    };
+    cancel_gif_search(state);
+    state.gif_search_sequence = state.gif_search_sequence.wrapping_add(1);
+    let sequence = state.gif_search_sequence;
+    let epoch = state.session_epoch;
+    let locale = i18n::language().tag().to_owned();
+    let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel();
+    state.gif_search_cancel = Some(cancel_tx);
+    state.gif_loading = true;
+    state.gif_error = None;
+    let result_query = query.clone();
+    Task::perform(
+        background::run_interactive(move || {
+            graph::runtime()?.block_on(cancellable_gif_search(
+                session, query, locale, debounce, cancel_rx,
+            ))
+        }),
+        move |result| AppMessage::GifSearchLoaded(epoch, sequence, result_query, result),
+    )
+}
+
 fn load_chat_read_receipts_task(
     session: TeamsSession,
     chat_id: String,
@@ -13279,6 +14296,46 @@ fn gif_animation_ticks() -> impl iced::futures::Stream<Item = AppMessage> {
         futures_timer::Delay::new(Duration::from_millis(40)).await;
         Some((AppMessage::GifAnimationTick, ()))
     })
+}
+
+fn video_player_ticks() -> impl iced::futures::Stream<Item = AppMessage> {
+    iced::futures::stream::unfold((), |()| async {
+        futures_timer::Delay::new(Duration::from_millis(33)).await;
+        Some((AppMessage::VideoPlayerTick, ()))
+    })
+}
+
+fn video_thumbnail_tasks(state: &mut TeamsApp) -> Task<AppMessage> {
+    if state.demo_mode {
+        return Task::none();
+    }
+    let Some(session) = state.session.clone() else {
+        return Task::none();
+    };
+    let mut targets = Vec::new();
+    for message in state.active_messages() {
+        for file in &message.files {
+            if video_player::is_video_file(&file.name) {
+                let key = video_player::video_cache_key(file);
+                if !key.is_empty() {
+                    targets.push((key, file.share_url.clone(), file.object_url.clone()));
+                }
+            }
+        }
+    }
+    let mut tasks = Vec::new();
+    for (key, share_url, object_url) in targets {
+        if state.video_thumbnails.request(&key) {
+            let req_session = session.clone();
+            tasks.push(Task::perform(
+                background::run_interactive_value(move || {
+                    graph::load_video_thumbnail(req_session, share_url, object_url).ok()
+                }),
+                move |loaded| AppMessage::VideoThumbnailLoaded(key, loaded.ok().flatten()),
+            ));
+        }
+    }
+    Task::batch(tasks)
 }
 
 fn sync_ticks() -> impl iced::futures::Stream<Item = AppMessage> {
@@ -13451,12 +14508,37 @@ fn message_selection_event(
     }
 }
 
+fn wayland_dnd_point_to_iced(point: iced::Point, interface_zoom: u16) -> iced::Point {
+    let scale = (f32::from(interface_zoom) / 100.0).max(0.1);
+    iced::Point::new(point.x / scale, point.y / scale)
+}
+
+#[cfg(target_os = "linux")]
+fn wayland_dnd_events() -> impl iced::futures::Stream<Item = AppMessage> {
+    let (tx, rx) = iced::futures::channel::mpsc::unbounded();
+    smithay_clipboard::set_dnd_handler(move |event| {
+        let msg = match event {
+            smithay_clipboard::DndEvent::Hover { x, y } => {
+                AppMessage::WaylandFileDragHover(iced::Point::new(x, y))
+            }
+            smithay_clipboard::DndEvent::Leave => AppMessage::WaylandFileDragLeft,
+            smithay_clipboard::DndEvent::Drop { x, y, paths } => {
+                AppMessage::WaylandFilesDropped(iced::Point::new(x, y), paths)
+            }
+        };
+        let _ = tx.unbounded_send(msg);
+    });
+    rx
+}
+
 fn subscription(state: &TeamsApp) -> iced::Subscription<AppMessage> {
     let mut subscriptions = vec![
         iced::event::listen_with(window_event_message),
         iced::event::listen_with(message_selection_event),
         iced::Subscription::run(another_instance_launches),
     ];
+    #[cfg(target_os = "linux")]
+    subscriptions.push(iced::Subscription::run(wayland_dnd_events));
     if state.preferences.close_to_tray && !state.demo_mode {
         subscriptions.push(iced::Subscription::run(tray_events));
     }
@@ -13477,13 +14559,41 @@ fn subscription(state: &TeamsApp) -> iced::Subscription<AppMessage> {
     if state.typing_indicators.any_active(Instant::now()) {
         subscriptions.push(iced::Subscription::run(typing_dots_pulse));
     }
-    let visible_gif_is_animated = state.shows_chat_conversation()
-        && state.active_conversation_surface() == ConversationSurface::Chat
-        && state.messages.iter().any(|message| {
-            message.images.iter().any(|image| state.media.is_animated(&image.url))
+    let picker_gif_is_animated = state.composer_emoji_open
+        && matches!(
+            state.emoji_tab,
+            emoji_picker::Tab::All | emoji_picker::Tab::Gifs
+        )
+        && state
+            .gif_results
+            .iter()
+            .any(|gif| state.gif_previews.is_animated(&gif.preview_url));
+    let staged_gif_is_animated = state
+        .draft_key()
+        .and_then(|key| state.gif_drafts.get(&key))
+        .is_some_and(|gif| {
+            state.gif_previews.is_animated(&gif.preview_url)
+                || state.media.is_animated(&gif.compose_url)
         });
+    let visible_gif_is_animated = picker_gif_is_animated
+        || staged_gif_is_animated
+        || (state.shows_chat_conversation()
+            && state.active_conversation_surface() == ConversationSurface::Chat
+            && state.messages.iter().any(|message| {
+                message
+                    .images
+                    .iter()
+                    .any(|image| state.media.is_animated(&image.url))
+            }));
     if visible_gif_is_animated {
         subscriptions.push(iced::Subscription::run(gif_animation_ticks));
+    }
+    if state
+        .video_player
+        .as_ref()
+        .is_some_and(|player| player.handle.is_some())
+    {
+        subscriptions.push(iced::Subscription::run(video_player_ticks));
     }
     if state.call_window.is_some()
         || (state.prejoin.is_some() && state.call_stage_visible)
@@ -14202,6 +15312,82 @@ fn submit_calendar_cancel(state: &mut TeamsApp) -> Task<AppMessage> {
     )
 }
 
+fn complete_file_drop(
+    state: &mut TeamsApp,
+    target_chat_id: Option<String>,
+    paths: Vec<std::path::PathBuf>,
+) -> Task<AppMessage> {
+    if paths.is_empty() {
+        return Task::none();
+    }
+    if state.sending_message || state.image_file_picker_open {
+        state.status = tr("Wait before attaching another file.").into();
+        return Task::none();
+    }
+    let (select_task, key) = if let Some(target_chat_id) = target_chat_id {
+        if state.is_left_chat(&target_chat_id)
+            || !state.chats.iter().any(|chat| chat.id == target_chat_id)
+        {
+            return Task::none();
+        }
+        let needs_open = state.section != Section::Chats
+            || state.new_conversation_open
+            || state.selected_chat.as_deref() != Some(target_chat_id.as_str());
+        let open_task = if needs_open {
+            state.section = Section::Chats;
+            update_inner(state, AppMessage::SelectConversation(target_chat_id.clone()))
+        } else {
+            Task::none()
+        };
+        (open_task, format!("chat:{target_chat_id}"))
+    } else {
+        if state.new_conversation_open {
+            return update_inner(state, AppMessage::RecipientList(true));
+        }
+        if state.active_channel_reply_target().is_some() {
+            state.status =
+                tr("Thread replies support text and formatting. Remove the attachment to send.")
+                    .into();
+            return Task::none();
+        }
+        if state
+            .selected_chat
+            .as_deref()
+            .is_some_and(|chat_id| state.is_left_chat(chat_id))
+        {
+            return Task::none();
+        }
+        let Some(key) = state.draft_key() else {
+            return Task::none();
+        };
+        (Task::none(), key)
+    };
+
+    let mut portal_keys = Vec::new();
+    let mut regular_paths = Vec::new();
+    for path in paths {
+        if let Some(transfer_key) = images::parse_portal_file_transfer_key(&path) {
+            portal_keys.push(transfer_key);
+        } else {
+            regular_paths.push(path);
+        }
+    }
+
+    let mut tasks = vec![select_task];
+    let epoch = state.session_epoch;
+    for transfer_key in portal_keys {
+        let drop_key = key.clone();
+        tasks.push(Task::perform(
+            background::run(move || images::retrieve_portal_file_transfer(&transfer_key)),
+            move |result| AppMessage::PortalFilesDropped(epoch, drop_key, result),
+        ));
+    }
+    if !regular_paths.is_empty() {
+        tasks.push(state.attach_paths(key, regular_paths));
+    }
+    Task::batch(tasks)
+}
+
 fn update(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
     if !live_trace::enabled() { return update_impl(state, message); }
     let phase = live_trace::update_phase(&message);
@@ -14218,7 +15404,15 @@ fn update_impl(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
     // Everything else conservatively invalidates it, including all asynchronous
     // message/photo/presence completions, scrolling, menus and preferences.
     let typing_pulse = matches!(&message, AppMessage::TypingPulse);
-    let gif_animation_tick = matches!(&message, AppMessage::GifAnimationTick);
+    let gif_animation_tick = matches!(
+        &message,
+        AppMessage::GifAnimationTick
+            | AppMessage::VideoPlayerTick
+            | AppMessage::ToggleVideoPlayPause
+            | AppMessage::SeekVideo(_)
+            | AppMessage::ToggleVideoMute
+            | AppMessage::SetVideoVolume(_)
+    );
     let meeting_clock = matches!(&message, AppMessage::MeetingClock);
     let send_started = matches!(&message, AppMessage::SendMessage | AppMessage::ComposerSettled);
     let composer_only = matches!(&message,
@@ -14242,7 +15436,15 @@ fn update_impl(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
         | AppMessage::DraftTextColorSelected(_) | AppMessage::DraftHighlightSelected(_) | AppMessage::ClearDraftHighlight | AppMessage::ApplyDraftMark(_)
         | AppMessage::ToggleDraftList(_) | AppMessage::ToggleDraftCodeBlock | AppMessage::DraftCodeAction { .. } | AppMessage::SetDraftCodeLanguage { .. } | AppMessage::ToggleDraftQuote | AppMessage::InsertDraftTable { .. } | AppMessage::ClearDraftFormatting
         | AppMessage::ToggleFormatting | AppMessage::ToggleDraftPreview
-        | AppMessage::ToggleComposerEmoji | AppMessage::InsertComposerEmoji(_) | AppMessage::EmojiTabSelected(_) | AppMessage::EmojiSearchChanged(_) | AppMessage::EmojiCategorySelected(_)
+        | AppMessage::ToggleComposerEmoji
+        | AppMessage::InsertComposerEmoji(_)
+        | AppMessage::EmojiTabSelected(_)
+        | AppMessage::EmojiSearchChanged(_)
+        | AppMessage::EmojiCategorySelected(_)
+        | AppMessage::GifSearchLoaded(_, _, _, _)
+        | AppMessage::GifPreviewLoaded(_, _)
+        | AppMessage::SelectComposerGif(_)
+        | AppMessage::RemoveComposerGif
         | AppMessage::SetImportant(_) | AppMessage::OpenComposerInTeams
         | AppMessage::ToggleComposerMenu(_) | AppMessage::CloseComposerMenu | AppMessage::RequestDiscardDraft | AppMessage::CancelDiscardDraft | AppMessage::ConfirmDiscardDraft | AppMessage::ClearDraftText
         | AppMessage::OpenDraftLink | AppMessage::DraftLinkChanged(_) | AppMessage::DraftLinkTextChanged(_)
@@ -14255,9 +15457,24 @@ fn update_impl(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
         | AppMessage::MainWindowAction(_, _)
         | AppMessage::ExpireMessageToast(_) | AppMessage::DismissMessageToast(_)
         | AppMessage::MessageToastReplyChanged(..) | AppMessage::ToggleMessageToastReactions(_)
+        | AppMessage::OpenInlineImage(_) | AppMessage::CloseImageViewer
+        | AppMessage::NavigateImage(_) | AppMessage::ZoomImage(_)
+        | AppMessage::ZoomImageWheel(_) | AppMessage::ResetImageZoom
+        | AppMessage::OriginalImageLoaded(..)
+        | AppMessage::CopyOriginalImage | AppMessage::OriginalImageCopied(..)
+        | AppMessage::CopyChatImage(_) | AppMessage::ChatImageCopied(..)
+        | AppMessage::SaveOriginalImage | AppMessage::OriginalImageSaved(..)
+        | AppMessage::OpenVideoPlayer(_) | AppMessage::VideoFileDownloaded(..)
+        | AppMessage::CloseVideoPlayer
     );
     let history_refresh = matches!(&message, AppMessage::RefreshedMessages(..));
-    let list_viewport = matches!(&message, AppMessage::ChatListScrolled(..) | AppMessage::HistoryScrolled(_));
+    let list_viewport = matches!(
+        &message,
+        AppMessage::ChatListScrolled(..)
+            | AppMessage::HistoryScrolled(_)
+            | AppMessage::WaylandFileDragHover(_)
+            | AppMessage::FileDragHitResolved(_, _)
+    );
     // The pulse only animates dots already built into the header. Bumping the
     // sidebar key here rebuilt every conversation row several times a second.
     if !composer_only && !history_refresh && !list_viewport && !typing_pulse && !gif_animation_tick && !meeting_clock && !send_started {
@@ -14285,6 +15502,11 @@ fn update_impl(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
             | AppMessage::MessageTextDragged(..)
             | AppMessage::MessageTextReleased
             | AppMessage::ClearMessageTextSelection
+            | AppMessage::FileDragState(_, _)
+            | AppMessage::FileDragTargetChat(_, _)
+            | AppMessage::WaylandFileDragHover(_)
+            | AppMessage::WaylandFileDragLeft
+            | AppMessage::FileDragHitResolved(_, _)
     );
     let draft_revision = state.draft_store_revision;
     let session_epoch = state.session_epoch;
@@ -14311,6 +15533,13 @@ fn update_impl(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
             | AppMessage::SelectConversation(_)
             | AppMessage::GroupMembersLoaded(..)
     );
+    let refresh_video_thumbnails = resolve_reaction_names
+        || matches!(
+            &message,
+            AppMessage::DocumentUploadFinished(..)
+                | AppMessage::ChannelMessagesLoaded(..)
+                | AppMessage::OlderChannelMessagesLoaded(..)
+        );
     let task = update_inner(state, message);
     state.sync_code_editors();
     if let Some((Some(key), before)) = format_history
@@ -14342,6 +15571,8 @@ fn update_impl(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
         state.realtime_pinned_dirty = false;
         state.automatic_presence.stop();
         state.automatic_presence = desktop_presence::Monitor::default();
+        state.video_player = None;
+        state.original_images_cache.clear();
     }
     let save_drafts = if state.draft_store_revision != draft_revision {
         state.schedule_draft_save()
@@ -14359,10 +15590,23 @@ fn update_impl(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
     } else {
         Task::none()
     };
+    let video_thumbs = if refresh_video_thumbnails {
+        video_thumbnail_tasks(state)
+    } else {
+        Task::none()
+    };
     if state.chat_render_revision != painted_revision {
         state.commit_visible_history();
     }
-    Task::batch([task, avatar_tasks, flush_drafts, save_drafts, observer_task, reaction_names])
+    Task::batch([
+        task,
+        avatar_tasks,
+        flush_drafts,
+        save_drafts,
+        observer_task,
+        reaction_names,
+        video_thumbs,
+    ])
 }
 
 fn sync_composer_mentions(state:&mut TeamsApp)->Task<AppMessage> {
@@ -15334,36 +16578,39 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
             if state.pinned_messages_loading_for.as_deref() == Some(chat_id.as_str()) {
                 state.pinned_messages_loading_for = None;
             }
-            if let Ok((session, pinned_ids, fetched)) = result {
-                state.session = Some(session);
-                let mutating_this_chat = state
-                    .pending_pin_mutation
-                    .as_ref()
-                    .is_some_and(|pending| pending.chat_id == chat_id);
-                if !mutating_this_chat
-                    && let Some(chat) = state.chats.iter_mut().find(|chat| chat.id == chat_id)
-                {
-                    chat.pinned_message_ids = pinned_ids.clone();
-                }
-                let active_ids = state
-                    .chats
-                    .iter()
-                    .find(|chat| chat.id == chat_id)
-                    .map(|chat| chat.pinned_message_ids.clone())
-                    .unwrap_or(pinned_ids);
-                let entry = state.pinned_messages_cache.entry(chat_id.clone()).or_default();
-                for message in fetched {
-                    if let Some(slot) = entry.iter_mut().find(|existing| existing.id == message.id) {
-                        *slot = message;
-                    } else {
-                        entry.push(message);
+            match result {
+                Ok((session, pinned_ids, fetched)) => {
+                    state.session = Some(session);
+                    let mutating_this_chat = state
+                        .pending_pin_mutation
+                        .as_ref()
+                        .is_some_and(|pending| pending.chat_id == chat_id);
+                    if !mutating_this_chat
+                        && let Some(chat) = state.chats.iter_mut().find(|chat| chat.id == chat_id)
+                    {
+                        chat.pinned_message_ids = pinned_ids.clone();
+                    }
+                    let active_ids = state
+                        .chats
+                        .iter()
+                        .find(|chat| chat.id == chat_id)
+                        .map(|chat| chat.pinned_message_ids.clone())
+                        .unwrap_or(pinned_ids);
+                    let entry = state.pinned_messages_cache.entry(chat_id.clone()).or_default();
+                    for message in fetched {
+                        if let Some(slot) = entry.iter_mut().find(|existing| existing.id == message.id) {
+                            *slot = message;
+                        } else {
+                            entry.push(message);
+                        }
+                    }
+                    entry.retain(|message| active_ids.iter().any(|id| id == &message.id));
+                    if state.selected_chat.as_deref() == Some(chat_id.as_str()) && active_ids.is_empty() {
+                        state.pinned_banner_menu_open = false;
+                        state.pinned_messages_panel_open = false;
                     }
                 }
-                entry.retain(|message| active_ids.iter().any(|id| id == &message.id));
-                if state.selected_chat.as_deref() == Some(chat_id.as_str()) && active_ids.is_empty() {
-                    state.pinned_banner_menu_open = false;
-                    state.pinned_messages_panel_open = false;
-                }
+                Err(_error) => {}
             }
             Task::none()
         }
@@ -15941,9 +17188,11 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
             state.message_search_open = !state.message_search_open;
             state.message_search_query.clear();
             state.message_search_result_index = 0;
+            state.chat_search_filters = graph::ChatSearchFilters::default();
             state.pending_conversation_search = None;
             state.pending_reply_origin_navigation = None;
             state.conversation_search_feedback = None;
+            reset_chat_search_results(state);
             state.selected_message = None;
             state.message_menu_for = None;
             if state.message_search_open {
@@ -15964,14 +17213,33 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
                 state.message_search_open = true;
                 state.message_search_query.clear();
                 state.message_search_result_index = 0;
+                state.chat_search_filters = graph::ChatSearchFilters::default();
                 state.pending_conversation_search = None;
                 state.pending_reply_origin_navigation = None;
                 state.conversation_search_feedback = None;
+                reset_chat_search_results(state);
                 state.selected_message = None;
                 state.message_menu_for = None;
             }
             state.pending_reply_origin_navigation = None;
             iced::widget::operation::focus("message-search")
+        }
+        AppMessage::ClearChatSearch => {
+            let query = String::new();
+            Task::batch([
+                update_inner(state, AppMessage::MessageSearchChanged(query)),
+                iced::widget::operation::focus("message-search"),
+            ])
+        }
+        AppMessage::ToggleChatSearchAttachmentFilter => {
+            state.chat_search_filters.has_attachment = !state.chat_search_filters.has_attachment;
+            let query = state.message_search_query.clone();
+            update_inner(state, AppMessage::MessageSearchChanged(query))
+        }
+        AppMessage::ToggleChatSearchMentionsFilter => {
+            state.chat_search_filters.mentions_me = !state.chat_search_filters.mentions_me;
+            let query = state.message_search_query.clone();
+            update_inner(state, AppMessage::MessageSearchChanged(query))
         }
         AppMessage::MessageSearchChanged(query) => {
             if !state.message_search_open || !state.shows_chat_conversation() {
@@ -15981,6 +17249,30 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
             state.pending_conversation_search = None;
             state.pending_reply_origin_navigation = None;
             state.conversation_search_feedback = None;
+            reset_chat_search_results(state);
+            let trimmed = state.message_search_query.trim().to_owned();
+            let server_task = if global_search_query_ready(&trimmed, state.demo_mode)
+                && let (Some(session), Some(chat_id)) =
+                    (state.session.clone(), state.selected_chat.clone())
+            {
+                let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel();
+                state.chat_search_cancel = Some(cancel_tx);
+                state.chat_search_loading = true;
+                let sequence = state.chat_search_sequence;
+                chat_message_search_task(
+                    session,
+                    state.session_epoch,
+                    sequence,
+                    chat_id,
+                    trimmed,
+                    0,
+                    state.chat_search_filters,
+                    true,
+                    cancel_rx,
+                )
+            } else {
+                Task::none()
+            };
             let matches = message_search_match_indices(
                 state.active_messages(),
                 &state.message_search_query,
@@ -15988,7 +17280,7 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
             let Some(index) = matches.last().copied() else {
                 state.message_search_result_index = 0;
                 state.selected_message = None;
-                return Task::none();
+                return server_task;
             };
             state.message_search_result_index = matches.len() - 1;
             state.selected_message = state
@@ -15996,7 +17288,115 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
                 .get(index)
                 .map(|message| message.id.clone());
             state.message_menu_for = None;
-            history_message_scroll_task(state, index)
+            Task::batch([history_message_scroll_task(state, index), server_task])
+        }
+        AppMessage::ChatMessageSearchLoaded(epoch, sequence, chat_id, query, from, result) => {
+            let current = epoch == state.session_epoch
+                && sequence == state.chat_search_sequence
+                && state.message_search_open
+                && state.shows_chat_conversation()
+                && state.selected_chat.as_deref() == Some(chat_id.as_str())
+                && state.message_search_query.trim() == query;
+            if !current {
+                return Task::none();
+            }
+            state.chat_search_loading = false;
+            state.chat_search_cancel = None;
+            match result {
+                Ok((session, page)) => {
+                    state.session = Some(session);
+                    state.chat_search_error = None;
+                    if from == 0 {
+                        state.chat_search_results.clear();
+                    }
+                    merge_global_message_results(&mut state.chat_search_results, page.hits);
+                    state.chat_search_next_from = page.next_from;
+                    return state.avatar_tasks();
+                }
+                Err(error) => {
+                    if !error.contains("cancelada") && !error.contains("canceled") {
+                        state.chat_search_error = Some(error);
+                    }
+                }
+            }
+            Task::none()
+        }
+        AppMessage::LoadMoreChatMessageSearch => {
+            if !state.message_search_open
+                || !state.shows_chat_conversation()
+                || state.chat_search_loading
+                || state.demo_mode
+            {
+                return Task::none();
+            }
+            let Some(from) = state.chat_search_next_from else {
+                return Task::none();
+            };
+            let query = state.message_search_query.trim().to_owned();
+            if !global_search_query_ready(&query, state.demo_mode) {
+                return Task::none();
+            }
+            let (Some(session), Some(chat_id)) =
+                (state.session.clone(), state.selected_chat.clone())
+            else {
+                return Task::none();
+            };
+            cancel_chat_search_request(state);
+            state.chat_search_sequence = state.chat_search_sequence.wrapping_add(1);
+            let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel();
+            state.chat_search_cancel = Some(cancel_tx);
+            state.chat_search_loading = true;
+            state.chat_search_error = None;
+            chat_message_search_task(
+                session,
+                state.session_epoch,
+                state.chat_search_sequence,
+                chat_id,
+                query,
+                from,
+                state.chat_search_filters,
+                false,
+                cancel_rx,
+            )
+        }
+        AppMessage::OpenChatSearchHit(message_id) => {
+            if !state.shows_chat_conversation() {
+                return Task::none();
+            }
+            let Some(chat_id) = state.selected_chat.clone() else {
+                return Task::none();
+            };
+            state.pending_reply_origin_navigation = None;
+            state.message_menu_for = None;
+            if let Some(index) = state
+                .messages
+                .iter()
+                .position(|message| message.id == message_id)
+            {
+                let matches =
+                    message_search_match_indices(&state.messages, &state.message_search_query);
+                state.message_search_result_index = matches
+                    .iter()
+                    .position(|candidate| *candidate == index)
+                    .unwrap_or_default();
+                state.selected_message = Some(message_id);
+                state.follow_tail = false;
+                return history_message_scroll_task(state, index);
+            }
+            state.pending_global_message_jump = Some(PendingGlobalMessageJump {
+                epoch: state.session_epoch,
+                chat_id,
+                message_id,
+                query: state.message_search_query.trim().to_owned(),
+                pages_remaining: GLOBAL_MESSAGE_JUMP_PAGE_BUDGET,
+            });
+            match advance_global_message_jump(state) {
+                GlobalMessageJumpProgress::Found(task)
+                | GlobalMessageJumpProgress::Loading(task) => task,
+                GlobalMessageJumpProgress::Exhausted | GlobalMessageJumpProgress::NotPending => {
+                    Task::none()
+                }
+            }
         }
         AppMessage::NavigateMessageSearch(direction) => {
             if !state.message_search_open || !state.shows_chat_conversation() {
@@ -16374,31 +17774,63 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
             if state.main_window.is_some() && state.main_window != Some(id) {
                 return Task::none();
             }
+            let drop_chat_id = state.file_drag_target_chat.take();
             state.file_drag_hovered = false;
-            if state.new_conversation_open {
-                return update_inner(state, AppMessage::RecipientList(true));
+            state.file_drag_cursor = None;
+            complete_file_drop(state, drop_chat_id, vec![path])
+        }
+        AppMessage::WaylandFileDragHover(point) => {
+            let point = wayland_dnd_point_to_iced(point, state.preferences.interface_zoom);
+            let was_hovered = state.file_drag_hovered;
+            state.file_drag_hovered = true;
+            if !was_hovered {
+                state.chat_list_revision = state.chat_list_revision.wrapping_add(1);
             }
-            if state.sending_message || state.image_file_picker_open {
-                state.status = tr("Wait before attaching another file.").into();
+            if state.file_drag_cursor == Some(point) && was_hovered {
                 return Task::none();
             }
-            if state.active_channel_reply_target().is_some() {
-                state.status =
-                    tr("Thread replies support text and formatting. Remove the attachment to send.")
-                        .into();
+            state.file_drag_cursor = Some(point);
+            state.file_drag_hit_sequence = state.file_drag_hit_sequence.wrapping_add(1);
+            let seq = state.file_drag_hit_sequence;
+            iced::advanced::widget::operate(chat_sidebar_ui::hit_test_drop_chat(point))
+                .map(move |hit| AppMessage::FileDragHitResolved(seq, hit))
+        }
+        AppMessage::FileDragHitResolved(seq, hit) => {
+            if !state.file_drag_hovered || seq != state.file_drag_hit_sequence {
                 return Task::none();
             }
-            let Some(key) = state.draft_key() else {
-                return Task::none();
-            };
-            if let Some(transfer_key) = images::parse_portal_file_transfer_key(&path) {
-                let epoch = state.session_epoch;
-                return Task::perform(
-                    background::run(move || images::retrieve_portal_file_transfer(&transfer_key)),
-                    move |result| AppMessage::PortalFilesDropped(epoch, key, result),
-                );
+            let valid_hit = hit.filter(|chat_id| !state.is_left_chat(chat_id));
+            if state.file_drag_target_chat != valid_hit {
+                state.file_drag_target_chat = valid_hit;
+                state.chat_list_revision = state.chat_list_revision.wrapping_add(1);
             }
-            state.attach_paths(key, vec![path])
+            Task::none()
+        }
+        AppMessage::WaylandFileDragLeft => {
+            state.file_drag_hovered = false;
+            state.file_drag_target_chat = None;
+            state.file_drag_cursor = None;
+            state.file_drag_hit_sequence = state.file_drag_hit_sequence.wrapping_add(1);
+            Task::none()
+        }
+        AppMessage::WaylandFilesDropped(point, paths) => {
+            let point = wayland_dnd_point_to_iced(point, state.preferences.interface_zoom);
+            state.file_drag_hovered = false;
+            state.file_drag_cursor = None;
+            state.file_drag_hit_sequence = state.file_drag_hit_sequence.wrapping_add(1);
+            if paths.is_empty() {
+                state.file_drag_target_chat = None;
+                return Task::none();
+            }
+            state.file_drag_target_chat = None;
+            iced::advanced::widget::operate(chat_sidebar_ui::hit_test_drop_chat(point))
+                .map(move |target| AppMessage::CompleteFileDrop(target, paths.clone()))
+        }
+        AppMessage::CompleteFileDrop(target_chat_id, paths) => {
+            state.file_drag_hovered = false;
+            state.file_drag_target_chat = None;
+            state.file_drag_cursor = None;
+            complete_file_drop(state, target_chat_id, paths)
         }
         AppMessage::ImageFileStaged(epoch, key, result) => {
             state.image_import_active_for = None;
@@ -16486,6 +17918,20 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
                 return Task::none();
             }
             state.file_drag_hovered = hovered;
+            if !hovered {
+                state.file_drag_target_chat = None;
+            }
+            Task::none()
+        }
+        AppMessage::FileDragTargetChat(chat_id, hovered) => {
+            if hovered {
+                if !state.is_left_chat(&chat_id) {
+                    state.file_drag_hovered = true;
+                    state.file_drag_target_chat = Some(chat_id);
+                }
+            } else if state.file_drag_target_chat.as_deref() == Some(chat_id.as_str()) {
+                state.file_drag_target_chat = None;
+            }
             Task::none()
         }
         AppMessage::ClipboardRead(epoch, key, result) => {
@@ -17147,6 +18593,149 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
             }
         }
         AppMessage::OpenInlineImage(url) => state.open_image_viewer(url),
+        AppMessage::VideoThumbnailLoaded(key, loaded) => {
+            state.video_thumbnails.complete(key, loaded);
+            state.chat_render_revision = state.chat_render_revision.wrapping_add(1);
+            video_thumbnail_tasks(state)
+        }
+        AppMessage::OpenVideoPlayer(file) => {
+            let key = video_player::video_cache_key(&file);
+            let browser_url = file
+                .share_url
+                .as_deref()
+                .and_then(message_body::valid_link)
+                .or_else(|| message_body::valid_link(&file.object_url));
+            state.image_viewer = None;
+            state.video_player = Some(VideoPlayerModal {
+                key: key.clone(),
+                name: file.name.clone(),
+                browser_url,
+                loading: true,
+                error: None,
+                handle: None,
+                snapshot: video_player::VideoFrameSnapshot {
+                    playing: true,
+                    volume: 1.0,
+                    ..Default::default()
+                },
+            });
+            if state.demo_mode {
+                if let Some(player) = &mut state.video_player {
+                    player.loading = false;
+                    player.error = Some(tr("Video playback requires a signed-in account.").into());
+                }
+                return Task::none();
+            }
+            let Some(session) = state.session.clone() else {
+                if let Some(player) = &mut state.video_player {
+                    player.loading = false;
+                    player.error = Some(tr("Sign in to play this video.").into());
+                }
+                return Task::none();
+            };
+            let epoch = state.session_epoch;
+            let share_url = file.share_url.clone();
+            let object_url = file.object_url.clone();
+            let name = file.name.clone();
+            Task::perform(
+                background::run_interactive(move || {
+                    graph::download_video_to_cache(session, share_url, object_url, name)
+                }),
+                move |result| AppMessage::VideoFileDownloaded(epoch, key, result),
+            )
+        }
+        AppMessage::VideoFileDownloaded(epoch, key, result) => {
+            if epoch != state.session_epoch {
+                return Task::none();
+            }
+            let Some(player) = state
+                .video_player
+                .as_mut()
+                .filter(|player| player.key == key)
+            else {
+                return Task::none();
+            };
+            player.loading = false;
+            match result {
+                Ok((session, path)) => {
+                    state.session = Some(session);
+                    match video_player::VideoPlayerHandle::open(path) {
+                        Ok(handle) => {
+                            player.error = None;
+                            player.handle = Some(handle);
+                        }
+                        Err(err) => {
+                            player.error = Some(err);
+                        }
+                    }
+                }
+                Err(err) => {
+                    player.error = Some(err);
+                }
+            }
+            Task::none()
+        }
+        AppMessage::VideoPlayerTick => {
+            if let Some(player) = &mut state.video_player
+                && let Some(handle) = &player.handle
+            {
+                let snap = handle.snapshot();
+                if let Some(thumb) = snap.first_frame_thumbnail.clone()
+                    && state.video_thumbnails.get(&player.key).is_none()
+                {
+                    state.video_thumbnails.complete(player.key.clone(), Some(thumb));
+                    state.chat_render_revision = state.chat_render_revision.wrapping_add(1);
+                }
+                if let Some(err) = &snap.error {
+                    player.error = Some(err.clone());
+                }
+                player.snapshot = snap;
+            }
+            Task::none()
+        }
+        AppMessage::ToggleVideoPlayPause => {
+            if let Some(player) = &state.video_player
+                && let Some(handle) = &player.handle
+            {
+                handle.toggle_play_pause();
+            }
+            Task::none()
+        }
+        AppMessage::SeekVideo(secs) => {
+            if let Some(player) = &mut state.video_player {
+                player.snapshot.position_secs = secs;
+                if let Some(handle) = &player.handle {
+                    handle.seek(secs);
+                }
+            }
+            Task::none()
+        }
+        AppMessage::ToggleVideoMute => {
+            if let Some(player) = &mut state.video_player {
+                let next = !player.snapshot.muted;
+                player.snapshot.muted = next;
+                if let Some(handle) = &player.handle {
+                    handle.set_muted(next);
+                }
+            }
+            Task::none()
+        }
+        AppMessage::SetVideoVolume(vol) => {
+            if let Some(player) = &mut state.video_player {
+                let vol = vol.clamp(0.0, 1.0);
+                player.snapshot.volume = vol;
+                player.snapshot.muted = vol <= 0.001;
+                if let Some(handle) = &player.handle {
+                    handle.set_volume(vol);
+                    handle.set_muted(vol <= 0.001);
+                }
+            }
+            Task::none()
+        }
+        AppMessage::CloseVideoPlayer => {
+            state.video_player = None;
+            Task::none()
+        }
         AppMessage::CloseImageViewer => {
             state.image_viewer = None;
             Task::none()
@@ -17171,6 +18760,11 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
             Task::none()
         }
         AppMessage::OriginalImageLoaded(epoch, url, result) => {
+            if epoch == state.session_epoch
+                && let Ok(image) = &result
+            {
+                state.remember_original_image(url.clone(), image.clone());
+            }
             let active_scope = state.draft_key();
             if epoch == state.session_epoch
                 && let Some(viewer) = state.image_viewer.as_mut().filter(|viewer| {
@@ -17200,9 +18794,56 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
                 return Task::none();
             };
             Task::perform(
-                async move { images::copy_original_to_clipboard(bytes) },
+                background::run_interactive(move || images::copy_original_to_clipboard(bytes)),
                 move |result| AppMessage::OriginalImageCopied(url, result),
             )
+        }
+        AppMessage::CopyChatImage(url) => {
+            if !images::valid_media_url(&url) {
+                return Task::none();
+            }
+            if let Some((_, cached)) = state
+                .original_images_cache
+                .iter()
+                .find(|(cached_url, _)| cached_url == &url)
+                .cloned()
+            {
+                let bytes = cached.bytes;
+                return Task::perform(
+                    background::run_interactive(move || {
+                        images::copy_original_to_clipboard(bytes).map(|()| None)
+                    }),
+                    move |result| AppMessage::ChatImageCopied(url, result),
+                );
+            }
+            let Some(session) = state.session.clone() else {
+                state.status = tr("Sign in to copy this image.").into();
+                return Task::none();
+            };
+            let request_url = url.clone();
+            Task::perform(
+                background::run_interactive(move || {
+                    let original = images::download_original(session, &request_url)?;
+                    images::copy_original_to_clipboard(original.bytes.clone())?;
+                    Ok(Some(original))
+                }),
+                move |result| AppMessage::ChatImageCopied(url, result),
+            )
+        }
+        AppMessage::ChatImageCopied(url, result) => {
+            match result {
+                Ok(Some(original)) => {
+                    state.remember_original_image(url, original);
+                    state.status.clear();
+                }
+                Ok(None) => {
+                    state.status.clear();
+                }
+                Err(error) => {
+                    state.status = error;
+                }
+            }
+            Task::none()
         }
         AppMessage::OriginalImageCopied(url, result) => {
             let active_scope = state.draft_key();
@@ -19483,6 +21124,7 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
                     Task::batch([
                         iced::widget::operation::focus("schedule-subject"),
                         position_schedule_hours(minutes),
+                        state.avatar_tasks(),
                     ])
                 }
                 Err(error) => {
@@ -19611,20 +21253,34 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
             if query != state.schedule_people_query {
                 return Task::none();
             }
+            let local = local_search_calendar_attendees(state, &query);
+            let owner = avatars::person_id(&state.user_id);
+            let self_email = state.user_email.trim().to_ascii_lowercase();
             state.schedule_people_results = match result {
                 Ok((session, people)) => {
+                    let ranked = session.last_people_search_ranked();
                     state.session = Some(session);
-                    people
+                    let remote: Vec<calendar::ScheduleAttendee> = people
                         .into_iter()
-                        .filter_map(|person| {
-                            calendar::attendee_from_person(&person.display_name, &person.email).ok()
+                        .filter(|person| {
+                            owner.as_deref() != avatars::person_id(&person.id).as_deref()
+                                && !person.email.eq_ignore_ascii_case(&self_email)
                         })
-                        .take(6)
-                        .collect()
+                        .filter_map(|person| {
+                            calendar::attendee_from_directory_person(
+                                Some(person.id),
+                                &person.display_name,
+                                &person.email,
+                                person.job_title,
+                            )
+                            .ok()
+                        })
+                        .collect();
+                    merge_ranked_calendar_attendees(local, remote, ranked)
                 }
-                Err(_) => Vec::new(),
+                Err(_) => local,
             };
-            Task::none()
+            state.avatar_tasks()
         }
         AppMessage::ScheduleCommitPerson => {
             if schedule_inputs_locked(state) {
@@ -19637,16 +21293,21 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
             } else {
                 state.schedule_error = Some(tr("Enter a valid email address to invite someone.").into());
             }
-            Task::none()
+            state.avatar_tasks()
         }
-        AppMessage::SchedulePickPerson(name, email) => {
+        AppMessage::SchedulePickPerson(person) => {
             if !schedule_inputs_locked(state) {
-                match calendar::attendee_from_person(&name, &email) {
+                match calendar::attendee_from_directory_person(
+                    person.person_id,
+                    &person.name,
+                    &person.email,
+                    person.job_title,
+                ) {
                     Ok(person) => add_schedule_attendee(state, person),
                     Err(error) => state.schedule_error = Some(error),
                 }
             }
-            Task::none()
+            state.avatar_tasks()
         }
         AppMessage::ScheduleRemoveAttendee(index) => {
             if !schedule_inputs_locked(state) && index < state.schedule_attendees.len() {
@@ -19821,6 +21482,9 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
         AppMessage::MeetingEscapeOn(id) => {
             if state.call_window == Some(id) {
                 return update_inner(state, AppMessage::MeetingEscape);
+            }
+            if state.video_player.is_some() {
+                return update_inner(state, AppMessage::CloseVideoPlayer);
             }
             if state.image_viewer.is_some() {
                 return update_inner(state, AppMessage::CloseImageViewer);
@@ -20685,33 +22349,42 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
             state.call_dial_selected = None;
             state.call_dial_sequence = state.call_dial_sequence.wrapping_add(1);
             let trimmed = query.trim().to_owned();
-            if trimmed.len() < 2 {
+            if trimmed.chars().count() < 2 {
                 state.call_dial_loading = false;
                 state.call_dial_results.clear();
                 return Task::none();
             }
+            state.call_dial_results = local_search_people(state, &trimmed);
+            let avatars = state.avatar_tasks();
             if state.demo_mode {
                 state.call_dial_loading = false;
-                return Task::none();
+                return avatars;
             }
             let Some(session) = state.session.clone() else {
-                return Task::none();
+                return avatars;
             };
             state.call_dial_loading = true;
             let epoch = state.session_epoch;
             let seq = state.call_dial_sequence;
-            Task::perform(
-                background::run(move || graph::search_people(session, &trimmed)),
-                move |result| AppMessage::CallDialSearchLoaded(epoch, seq, result),
-            )
+            Task::batch([
+                avatars,
+                Task::perform(
+                    background::run(move || graph::search_people(session, &trimmed)),
+                    move |result| AppMessage::CallDialSearchLoaded(epoch, seq, result),
+                ),
+            ])
         }
-        AppMessage::CallDialSearchLoaded(epoch, seq, Ok((session, people))) => {
+        AppMessage::CallDialSearchLoaded(epoch, seq, Ok((session, mut people))) => {
             if epoch != state.session_epoch || seq != state.call_dial_sequence {
                 return Task::none();
             }
+            let ranked = session.last_people_search_ranked();
             state.session = Some(session);
             state.call_dial_loading = false;
-            state.call_dial_results = people;
+            let owner = avatars::person_id(&state.user_id);
+            people.retain(|person| avatars::person_id(&person.id) != owner);
+            let local = local_search_people(state, state.call_dial_query.trim());
+            state.call_dial_results = merge_ranked_people(local, people, ranked);
             state.avatar_tasks()
         }
         AppMessage::CallDialSearchLoaded(epoch, seq, Err(_)) => {
@@ -20719,8 +22392,8 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
                 return Task::none();
             }
             state.call_dial_loading = false;
-            state.call_dial_results.clear();
-            Task::none()
+            state.call_dial_results = local_search_people(state, state.call_dial_query.trim());
+            state.avatar_tasks()
         }
         AppMessage::SelectQuickCallTarget(person) => {
             state.call_dial_query = person.display_name.clone();
@@ -20753,33 +22426,42 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
             state.speed_dial_query = query.clone();
             state.speed_dial_sequence = state.speed_dial_sequence.wrapping_add(1);
             let trimmed = query.trim().to_owned();
-            if trimmed.len() < 2 {
+            if trimmed.chars().count() < 2 {
                 state.speed_dial_loading = false;
                 state.speed_dial_results.clear();
                 return Task::none();
             }
+            state.speed_dial_results = local_search_people(state, &trimmed);
+            let avatars = state.avatar_tasks();
             if state.demo_mode {
                 state.speed_dial_loading = false;
-                return Task::none();
+                return avatars;
             }
             let Some(session) = state.session.clone() else {
-                return Task::none();
+                return avatars;
             };
             state.speed_dial_loading = true;
             let epoch = state.session_epoch;
             let seq = state.speed_dial_sequence;
-            Task::perform(
-                background::run(move || graph::search_people(session, &trimmed)),
-                move |result| AppMessage::SpeedDialSearchLoaded(epoch, seq, result),
-            )
+            Task::batch([
+                avatars,
+                Task::perform(
+                    background::run(move || graph::search_people(session, &trimmed)),
+                    move |result| AppMessage::SpeedDialSearchLoaded(epoch, seq, result),
+                ),
+            ])
         }
-        AppMessage::SpeedDialSearchLoaded(epoch, seq, Ok((session, people))) => {
+        AppMessage::SpeedDialSearchLoaded(epoch, seq, Ok((session, mut people))) => {
             if epoch != state.session_epoch || seq != state.speed_dial_sequence {
                 return Task::none();
             }
+            let ranked = session.last_people_search_ranked();
             state.session = Some(session);
             state.speed_dial_loading = false;
-            state.speed_dial_results = people;
+            let owner = avatars::person_id(&state.user_id);
+            people.retain(|person| avatars::person_id(&person.id) != owner);
+            let local = local_search_people(state, state.speed_dial_query.trim());
+            state.speed_dial_results = merge_ranked_people(local, people, ranked);
             state.avatar_tasks()
         }
         AppMessage::SpeedDialSearchLoaded(epoch, seq, Err(_)) => {
@@ -20787,8 +22469,8 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
                 return Task::none();
             }
             state.speed_dial_loading = false;
-            state.speed_dial_results.clear();
-            Task::none()
+            state.speed_dial_results = local_search_people(state, state.speed_dial_query.trim());
+            state.avatar_tasks()
         }
         AppMessage::AddSpeedDialContact(person) => {
             if !state.speed_dial_contacts.iter().any(|p| p.id == person.id) {
@@ -21283,6 +22965,7 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
                 state.message_search_open = false;
                 state.message_search_query.clear();
                 state.message_search_result_index = 0;
+                reset_chat_search_results(state);
             }
             state.settings_open = false;
             state.call_stage_visible = false;
@@ -21446,6 +23129,7 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
             state.message_search_result_index = 0;
             state.pending_conversation_search = None;
             state.conversation_search_feedback = None;
+            reset_chat_search_results(state);
             state.show_conversation_list = false;
             state.remember_draft();
             if state.demo_mode {
@@ -21600,6 +23284,7 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
             if global_search_query_ready(&query, false) {
                 state.global_people_results = local_search_people(state, &query);
             }
+            let avatars = state.avatar_tasks();
             if !global_search_query_ready(&query, state.demo_mode) {
                 state.global_people_loading = false;
                 state.global_message_loading = false;
@@ -21607,12 +23292,12 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
                     state.global_message_error =
                         Some(tr("Search queries can contain up to 256 characters.").into());
                 }
-                return Task::none();
+                return avatars;
             }
             let Some(session) = state.session.clone() else {
                 state.global_people_loading = false;
                 state.global_message_loading = false;
-                return Task::none();
+                return avatars;
             };
             state.global_people_loading = true;
             state.global_message_loading = !state.global_message_search_restricted;
@@ -21629,7 +23314,7 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
             );
             if state.global_message_search_restricted {
                 state.global_message_error = Some(tr("Message search is unavailable for this account.").into());
-                return people;
+                return Task::batch([avatars, people]);
             }
             let messages = global_message_search_task(
                 session,
@@ -21644,7 +23329,7 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
                     cancellation
                 },
             );
-            Task::batch([people, messages])
+            Task::batch([avatars, people, messages])
         }
         AppMessage::GlobalPeopleSearchLoaded(epoch, sequence, query, result) => {
             if !global_people_result_is_current(
@@ -21661,21 +23346,20 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
             state.global_people_loading = false;
             match result {
                 Ok((session, mut people)) => {
+                    let ranked = session.last_people_search_ranked();
                     state.session = Some(session);
                     if let Some(owner) = avatars::person_id(&state.user_id) {
                         people.retain(|person| {
                             avatars::person_id(&person.id).as_deref() != Some(owner.as_str())
                         });
                     }
-                    let mut seen = people.iter().map(|person| person.id.clone()).collect::<HashSet<_>>();
-                    people.extend(local_search_people(state, &query).into_iter()
-                        .filter(|person| seen.insert(person.id.clone())));
-                    state.global_people_results = people;
+                    let local = local_search_people(state, &query);
+                    state.global_people_results = merge_ranked_people(local, people, ranked);
                     state.global_people_error = None;
                 }
                 Err(error) => state.global_people_error = Some(error),
             }
-            Task::none()
+            state.avatar_tasks()
         }
         AppMessage::GlobalMessageSearchLoaded(epoch, sequence, query, from, result) => {
             if !global_people_result_is_current(
@@ -22144,18 +23828,19 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
             let sequence = state.people_search_sequence;
             let epoch = state.session_epoch;
             let reset = new_conversation::scroll_to_selection(state);
+            let avatars = state.avatar_tasks();
             if query.trim().chars().count() < 2 || state.demo_mode {
                 state.people_search_loading = false;
-                return reset;
+                return Task::batch([reset, avatars]);
             }
             let Some(session) = state.session.clone() else {
                 state.people_search_loading = false;
                 state.people_search_error = Some(tr("Sign in to search for people.").into());
-                return Task::none();
+                return Task::batch([reset, avatars]);
             };
             state.people_search_loading = true;
             let request_query = query.clone();
-            Task::batch([reset, Task::perform(
+            Task::batch([reset, avatars, Task::perform(
                 async move {
                     futures_timer::Delay::new(std::time::Duration::from_millis(280)).await;
                     background::run_interactive(move || graph::search_people(session, &request_query)).await
@@ -22174,6 +23859,7 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
             state.people_search_loading = false;
             match result {
                 Ok((session, mut people)) => {
+                    let ranked = session.last_people_search_ranked();
                     state.session = Some(session);
                     if let Some(owner) = avatars::person_id(&state.user_id) {
                         people.retain(|person| {
@@ -22184,12 +23870,12 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
                             true
                         });
                     }
-                    new_conversation::merge_people(state, people);
+                    new_conversation::merge_people_ranked(state, people, ranked);
                     state.people_search_error = None;
                 }
                 Err(error) => state.people_search_error = Some(error),
             }
-            Task::none()
+            state.avatar_tasks()
         }
         AppMessage::CreateDirectChat(person) => {
             if !state.new_conversation_open
@@ -22610,20 +24296,33 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
                 state.group_search_loading = false;
                 return Task::none();
             }
+            let owner = avatars::person_id(&state.user_id);
+            state.group_search_results = local_search_people(state, query.trim())
+                .into_iter()
+                .filter(|person| {
+                    let Some(id) = avatars::person_id(&person.id) else { return false };
+                    owner.as_deref() != Some(id.as_str())
+                        && !state.group_members.iter().any(|member| member.person_id.as_deref() == Some(id.as_str()))
+                })
+                .collect();
+            let avatars = state.avatar_tasks();
             let Some(session) = state.session.clone() else {
                 state.group_search_loading = false;
                 state.group_details_error = Some(tr("Sign in to search for people.").into());
-                return Task::none();
+                return avatars;
             };
             state.group_search_loading = true;
             let request_query = query.clone();
-            Task::perform(
-                async move {
-                    futures_timer::Delay::new(std::time::Duration::from_millis(280)).await;
-                    background::run_interactive(move || graph::search_people(session, &request_query)).await
-                },
-                move |result| AppMessage::GroupMemberSearchLoaded(epoch, sequence, query, result),
-            )
+            Task::batch([
+                avatars,
+                Task::perform(
+                    async move {
+                        futures_timer::Delay::new(std::time::Duration::from_millis(280)).await;
+                        background::run_interactive(move || graph::search_people(session, &request_query)).await
+                    },
+                    move |result| AppMessage::GroupMemberSearchLoaded(epoch, sequence, query, result),
+                ),
+            ])
         }
         AppMessage::GroupMemberSearchLoaded(epoch, sequence, query, result) => {
             if epoch != state.session_epoch
@@ -22635,20 +24334,23 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
             }
             state.group_search_loading = false;
             match result {
-                Ok((session, mut people)) => {
+                Ok((session, people)) => {
+                    let ranked = session.last_people_search_ranked();
                     state.session = Some(session);
                     let owner = avatars::person_id(&state.user_id);
-                    people.retain(|person| {
+                    let local = local_search_people(state, query.trim());
+                    let mut merged = merge_ranked_people(local, people, ranked);
+                    merged.retain(|person| {
                         let Some(id) = avatars::person_id(&person.id) else { return false };
                         owner.as_deref() != Some(id.as_str())
                             && !state.group_members.iter().any(|member| member.person_id.as_deref() == Some(id.as_str()))
                     });
-                    state.group_search_results = people;
+                    state.group_search_results = merged;
                     state.group_details_error = None;
                 }
                 Err(error) => state.group_details_error = Some(error),
             }
-            Task::none()
+            state.avatar_tasks()
         }
         AppMessage::AddGroupMember(person) => {
             if !state.group_details_open
@@ -23849,26 +25551,185 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
             state.emoji_tab = emoji_picker::Tab::All;
             state.emoji_query.clear();
             state.emoji_category = emoji::Category::Recent;
-            if state.composer_emoji_open { iced::widget::operation::focus("composer-emoji-search") }
-            else { state.restore_composer_selection(state.selected_draft_range().unwrap_or((0, 0))) }
+            if state.composer_emoji_open {
+                let gif_task = schedule_gif_search(state, false);
+                Task::batch([
+                    iced::widget::operation::focus("composer-emoji-search"),
+                    gif_task,
+                ])
+            } else {
+                cancel_gif_search(state);
+                state.gif_previews.cancel_queued();
+                state.restore_composer_selection(state.selected_draft_range().unwrap_or((0, 0)))
+            }
         }
         AppMessage::EmojiTabSelected(tab) => {
             if !state.composer_emoji_open || state.emoji_tab == tab {
                 return Task::none();
             }
             state.emoji_tab = tab;
-            iced::widget::operation::snap_to("composer-emoji-grid", scrollable::RelativeOffset::START)
+            let gif_task = if matches!(tab, emoji_picker::Tab::All | emoji_picker::Tab::Gifs) {
+                schedule_gif_search(state, false)
+            } else {
+                Task::none()
+            };
+            Task::batch([
+                iced::widget::operation::snap_to(
+                    "composer-emoji-grid",
+                    scrollable::RelativeOffset::START,
+                ),
+                gif_task,
+            ])
         }
         AppMessage::EmojiSearchChanged(query) => {
-            if !state.composer_emoji_open { return Task::none(); }
+            if !state.composer_emoji_open {
+                return Task::none();
+            }
             state.emoji_query = query.chars().take(128).collect();
-            iced::widget::operation::snap_to("composer-emoji-grid", scrollable::RelativeOffset::START)
+            let gif_task = if matches!(
+                state.emoji_tab,
+                emoji_picker::Tab::All | emoji_picker::Tab::Gifs
+            ) {
+                schedule_gif_search(state, true)
+            } else {
+                Task::none()
+            };
+            Task::batch([
+                iced::widget::operation::snap_to(
+                    "composer-emoji-grid",
+                    scrollable::RelativeOffset::START,
+                ),
+                gif_task,
+            ])
         }
         AppMessage::EmojiCategorySelected(category) => {
             if !state.composer_emoji_open { return Task::none(); }
             state.emoji_category = category;
             state.emoji_query.clear();
             iced::widget::operation::snap_to("composer-emoji-grid", scrollable::RelativeOffset::START)
+        }
+        AppMessage::GifSearchLoaded(epoch, sequence, query, result) => {
+            if epoch != state.session_epoch || sequence != state.gif_search_sequence {
+                return Task::none();
+            }
+            state.gif_loading = false;
+            state.gif_search_cancel = None;
+            match result {
+                Ok((session, items)) => {
+                    state.session = Some(session);
+                    state.gif_error = None;
+                    state.gif_query_loaded = Some(query.clone());
+                    if query.is_empty() {
+                        state.gif_trending_cache = Some(items.clone());
+                    }
+                    state.gif_results = items;
+                    gif_preview_tasks(state)
+                }
+                Err(error) => {
+                    if !error.contains("cancelada") && !error.contains("canceled") {
+                        state.gif_error = Some(error);
+                    }
+                    Task::none()
+                }
+            }
+        }
+        AppMessage::GifPreviewLoaded(url, loaded) => {
+            state.gif_previews.complete(url, loaded);
+            if let Some(next_url) = state.gif_previews.next()
+                && state.gif_previews.request(&next_url)
+            {
+                let fetch_url = next_url.clone();
+                return Task::perform(
+                    background::run_interactive_value(move || {
+                        images::download_public_gif_preview(&fetch_url).ok()
+                    }),
+                    move |handle| AppMessage::GifPreviewLoaded(next_url, handle.ok().flatten()),
+                );
+            }
+            Task::none()
+        }
+        AppMessage::SelectComposerGif(gif) => {
+            if state.editing_message_id.is_some() || !(state.drafts_loaded || state.demo_mode) {
+                return Task::none();
+            }
+            let Some(key) = state.draft_key() else {
+                return Task::none();
+            };
+            state.gif_drafts.insert(key, gif);
+            state.composer_emoji_open = false;
+            cancel_gif_search(state);
+            let focus = if state.composer_uses_editor() {
+                composer_frame::RICH_EDITOR
+            } else {
+                composer_frame::TEXT_INPUT
+            };
+            Task::batch([
+                gif_preview_tasks(state),
+                iced::widget::operation::focus(focus),
+            ])
+        }
+        AppMessage::RemoveComposerGif => {
+            if let Some(key) = state.draft_key() {
+                state.gif_drafts.remove(&key);
+            }
+            Task::none()
+        }
+        AppMessage::GifMessageSent(epoch, chat_id, key, gif, caption, result) => {
+            if epoch != state.session_epoch {
+                return Task::none();
+            }
+            state.sending_message = false;
+            match result {
+                Ok((session, message)) => {
+                    state.session = Some(session);
+                    state.status.clear();
+                    if state.gif_drafts.get(&key) == Some(&gif) {
+                        state.gif_drafts.remove(&key);
+                    }
+                    state.release_sent_composer(&key, &caption);
+                    if state.selected_chat.as_deref() == Some(chat_id.as_str()) {
+                        let replaced = state.messages.iter_mut().find(|existing| {
+                            !message.id.is_empty() && existing.id == message.id
+                        });
+                        if let Some(existing) = replaced {
+                            *existing = message;
+                        } else {
+                            state.messages.push(message);
+                        }
+                    }
+                    let preview_text = if caption.trim().is_empty() {
+                        "GIF"
+                    } else {
+                        caption.trim()
+                    };
+                    if let Some(chat) = state.chats.iter_mut().find(|chat| chat.id == chat_id) {
+                        chat.preview = graph::conversation_preview(
+                            chat.is_group,
+                            Some(&state.user_name),
+                            preview_text,
+                            &state.user_name,
+                        );
+                    }
+                    state.chat_render_revision = state.chat_render_revision.wrapping_add(1);
+                    state.chat_list_revision = state.chat_list_revision.wrapping_add(1);
+                    let focus = if state.composer_uses_editor() {
+                        composer_frame::RICH_EDITOR
+                    } else {
+                        composer_frame::TEXT_INPUT
+                    };
+                    let media = Task::done(AppMessage::LoadInlineImage(gif.compose_url));
+                    Task::batch([
+                        scroll_to_latest(),
+                        media,
+                        Task::done(AppMessage::ComposerSettled),
+                        iced::widget::operation::focus(focus),
+                    ])
+                }
+                Err(error) => {
+                    state.status = error;
+                    Task::none()
+                }
+            }
         }
         AppMessage::InsertComposerEmoji(emoji) => {
             if state.editing_message_id.is_some()
@@ -24323,15 +26184,20 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
                 .draft_key()
                 .and_then(|key| state.image_drafts.get(&key))
                 .is_some_and(|pictures| !pictures.is_empty());
+            let staged_gif = state
+                .draft_key()
+                .and_then(|key| state.gif_drafts.get(&key).cloned());
             let channel_reply_target = state.active_channel_reply_target().cloned();
-            if channel_reply_target.is_some() && (has_document || has_images) {
+            if channel_reply_target.is_some()
+                && (has_document || has_images || staged_gif.is_some())
+            {
                 state.status =
                     tr("Thread replies support text and formatting. Remove the attachment to send.")
                         .into();
                 return Task::none();
             }
             if has_document {
-                if has_images {
+                if has_images || staged_gif.is_some() {
                     state.status = tr("Send text, images, and files in separate messages.").into();
                     return Task::none();
                 }
@@ -24345,6 +26211,99 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
                     return Task::none();
                 }
                 return state.send_images(content.trim().to_owned());
+            }
+            if let Some(gif) = staged_gif {
+                let importance = state.draft_importance();
+                let caption = content.trim().to_owned();
+                let Some(key) = state.draft_key() else {
+                    return Task::none();
+                };
+                if state.demo_mode {
+                    let html = giphy::giphy_message_html(&gif, &caption);
+                    let parsed = message_body::Document::from_html(&html);
+                    let images = parsed
+                        .as_ref()
+                        .map(message_body::Document::inline_images)
+                        .unwrap_or_default();
+                    let message = GraphMessage {
+                        importance,
+                        id: format!("demo-gif:{}", state.messages.len()),
+                        author: state.user_name.clone(),
+                        time: chrono::Local::now().format("%H:%M").to_string(),
+                        body: caption.clone(),
+                        images,
+                        rich: parsed.map(std::sync::Arc::new),
+                        is_mine: true,
+                        ..Default::default()
+                    };
+                    if state.section == Section::Teams {
+                        state.channel_messages.push(message);
+                    } else {
+                        state.messages.push(message);
+                        if let Some(chat_id) = state.selected_chat.as_deref()
+                            && let Some(chat) =
+                                state.chats.iter_mut().find(|chat| chat.id == chat_id)
+                        {
+                            let preview_text =
+                                if caption.is_empty() { "GIF" } else { caption.as_str() };
+                            chat.preview = graph::conversation_preview(
+                                chat.is_group,
+                                Some(&state.user_name),
+                                preview_text,
+                                &state.user_name,
+                            );
+                        }
+                    }
+                    state.gif_drafts.remove(&key);
+                    state.release_sent_composer(&key, &content);
+                    state.chat_render_revision = state.chat_render_revision.wrapping_add(1);
+                    state.chat_list_revision = state.chat_list_revision.wrapping_add(1);
+                    let focus = if state.composer_uses_editor() {
+                        composer_frame::RICH_EDITOR
+                    } else {
+                        composer_frame::TEXT_INPUT
+                    };
+                    return Task::batch([
+                        scroll_to_latest(),
+                        Task::done(AppMessage::ComposerSettled),
+                        iced::widget::operation::focus(focus),
+                    ]);
+                }
+                let (Some(session), Some(chat_id)) = (
+                    state.session.clone(),
+                    if state.section == Section::Teams {
+                        state.selected_channel.clone()
+                    } else {
+                        state.selected_chat.clone()
+                    },
+                ) else {
+                    return Task::none();
+                };
+                if state.sending_message {
+                    return Task::none();
+                }
+                state.sending_message = true;
+                state.status.clear();
+                let epoch = state.session_epoch;
+                let client_id = new_client_message_id();
+                let req_chat_id = chat_id.clone();
+                let req_gif = gif.clone();
+                let req_caption = caption.clone();
+                return Task::perform(
+                    background::run(move || {
+                        graph::send_gif_message_with_id(
+                            session,
+                            &req_chat_id,
+                            &req_gif,
+                            &req_caption,
+                            &client_id,
+                            importance,
+                        )
+                    }),
+                    move |result| {
+                        AppMessage::GifMessageSent(epoch, chat_id, key, gif, caption, result)
+                    },
+                );
             }
             if content.trim().is_empty() {
                 return Task::none();
@@ -27056,6 +29015,7 @@ fn file_kind_mark(name: &str) -> Element<'static, AppMessage> {
         "doc" | "docx" => (0x2b579a, "DOC"),
         "ppt" | "pptx" => (0xd24726, "PPT"),
         "pdf" => (0xe2574c, "PDF"),
+        "mp4" | "webm" | "mov" | "m4v" | "mkv" | "avi" | "ogv" => (0x6264a7, "VID"),
         _ => (0x5b5fc7, "ARQ"),
     };
     container(
@@ -27103,6 +29063,389 @@ fn file_attachment_card(file: &ost::api::ChatFileRef, width: f32) -> Element<'st
             style
         });
     hint(card, name)
+}
+
+fn video_attachment_card(
+    state: &TeamsApp,
+    file: &ost::api::ChatFileRef,
+    width: f32,
+) -> Element<'static, AppMessage> {
+    use unicode_segmentation::UnicodeSegmentation;
+    let name = file.name.clone();
+    let chars: Vec<&str> = name.graphemes(true).collect();
+    let label = if chars.len() > 38 {
+        let extension = name
+            .rsplit_once('.')
+            .map(|(_, ext)| ext)
+            .filter(|ext| ext.len() <= 8)
+            .map(|ext| format!(".{ext}"))
+            .unwrap_or_default();
+        format!(
+            "{}…{}",
+            chars.iter().take(30).copied().collect::<String>(),
+            extension
+        )
+    } else {
+        name.clone()
+    };
+    let open_browser = file
+        .share_url
+        .as_deref()
+        .and_then(message_body::valid_link)
+        .or_else(|| message_body::valid_link(&file.object_url))
+        .map(AppMessage::OpenMessageLink);
+
+    let play_badge = container(
+        text("▶")
+            .size(11)
+            .font(semibold())
+            .color(Color::WHITE),
+    )
+    .width(24)
+    .height(24)
+    .align_x(Alignment::Center)
+    .align_y(Alignment::Center)
+    .style(|_| container::Style {
+        background: Some(Background::Color(rgb(0x6264a7))),
+        border: Border::default().rounded(4.0),
+        ..Default::default()
+    });
+
+    let header = row![
+        play_badge,
+        container(
+            text(label)
+                .size(13)
+                .font(semibold())
+                .wrapping(iced::widget::text::Wrapping::None)
+                .style(ui_text(Tone::Text))
+        )
+        .width(Fill)
+        .clip(true),
+        hint(
+            button(icon_tone(Icon::External, Tone::Secondary, 16.0))
+                .padding(4)
+                .on_press_maybe(open_browser.clone())
+                .style(ui_button(
+                    Tone::Transparent,
+                    Tone::Hover,
+                    Tone::Secondary,
+                    4.0
+                )),
+            tr("Open in browser"),
+        ),
+    ]
+    .spacing(8)
+    .align_y(Alignment::Center)
+    .width(Fill);
+
+    let key = video_player::video_cache_key(file);
+    let preview_height = (width * 9.0 / 16.0).clamp(150.0, 214.0);
+    let bg_preview: Element<'static, AppMessage> = if let Some(loaded) =
+        state.video_thumbnails.get(&key)
+    {
+        image(loaded.handle.clone())
+            .width(Fill)
+            .height(preview_height)
+            .content_fit(iced::ContentFit::Cover)
+            .into()
+    } else {
+        container(space::horizontal())
+            .width(Fill)
+            .height(preview_height)
+            .style(|_| container::Style {
+                background: Some(Background::Color(Color::from_rgb8(0x14, 0x15, 0x1a))),
+                ..Default::default()
+            })
+            .into()
+    };
+
+    let play_circle = container(
+        text("▶")
+            .size(22)
+            .color(Color::WHITE),
+    )
+    .width(56)
+    .height(56)
+    .align_x(Alignment::Center)
+    .align_y(Alignment::Center)
+    .style(|_| container::Style {
+        background: Some(Background::Color(Color::from_rgba(0.08, 0.08, 0.11, 0.72))),
+        border: Border::default()
+            .rounded(28.0)
+            .width(1.5)
+            .color(Color::from_rgba(1.0, 1.0, 1.0, 0.35)),
+        ..Default::default()
+    });
+
+    let center_play = container(play_circle)
+        .width(Fill)
+        .height(preview_height)
+        .center_x(Fill)
+        .center_y(preview_height);
+
+    let preview_button = button(stack![bg_preview, center_play].width(Fill).height(preview_height))
+        .width(Fill)
+        .padding(0)
+        .on_press(AppMessage::OpenVideoPlayer(file.clone()))
+        .style(|_, _| button::Style {
+            background: None,
+            border: Border::default(),
+            ..Default::default()
+        });
+
+    let mut stage = stack![preview_button].width(Fill).height(preview_height);
+    if let Some(browser_msg) = open_browser {
+        let browser_pill = button(
+            row![
+                icon_tone(Icon::External, Tone::OnPrimary, 13.0),
+                text(tr("Open in browser"))
+                    .size(12)
+                    .font(semibold())
+                    .color(Color::WHITE),
+            ]
+            .spacing(6)
+            .align_y(Alignment::Center),
+        )
+        .padding([6, 10])
+        .on_press(browser_msg)
+        .style(|_, status| {
+            let alpha = if matches!(status, button::Status::Hovered) {
+                0.86
+            } else {
+                0.72
+            };
+            button::Style {
+                background: Some(Background::Color(Color::from_rgba(0.11, 0.11, 0.14, alpha))),
+                text_color: Color::WHITE,
+                border: Border::default()
+                    .rounded(6.0)
+                    .width(1.0)
+                    .color(Color::from_rgba(1.0, 1.0, 1.0, 0.22)),
+                ..Default::default()
+            }
+        });
+        stage = stage.push(
+            container(browser_pill)
+                .width(Fill)
+                .height(preview_height)
+                .align_x(Alignment::End)
+                .align_y(Alignment::End)
+                .padding(10),
+        );
+    }
+
+    container(
+        column![
+            container(header).padding([10, 12]),
+            container(stage)
+                .width(Fill)
+                .height(preview_height)
+                .clip(true),
+        ]
+        .spacing(0),
+    )
+    .width(width)
+    .clip(true)
+    .style(|theme| container::Style {
+        background: Some(Background::Color(tone(theme, Tone::Canvas))),
+        border: Border::default()
+            .rounded(10.0)
+            .width(1.0)
+            .color(tone(theme, Tone::Border)),
+        ..Default::default()
+    })
+    .into()
+}
+
+fn video_player_view(state: &TeamsApp, size: iced::Size) -> Element<'_, AppMessage> {
+    let Some(player) = &state.video_player else {
+        return space::vertical().into();
+    };
+    let button_style = |theme: &Theme, status| {
+        ui_button(Tone::Transparent, Tone::Hover, Tone::MediaViewerText, 6.0)(theme, status)
+    };
+    let mut top = row![
+        button(text(tr("Close")))
+            .padding([8, 12])
+            .on_press(AppMessage::CloseVideoPlayer)
+            .style(button_style),
+        text(player.name.as_str())
+            .size(15)
+            .font(semibold())
+            .style(ui_text(Tone::MediaViewerText))
+            .width(Fill),
+    ]
+    .spacing(10)
+    .align_y(Alignment::Center);
+    if let Some(url) = &player.browser_url {
+        top = top.push(
+            button(
+                row![
+                    icon_tone(Icon::External, Tone::MediaViewerText, 14.0),
+                    text(tr("Open in browser")).size(13),
+                ]
+                .spacing(6)
+                .align_y(Alignment::Center),
+            )
+            .padding([8, 12])
+            .on_press(AppMessage::OpenMessageLink(url.clone()))
+            .style(button_style),
+        );
+    }
+
+    let viewport_width = (size.width - 96.0).max(320.0);
+    let viewport_height = (size.height - 200.0).max(220.0);
+
+    let center: Element<'_, AppMessage> = if player.loading {
+        column![
+            spinner(28.0),
+            text(tr("Loading video…"))
+                .size(14)
+                .style(ui_text(Tone::MediaViewerText)),
+        ]
+        .spacing(12)
+        .align_x(Alignment::Center)
+        .into()
+    } else if let Some(err) = &player.error {
+        let mut box_col = column![
+            text(err.as_str())
+                .size(14)
+                .style(ui_text(Tone::MediaViewerText)),
+        ]
+        .spacing(12)
+        .align_x(Alignment::Center);
+        if let Some(url) = &player.browser_url {
+            box_col = box_col.push(
+                button(text(tr("Open in browser")).size(14))
+                    .padding([8, 16])
+                    .on_press(AppMessage::OpenMessageLink(url.clone()))
+                    .style(ui_button(
+                        Tone::Accent,
+                        Tone::SelectedHover,
+                        Tone::OnPrimary,
+                        6.0,
+                    )),
+            );
+        }
+        box_col.into()
+    } else if let Some(frame) = &player.snapshot.frame {
+        let (fit_w, fit_h) = images::fit_size(
+            player.snapshot.width.max(1) as f32,
+            player.snapshot.height.max(1) as f32,
+            viewport_width,
+            viewport_height,
+            true,
+        );
+        button(
+            image(frame.clone())
+                .width(fit_w)
+                .height(fit_h)
+                .content_fit(iced::ContentFit::Contain),
+        )
+        .padding(0)
+        .on_press(AppMessage::ToggleVideoPlayPause)
+        .style(|_, _| button::Style {
+            background: None,
+            border: Border::default(),
+            ..Default::default()
+        })
+        .into()
+    } else {
+        column![
+            spinner(24.0),
+            text(tr("Preparing video…"))
+                .size(13)
+                .style(ui_text(Tone::MediaViewerText)),
+        ]
+        .spacing(10)
+        .align_x(Alignment::Center)
+        .into()
+    };
+
+    let play_label = if player.snapshot.ended {
+        "↻"
+    } else if player.snapshot.playing {
+        "⏸"
+    } else {
+        "▶"
+    };
+    let duration = player.snapshot.duration_secs.max(0.1);
+    let position = player.snapshot.position_secs.clamp(0.0, duration);
+    let mute_label = if player.snapshot.muted || player.snapshot.volume <= 0.001 {
+        tr("Unmute")
+    } else {
+        tr("Mute")
+    };
+    let controls = container(
+        row![
+            button(text(play_label).size(16).font(semibold()))
+                .padding([6, 12])
+                .on_press_maybe(player.handle.is_some().then_some(AppMessage::ToggleVideoPlayPause))
+                .style(button_style),
+            text(video_player::format_duration(position))
+                .size(12)
+                .style(ui_text(Tone::MediaViewerText)),
+            iced::widget::slider(0.0..=duration, position, AppMessage::SeekVideo)
+                .step(0.25)
+                .width(Fill),
+            text(video_player::format_duration(player.snapshot.duration_secs))
+                .size(12)
+                .style(ui_text(Tone::MediaViewerText)),
+            button(text(mute_label).size(12))
+                .padding([6, 10])
+                .on_press_maybe(player.handle.is_some().then_some(AppMessage::ToggleVideoMute))
+                .style(button_style),
+            iced::widget::slider(
+                0.0..=1.0,
+                if player.snapshot.muted {
+                    0.0
+                } else {
+                    player.snapshot.volume
+                },
+                AppMessage::SetVideoVolume,
+            )
+            .step(0.05)
+            .width(84),
+        ]
+        .spacing(10)
+        .align_y(Alignment::Center),
+    )
+    .padding([10, 14])
+    .width(Fill)
+    .max_width(920)
+    .style(|_| container::Style {
+        background: Some(Background::Color(Color::from_rgba(0.10, 0.10, 0.13, 0.90))),
+        border: Border::default()
+            .rounded(10.0)
+            .width(1.0)
+            .color(Color::from_rgba(1.0, 1.0, 1.0, 0.14)),
+        ..Default::default()
+    });
+
+    let layout = column![
+        container(top).width(Fill).padding([12, 18]),
+        container(center)
+            .width(Fill)
+            .height(Fill)
+            .center_x(Fill)
+            .center_y(Fill),
+        container(controls)
+            .width(Fill)
+            .center_x(Fill)
+            .padding([12, 24]),
+    ]
+    .width(Fill)
+    .height(Fill);
+
+    container(layout)
+        .width(Fill)
+        .height(Fill)
+        .style(|_| container::Style {
+            background: Some(Background::Color(Color::from_rgba(0.05, 0.05, 0.07, 0.94))),
+            ..Default::default()
+        })
+        .into()
 }
 
 fn composer_send_separator() -> Element<'static, AppMessage> {
@@ -27701,6 +30044,8 @@ fn view_impl(state: &TeamsApp) -> Element<'_, AppMessage> {
             .into();
             let overlay = if state.group_details_open && !state.group_people_open {
                 group_details_view(state, size)
+            } else if state.video_player.is_some() {
+                opaque(video_player_view(state, size)).into()
             } else if state.image_viewer.is_some() {
                 opaque(image_viewer_view(state, size)).into()
             } else {
@@ -29384,6 +31729,86 @@ mod tests {
         let _ = update_inner(&mut state, AppMessage::CloseSchedule);
         assert!(!state.schedule_open);
         assert!(state.schedule_editing.is_none());
+    }
+
+    #[test]
+    fn merge_ranked_people_respects_substrate_ranking_and_unranked_local_proximity() {
+        let lead = PersonSearchResult {
+            id: "11111111-1111-1111-1111-111111111111".into(),
+            display_name: "Carla Lead".into(),
+            email: "carla@contoso.test".into(),
+            job_title: Some("Tech Lead".into()),
+        };
+        let distant = PersonSearchResult {
+            id: "22222222-2222-2222-2222-222222222222".into(),
+            display_name: "Carlos Distant".into(),
+            email: "carlos@contoso.test".into(),
+            job_title: None,
+        };
+        let local_close = PersonSearchResult {
+            id: "11111111-1111-1111-1111-111111111111".into(),
+            display_name: "Carla Lead".into(),
+            email: String::new(),
+            job_title: None,
+        };
+
+        // Unranked fallback (/v1.0/users): local recent collaborator stays #1 and gets enriched.
+        let unranked = merge_ranked_people(
+            vec![local_close.clone()],
+            vec![distant.clone(), lead.clone()],
+            false,
+        );
+        assert_eq!(unranked.len(), 2);
+        assert_eq!(unranked[0].id, lead.id);
+        assert_eq!(unranked[0].email, "carla@contoso.test");
+        assert_eq!(unranked[0].job_title.as_deref(), Some("Tech Lead"));
+        assert_eq!(unranked[1].id, distant.id);
+
+        // Substrate / SearchV2 ranked: server M365 affinity ordering takes priority.
+        let ranked = merge_ranked_people(
+            vec![distant.clone()],
+            vec![lead.clone()],
+            true,
+        );
+        assert_eq!(ranked.len(), 2);
+        assert_eq!(ranked[0].id, lead.id);
+        assert_eq!(ranked[1].id, distant.id);
+    }
+
+    #[test]
+    fn schedule_people_query_surfaces_local_attendees_and_avatar_targets() {
+        let mut state = TeamsApp::from_client_id(String::new());
+        state.demo_mode = true;
+        state.calendar_events = calendar::demo_events();
+        let peer_id = "11111111-2222-3333-4444-555555555555".to_owned();
+        state.calendar_events[0].attendees[0].person_id = Some(peer_id.clone());
+        let _ = update_inner(&mut state, AppMessage::OpenSchedule);
+        let _ = update_inner(&mut state, AppMessage::SchedulePeopleQuery("Mari".into()));
+
+        assert_eq!(state.schedule_people_results.len(), 1);
+        assert_eq!(state.schedule_people_results[0].name, "Mariana Costa");
+        assert_eq!(
+            state.schedule_people_results[0].person_id.as_deref(),
+            Some(peer_id.as_str())
+        );
+        assert!(
+            state
+                .avatar_targets()
+                .contains(&AvatarTarget::Person(peer_id.clone()))
+        );
+
+        let picked = state.schedule_people_results[0].clone();
+        let _ = update_inner(&mut state, AppMessage::SchedulePickPerson(picked));
+        assert_eq!(state.schedule_attendees.len(), 1);
+        assert_eq!(
+            state.schedule_attendees[0].person_id.as_deref(),
+            Some(peer_id.as_str())
+        );
+        assert!(
+            state
+                .avatar_targets()
+                .contains(&AvatarTarget::Person(peer_id))
+        );
     }
 
     #[test]
@@ -32601,6 +35026,7 @@ mod tests {
                 team_id: None,
                 channel_id: None,
                 sender: "Ana".into(),
+                sender_id: None,
                 timestamp: String::new(),
                 preview: preview.into(),
                 subject: None,
@@ -32651,6 +35077,7 @@ mod tests {
             team_id: None,
             channel_id: None,
             sender: "Ana".into(),
+            sender_id: None,
             timestamp: "2026-10-27T12:00:00Z".into(),
             preview: "Deploy approved".into(),
             subject: None,
@@ -32697,6 +35124,7 @@ mod tests {
             team_id: Some("team-one".into()),
             channel_id: Some("channel-one".into()),
             sender: "Ana".into(),
+            sender_id: None,
             timestamp: "2026-10-27T12:00:00Z".into(),
             preview: "Deploy is ready".into(),
             subject: None,
@@ -35523,6 +37951,151 @@ mod tests {
         // Removing the last attachment clears the draft entry.
         drop(update_inner(&mut state, AppMessage::RemoveDocumentAttachment(second_file_id)));
         assert!(!state.document_drafts.contains_key("chat:source"));
+
+        std::fs::remove_file(path_a).unwrap();
+        std::fs::remove_file(path_b).unwrap();
+    }
+
+    #[test]
+    fn wayland_dnd_coordinates_divide_by_interface_zoom() {
+        assert_eq!(
+            wayland_dnd_point_to_iced(iced::Point::new(200.0, 500.0), 100),
+            iced::Point::new(200.0, 500.0)
+        );
+        assert_eq!(
+            wayland_dnd_point_to_iced(iced::Point::new(250.0, 625.0), 125),
+            iced::Point::new(200.0, 500.0)
+        );
+        assert_eq!(
+            wayland_dnd_point_to_iced(iced::Point::new(160.0, 400.0), 80),
+            iced::Point::new(200.0, 500.0)
+        );
+    }
+
+    #[test]
+    fn dropping_files_on_sidebar_chat_opens_that_chat_and_stages_all_files() {
+        let mut state = TeamsApp::from_client_id(String::new());
+        state.demo_mode = true;
+        let initial_chat = state.selected_chat.clone().expect("initial demo chat");
+        let target_chat = state
+            .chats
+            .iter()
+            .find(|chat| chat.id != initial_chat)
+            .expect("second demo chat")
+            .id
+            .clone();
+        let path_a = std::env::temp_dir().join(format!(
+            "teams-linux-dnd-a-{}-{}.pdf",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        let path_b = std::env::temp_dir().join(format!(
+            "teams-linux-dnd-b-{}-{}.txt",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        std::fs::write(&path_a, b"%PDF-1.7 dnd test").unwrap();
+        std::fs::write(&path_b, b"second dropped file").unwrap();
+
+        let window_id = iced::window::Id::unique();
+        // Frame-0 order: widget reports hovered sidebar row before FileDragState arrives.
+        drop(update_inner(
+            &mut state,
+            AppMessage::FileDragTargetChat(target_chat.clone(), true),
+        ));
+        drop(update_inner(&mut state, AppMessage::FileDragState(window_id, true)));
+        assert!(state.file_drag_hovered);
+        assert_eq!(state.file_drag_target_chat.as_deref(), Some(target_chat.as_str()));
+
+        // Multi-file drop: first event opens target_chat & stages path_a; second stages path_b into the same chat.
+        drop(update_inner(
+            &mut state,
+            AppMessage::ImageFileDropped(window_id, path_a.clone()),
+        ));
+        drop(update_inner(
+            &mut state,
+            AppMessage::ImageFileDropped(window_id, path_b.clone()),
+        ));
+
+        assert!(!state.file_drag_hovered);
+        assert!(state.file_drag_target_chat.is_none());
+        assert_eq!(state.selected_chat.as_deref(), Some(target_chat.as_str()));
+        let expected_key = format!("chat:{target_chat}");
+        assert_eq!(
+            state
+                .pending_document_stage
+                .as_ref()
+                .map(|stage| stage.draft_key.as_str()),
+            Some(expected_key.as_str())
+        );
+        assert_eq!(state.document_stage_queue.len(), 1);
+        assert_eq!(state.document_stage_queue[0].draft_key, expected_key);
+
+        std::fs::remove_file(path_a).unwrap();
+        std::fs::remove_file(path_b).unwrap();
+    }
+
+    #[test]
+    fn dropping_file_on_sidebar_chat_closes_new_conversation_and_open_chat_drop_stays_in_place() {
+        let mut state = TeamsApp::from_client_id(String::new());
+        state.demo_mode = true;
+        let first_chat = state.selected_chat.clone().expect("first demo chat");
+        let second_chat = state
+            .chats
+            .iter()
+            .find(|chat| chat.id != first_chat)
+            .expect("second demo chat")
+            .id
+            .clone();
+        let path_a = std::env::temp_dir().join(format!(
+            "teams-linux-dnd-newmsg-{}-{}.pdf",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        let path_b = std::env::temp_dir().join(format!(
+            "teams-linux-dnd-open-{}-{}.pdf",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        std::fs::write(&path_a, b"new-msg-drop").unwrap();
+        std::fs::write(&path_b, b"open-chat-drop").unwrap();
+
+        let window_id = iced::window::Id::unique();
+        state.new_conversation_open = true;
+        drop(update_inner(
+            &mut state,
+            AppMessage::FileDragTargetChat(second_chat.clone(), true),
+        ));
+        drop(update_inner(
+            &mut state,
+            AppMessage::ImageFileDropped(window_id, path_a.clone()),
+        ));
+        assert!(!state.new_conversation_open);
+        assert_eq!(state.selected_chat.as_deref(), Some(second_chat.as_str()));
+        assert_eq!(
+            state
+                .pending_document_stage
+                .as_ref()
+                .map(|stage| stage.draft_key.as_str()),
+            Some(format!("chat:{second_chat}").as_str())
+        );
+
+        // Dropping onto the currently open chat (no sidebar target) stages directly in that open chat.
+        state.pending_document_stage = None;
+        state.document_stage_queue.clear();
+        drop(update_inner(&mut state, AppMessage::FileDragState(window_id, true)));
+        drop(update_inner(
+            &mut state,
+            AppMessage::ImageFileDropped(window_id, path_b.clone()),
+        ));
+        assert_eq!(state.selected_chat.as_deref(), Some(second_chat.as_str()));
+        assert_eq!(
+            state
+                .pending_document_stage
+                .as_ref()
+                .map(|stage| stage.draft_key.as_str()),
+            Some(format!("chat:{second_chat}").as_str())
+        );
 
         std::fs::remove_file(path_a).unwrap();
         std::fs::remove_file(path_b).unwrap();

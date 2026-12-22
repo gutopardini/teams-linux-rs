@@ -36,7 +36,9 @@ pub struct ChatSummary {
     pub active_call: Option<ost::api::ActiveCallInfo>,
     /// True when the latest conversation response included `threadProperties`.
     pub has_thread_properties: bool,
-    /// Ordered pinned message IDs from `threadProperties.pinnedItems` (newest pinned first).
+    /// True when the latest conversation response explicitly carried `pinnedItems`.
+    pub has_pinned_items_property: bool,
+    /// Ordered pinned message IDs from `threadProperties.pinnedItems` or CSA PinBar (newest pinned first).
     pub pinned_message_ids: Vec<String>,
 }
 
@@ -48,16 +50,23 @@ pub struct PersonSearchResult {
     pub job_title: Option<String>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct MessageSearchResult {
     pub message_id: String,
     pub chat_id: String,
     pub team_id: Option<String>,
     pub channel_id: Option<String>,
     pub sender: String,
+    pub sender_id: Option<String>,
     pub timestamp: String,
     pub preview: String,
     pub subject: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ChatSearchFilters {
+    pub has_attachment: bool,
+    pub mentions_me: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -209,6 +218,7 @@ pub fn self_chat_summary(owner: &str, own_name: &str) -> ChatSummary {
         unread: Some(false),
         active_call: None,
         has_thread_properties: false,
+        has_pinned_items_property: false,
         pinned_message_ids: Vec::new(),
     }
 }
@@ -252,7 +262,7 @@ pub fn reconcile_chat_directory(
             if chat.unread.is_none() {
                 chat.unread = chats[index].unread;
             }
-            if !chat.has_thread_properties && chat.pinned_message_ids.is_empty() {
+            if !chat.has_pinned_items_property && chat.pinned_message_ids.is_empty() {
                 chat.pinned_message_ids = chats[index].pinned_message_ids.clone();
             }
             chats[index] = chat;
@@ -275,7 +285,7 @@ pub fn reconcile_chat_directory(
                     .find(|prior| prior.id == chat.id)
                     .and_then(|prior| prior.unread);
             }
-            if !chat.has_thread_properties && chat.pinned_message_ids.is_empty() {
+            if !chat.has_pinned_items_property && chat.pinned_message_ids.is_empty() {
                 if let Some(prior) = previous.iter().find(|prior| prior.id == chat.id) {
                     chat.pinned_message_ids = prior.pinned_message_ids.clone();
                 }
@@ -391,9 +401,7 @@ enum ThreadMutation {
 const PEOPLE_SEARCH_LIMIT: usize = 20;
 const PEOPLE_SEARCH_MAX_QUERY_CHARS: usize = 100;
 
-/// Build the Graph people-directory query observed in the original Teams
-/// people picker. Query values are OData-escaped and URL-encoded separately.
-fn people_search_path(query: &str, limit: usize) -> Result<String, String> {
+fn validate_people_query(query: &str) -> Result<&str, String> {
     let query = query.trim();
     let char_count = query.chars().count();
     if char_count < 2 || char_count > PEOPLE_SEARCH_MAX_QUERY_CHARS {
@@ -402,6 +410,13 @@ fn people_search_path(query: &str, limit: usize) -> Result<String, String> {
     if query.chars().any(char::is_control) {
         return Err("A pesquisa contém caracteres inválidos.".into());
     }
+    Ok(query)
+}
+
+/// Build the Graph people-directory query observed as the Entra ID directory
+/// fallback. Query values are OData-escaped and URL-encoded separately.
+fn people_search_path(query: &str, limit: usize) -> Result<String, String> {
+    let query = validate_people_query(query)?;
 
     let escaped = query.replace('\'', "''");
     let filter = format!(
@@ -420,6 +435,357 @@ fn people_search_path(query: &str, limit: usize) -> Result<String, String> {
     // graph_get_consistent joins this path onto the v1.0 root. Keeping the
     // version segment here produces /v1.0/v1.0/users and Graph returns 400.
     Ok(format!("/users?{}", url.query().unwrap_or_default()))
+}
+
+/// Build the Microsoft Graph People API query (`GET /v1.0/me/people`), which
+/// returns colleagues ranked by M365 communication and org-chart relevance.
+fn graph_me_people_path(query: &str, limit: usize) -> Result<String, String> {
+    let query = validate_people_query(query)?;
+    let sanitized: String = query.chars().filter(|c| *c != '"' && *c != '\\').collect();
+    let sanitized = sanitized.trim();
+    if sanitized.is_empty() {
+        return Err("A pesquisa contém caracteres inválidos.".into());
+    }
+    let mut url = url::Url::parse(&format!("{GRAPH_ROOT}/me/people"))
+        .map_err(|_| "Não foi possível preparar a pesquisa de pessoas.".to_owned())?;
+    url.query_pairs_mut()
+        .append_pair("$search", &format!("\"{sanitized}\""))
+        .append_pair("$top", &limit.clamp(1, PEOPLE_SEARCH_LIMIT).to_string())
+        .append_pair(
+            "$select",
+            "id,displayName,scoredEmailAddresses,userPrincipalName,jobTitle,personType",
+        );
+    Ok(format!("/me/people?{}", url.query().unwrap_or_default()))
+}
+
+/// Build the Teams Middle-Tier 3S suggestions payload recovered from the
+/// original Teams desktop (`services-suggestions`, `get3SEntityRequest`).
+fn mt_3s_suggestions_body(query: &str, limit: usize, cvid: &str, logical_id: &str) -> Value {
+    serde_json::json!({
+        "EntityRequests": [
+            {
+                "Query": {
+                    "QueryString": query,
+                    "DisplayQueryString": query,
+                },
+                "EntityType": "People",
+                "Size": limit.clamp(1, PEOPLE_SEARCH_LIMIT),
+                "Fields": [
+                    "Id",
+                    "MRI",
+                    "DisplayName",
+                    "EmailAddresses",
+                    "PeopleType",
+                    "PeopleSubtype",
+                    "UserPrincipalName",
+                    "GivenName",
+                    "Surname",
+                    "CompanyName",
+                    "JobTitle",
+                    "ImAddress",
+                    "ExternalDirectoryObjectId",
+                    "Department",
+                ],
+                "Filter": {
+                    "And": [
+                        {
+                            "Or": [
+                                { "Term": { "PeopleType": "Person" } },
+                                { "Term": { "PeopleType": "Other" } },
+                            ]
+                        },
+                        {
+                            "Or": [
+                                { "Term": { "PeopleSubtype": "OrganizationUser" } },
+                                { "Term": { "PeopleSubtype": "Guest" } },
+                            ]
+                        },
+                    ]
+                },
+                "Provenances": ["Mailbox", "Directory"],
+                "From": 0,
+            }
+        ],
+        "Scenario": {
+            "Name": "peoplepicker.newChat",
+        },
+        "Cvid": cvid,
+        "AppName": "Microsoft Teams",
+        "LogicalId": logical_id,
+    })
+}
+
+fn mt_search_v2_url(middle_tier_root: &str) -> Result<url::Url, String> {
+    let base = crate::calendar::native_base(middle_tier_root)?;
+    let mut url = base
+        .join("beta/users/searchV2")
+        .map_err(|_| "Não foi possível preparar a pesquisa de pessoas.".to_owned())?;
+    url.query_pairs_mut()
+        .append_pair("includeDLs", "false")
+        .append_pair("enableGuest", "true")
+        .append_pair("includeBots", "false")
+        .append_pair("skypeTeamsInfo", "true")
+        .append_pair("source", "allTrue");
+    Ok(url)
+}
+
+fn mt_suggestions_url(middle_tier_root: &str) -> Result<url::Url, String> {
+    let base = crate::calendar::native_base(middle_tier_root)?;
+    base.join("v1/suggestions")
+        .map_err(|_| "Não foi possível preparar a pesquisa de pessoas.".to_owned())
+}
+
+fn random_uuid_v4() -> String {
+    use rand::RngCore;
+    let mut bytes = [0u8; 16];
+    rand::rngs::OsRng.fill_bytes(&mut bytes);
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    format!(
+        "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        bytes[0], bytes[1], bytes[2], bytes[3],
+        bytes[4], bytes[5],
+        bytes[6], bytes[7],
+        bytes[8], bytes[9],
+        bytes[10], bytes[11], bytes[12], bytes[13], bytes[14], bytes[15]
+    )
+}
+
+/// Extract `Oid:{oid}@{tid}` from the in-memory AAD JWT payload for Substrate
+/// routing (`X-AnchorMailbox`). Never logs or exposes token bytes.
+fn anchor_mailbox_from_jwt(jwt: &str) -> Option<String> {
+    use base64::Engine as _;
+    let payload = jwt.split('.').nth(1)?;
+    let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(payload)
+        .ok()?;
+    let claims: Value = serde_json::from_slice(&bytes).ok()?;
+    let oid = claims.get("oid").and_then(Value::as_str).and_then(crate::avatars::person_id)?;
+    let tid = claims.get("tid").and_then(Value::as_str).and_then(crate::avatars::person_id)?;
+    Some(format!("Oid:{oid}@{tid}"))
+}
+
+fn people_search_http() -> Result<&'static reqwest::Client, String> {
+    static HTTP: OnceLock<Result<reqwest::Client, String>> = OnceLock::new();
+    HTTP.get_or_init(|| {
+        reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(Duration::from_secs(6))
+            .timeout(Duration::from_secs(12))
+            .pool_idle_timeout(Duration::from_secs(25))
+            .tcp_keepalive(Duration::from_secs(15))
+            .build()
+            .map_err(|_| "Não foi possível iniciar a conexão de pesquisa.".into())
+    })
+    .as_ref()
+    .map_err(Clone::clone)
+}
+
+fn non_empty_trimmed(value: Option<&str>) -> Option<String> {
+    value
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned)
+}
+
+/// Parse Teams Middle-Tier / Substrate 3S `v1/suggestions` people results,
+/// preserving the server's M365 affinity ranking order.
+fn parse_3s_suggestions_response(value: &Value) -> Vec<PersonSearchResult> {
+    let Some(groups) = value.get("Groups").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let mut seen = std::collections::HashSet::new();
+    let mut results = Vec::new();
+    for group in groups {
+        if let Some(kind) = group.get("Type").and_then(Value::as_str) {
+            if !kind.eq_ignore_ascii_case("People") {
+                continue;
+            }
+        }
+        let Some(suggestions) = group.get("Suggestions").and_then(Value::as_array) else {
+            continue;
+        };
+        for item in suggestions {
+            let id = item
+                .get("ExternalDirectoryObjectId")
+                .and_then(Value::as_str)
+                .and_then(crate::avatars::person_id)
+                .or_else(|| {
+                    item.get("MRI")
+                        .and_then(Value::as_str)
+                        .and_then(crate::avatars::person_id)
+                })
+                .or_else(|| {
+                    item.get("Id")
+                        .and_then(Value::as_str)
+                        .and_then(crate::avatars::person_id)
+                })
+                .or_else(|| {
+                    item.get("ImAddress")
+                        .and_then(Value::as_str)
+                        .and_then(crate::avatars::person_id)
+                });
+            let Some(id) = id else {
+                continue;
+            };
+            if !seen.insert(id.clone()) {
+                continue;
+            }
+            let email = item
+                .get("EmailAddresses")
+                .and_then(Value::as_array)
+                .and_then(|list| {
+                    list.iter()
+                        .filter_map(Value::as_str)
+                        .map(str::trim)
+                        .find(|addr| !addr.is_empty())
+                        .map(str::to_owned)
+                })
+                .or_else(|| non_empty_trimmed(item.get("UserPrincipalName").and_then(Value::as_str)))
+                .unwrap_or_default();
+            let display_name = non_empty_trimmed(item.get("DisplayName").and_then(Value::as_str))
+                .or_else(|| non_empty_trimmed(item.get("Text").and_then(Value::as_str)))
+                .or_else(|| (!email.is_empty()).then(|| email.clone()));
+            let Some(display_name) = display_name else {
+                continue;
+            };
+            results.push(PersonSearchResult {
+                id,
+                display_name,
+                email,
+                job_title: non_empty_trimmed(item.get("JobTitle").and_then(Value::as_str)),
+            });
+        }
+    }
+    results
+}
+
+/// Parse Teams Middle-Tier `beta/users/searchV2` response, preserving the
+/// server's Substrate/MT ranking order and skipping bot entries.
+fn parse_search_v2_response(value: &Value) -> Vec<PersonSearchResult> {
+    let entries = value
+        .get("value")
+        .and_then(Value::as_array)
+        .or_else(|| value.as_array());
+    let Some(entries) = entries else {
+        return Vec::new();
+    };
+    let mut seen = std::collections::HashSet::new();
+    let mut results = Vec::new();
+    for item in entries {
+        if item
+            .pointer("/skypeTeamsInfo/isBot")
+            .and_then(Value::as_bool)
+            == Some(true)
+        {
+            continue;
+        }
+        if item
+            .get("mri")
+            .and_then(Value::as_str)
+            .is_some_and(|mri| mri.starts_with("28:"))
+        {
+            continue;
+        }
+        let id = item
+            .get("objectId")
+            .and_then(Value::as_str)
+            .and_then(crate::avatars::person_id)
+            .or_else(|| {
+                item.get("mri")
+                    .and_then(Value::as_str)
+                    .and_then(crate::avatars::person_id)
+            })
+            .or_else(|| {
+                item.get("id")
+                    .and_then(Value::as_str)
+                    .and_then(crate::avatars::person_id)
+            });
+        let Some(id) = id else {
+            continue;
+        };
+        if !seen.insert(id.clone()) {
+            continue;
+        }
+        let email = non_empty_trimmed(item.get("email").and_then(Value::as_str))
+            .or_else(|| non_empty_trimmed(item.get("mail").and_then(Value::as_str)))
+            .or_else(|| non_empty_trimmed(item.get("userPrincipalName").and_then(Value::as_str)))
+            .unwrap_or_default();
+        let display_name = non_empty_trimmed(item.get("displayName").and_then(Value::as_str))
+            .or_else(|| (!email.is_empty()).then(|| email.clone()));
+        let Some(display_name) = display_name else {
+            continue;
+        };
+        results.push(PersonSearchResult {
+            id,
+            display_name,
+            email,
+            job_title: non_empty_trimmed(item.get("jobTitle").and_then(Value::as_str)),
+        });
+    }
+    results
+}
+
+/// Parse Microsoft Graph `/v1.0/me/people` response, preserving M365 relevance
+/// ordering and picking the highest-scored email address for each colleague.
+fn parse_graph_me_people_response(value: &Value) -> Vec<PersonSearchResult> {
+    let Some(entries) = value.get("value").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let mut seen = std::collections::HashSet::new();
+    let mut results = Vec::new();
+    for item in entries {
+        if let Some(class) = item.pointer("/personType/class").and_then(Value::as_str) {
+            if !class.eq_ignore_ascii_case("Person") {
+                continue;
+            }
+        }
+        let Some(id) = item
+            .get("id")
+            .and_then(Value::as_str)
+            .and_then(crate::avatars::person_id)
+        else {
+            continue;
+        };
+        if !seen.insert(id.clone()) {
+            continue;
+        }
+        let email = item
+            .get("scoredEmailAddresses")
+            .and_then(Value::as_array)
+            .and_then(|addrs| {
+                addrs
+                    .iter()
+                    .filter_map(|entry| {
+                        let addr = non_empty_trimmed(entry.get("address").and_then(Value::as_str))?;
+                        let score = entry
+                            .get("relevanceScore")
+                            .and_then(Value::as_f64)
+                            .unwrap_or(0.0);
+                        Some((score, addr))
+                    })
+                    .max_by(|a, b| a.0.total_cmp(&b.0))
+                    .map(|(_, addr)| addr)
+            })
+            .or_else(|| non_empty_trimmed(item.get("userPrincipalName").and_then(Value::as_str)))
+            .unwrap_or_default();
+        let display_name = non_empty_trimmed(item.get("displayName").and_then(Value::as_str))
+            .or_else(|| (!email.is_empty()).then(|| email.clone()));
+        let Some(display_name) = display_name else {
+            continue;
+        };
+        results.push(PersonSearchResult {
+            id,
+            display_name,
+            email,
+            job_title: non_empty_trimmed(item.get("jobTitle").and_then(Value::as_str)),
+        });
+    }
+    results
+}
+
+fn status_disables_tier(status: u16) -> bool {
+    matches!(status, 401 | 403 | 404 | 405 | 501)
 }
 
 fn people_directory_error(error: impl std::fmt::Display) -> String {
@@ -481,22 +847,180 @@ where
     parse_people_search_response(&value)
 }
 
+async fn try_mt_3s_suggestions(
+    creds: &crate::auth::CalendarCredentials,
+    query: &str,
+    limit: usize,
+) -> Result<Vec<PersonSearchResult>, u16> {
+    let url = mt_suggestions_url(&creds.root).map_err(|_| 0u16)?;
+    let http = people_search_http().map_err(|_| 0u16)?;
+    let cvid = random_uuid_v4();
+    let logical_id = random_uuid_v4();
+    let req_id = random_uuid_v4();
+    let body = mt_3s_suggestions_body(query, limit, &cvid, &logical_id);
+    let mut req = http
+        .post(url)
+        .bearer_auth(&creds.aad)
+        .header("X-Skypetoken", &creds.skype)
+        .header("x-ms-client-type", "desktop")
+        .header("x-ms-client-version", env!("CARGO_PKG_VERSION"))
+        .header("Accept", "application/json")
+        .header("Content-Type", "application/json;charset=UTF-8")
+        .header(
+            "X-Client-Flights",
+            "EnableSelfSuggestion,TeamsHiddenPeopleDirectorySearch",
+        )
+        .header("Client-Request-Id", &req_id)
+        .header("x-ms-request-id", &req_id)
+        .json(&body);
+    if let Some(anchor) = anchor_mailbox_from_jwt(&creds.aad) {
+        req = req.header("X-AnchorMailbox", anchor);
+    }
+    let resp = req.send().await.map_err(|_| 0u16)?;
+    let status = resp.status().as_u16();
+    if !resp.status().is_success() {
+        return Err(status);
+    }
+    let json = resp.json::<Value>().await.map_err(|_| 0u16)?;
+    Ok(parse_3s_suggestions_response(&json))
+}
+
+async fn try_mt_search_v2(
+    creds: &crate::auth::CalendarCredentials,
+    query: &str,
+) -> Result<Vec<PersonSearchResult>, u16> {
+    let url = mt_search_v2_url(&creds.root).map_err(|_| 0u16)?;
+    let http = people_search_http().map_err(|_| 0u16)?;
+    let resp = http
+        .post(url)
+        .bearer_auth(&creds.aad)
+        .header("X-Skypetoken", &creds.skype)
+        .header("x-ms-client-type", "desktop")
+        .header("x-ms-client-version", env!("CARGO_PKG_VERSION"))
+        .header("Accept", "application/json")
+        .header("Content-Type", "application/json;charset=UTF-8")
+        .body(query.to_owned())
+        .send()
+        .await
+        .map_err(|_| 0u16)?;
+    let status = resp.status().as_u16();
+    if !resp.status().is_success() {
+        return Err(status);
+    }
+    let json = resp.json::<Value>().await.map_err(|_| 0u16)?;
+    Ok(parse_search_v2_response(&json))
+}
+
+/// Multi-tier people search mirroring the original Teams client:
+/// 1. Teams Middle-Tier 3S suggestions (`POST {mt}/v1/suggestions`, Substrate affinity)
+/// 2. Teams Middle-Tier `beta/users/searchV2` (Substrate-backed server search)
+/// 3. Microsoft Graph `GET /v1.0/me/people` (M365 relevance-ranked)
+/// 4. Microsoft Graph `GET /v1.0/users` (Entra ID directory fallback)
+async fn search_people_ranked(
+    session: &TeamsSession,
+    query: &str,
+    limit: usize,
+) -> Result<(Vec<PersonSearchResult>, bool), String> {
+    use std::sync::atomic::Ordering;
+    let query = validate_people_query(query)?;
+    let hints = session.people_search_hints();
+
+    if let Ok(creds) = session.calendar_credentials() {
+        if !hints.mt_suggestions_unsupported.load(Ordering::Relaxed) {
+            match try_mt_3s_suggestions(&creds, query, limit).await {
+                Ok(people) if !people.is_empty() => {
+                    crate::live_trace::record("people_search_tier", 1, 200, people.len());
+                    return Ok((people, true));
+                }
+                Ok(_) => {
+                    crate::live_trace::record("people_search_tier", 1, 200, 0);
+                }
+                Err(status) => {
+                    crate::live_trace::record("people_search_tier", 1, usize::from(status), 0);
+                    if status_disables_tier(status) {
+                        hints.mt_suggestions_unsupported.store(true, Ordering::Relaxed);
+                    }
+                }
+            }
+        }
+
+        if !hints.mt_search_v2_unsupported.load(Ordering::Relaxed) {
+            match try_mt_search_v2(&creds, query).await {
+                Ok(people) if !people.is_empty() => {
+                    crate::live_trace::record("people_search_tier", 2, 200, people.len());
+                    return Ok((people, true));
+                }
+                Ok(_) => {
+                    crate::live_trace::record("people_search_tier", 2, 200, 0);
+                }
+                Err(status) => {
+                    crate::live_trace::record("people_search_tier", 2, usize::from(status), 0);
+                    if status_disables_tier(status) {
+                        hints.mt_search_v2_unsupported.store(true, Ordering::Relaxed);
+                    }
+                }
+            }
+        }
+    }
+
+    let client = session.native_client()?;
+    if !hints.graph_me_people_unsupported.load(Ordering::Relaxed) {
+        if let Ok(path) = graph_me_people_path(query, limit) {
+            match client.graph_get(&path).await {
+                Ok(resp) => {
+                    if let Ok(json) = resp.json::<Value>().await {
+                        let people = parse_graph_me_people_response(&json);
+                        crate::live_trace::record("people_search_tier", 3, 200, people.len());
+                        if !people.is_empty() {
+                            return Ok((people, true));
+                        }
+                    }
+                }
+                Err(err) => {
+                    let text = err.to_string();
+                    let status = if text.contains("HTTP 401") {
+                        401
+                    } else if text.contains("HTTP 403") {
+                        403
+                    } else if text.contains("HTTP 404") {
+                        404
+                    } else {
+                        0
+                    };
+                    crate::live_trace::record("people_search_tier", 3, status, 0);
+                    if status_disables_tier(status as u16) {
+                        hints.graph_me_people_unsupported.store(true, Ordering::Relaxed);
+                    }
+                }
+            }
+        }
+    }
+
+    let people = search_people_with(query, limit, |path| async move {
+        let response = client
+            .graph_get_consistent(&path)
+            .await
+            .map_err(people_directory_error)?;
+        response.json::<Value>().await.map_err(people_directory_error)
+    })
+    .await?;
+    crate::live_trace::record("people_search_tier", 4, 200, people.len());
+    Ok((people, false))
+}
+
 pub fn search_people(
     session: TeamsSession,
     query: &str,
 ) -> Result<(TeamsSession, Vec<PersonSearchResult>), String> {
-    let client = session.native_client()?;
-    let people = runtime()?.block_on(search_people_with(
+    let (people, ranked) = runtime()?.block_on(search_people_ranked(
+        &session,
         query,
         PEOPLE_SEARCH_LIMIT,
-        |path| async move {
-            let response = client
-                .graph_get_consistent(&path)
-                .await
-                .map_err(people_directory_error)?;
-            response.json::<Value>().await.map_err(people_directory_error)
-        },
     ))?;
+    session
+        .people_search_hints()
+        .last_ranked
+        .store(ranked, std::sync::atomic::Ordering::Relaxed);
     Ok((session, people))
 }
 
@@ -505,18 +1029,15 @@ pub async fn search_people_cancellable(
     query: &str,
     cancellation: tokio::sync::oneshot::Receiver<()>,
 ) -> Result<(TeamsSession, Vec<PersonSearchResult>), String> {
-    let client = session.native_client()?;
-    let people = with_search_cancellation(
+    let (people, ranked) = with_search_cancellation(
         cancellation,
-        search_people_with(query, PEOPLE_SEARCH_LIMIT, |path| async move {
-            let response = client
-                .graph_get_consistent(&path)
-                .await
-                .map_err(people_directory_error)?;
-            response.json::<Value>().await.map_err(people_directory_error)
-        }),
+        search_people_ranked(&session, query, PEOPLE_SEARCH_LIMIT),
     )
     .await?;
+    session
+        .people_search_hints()
+        .last_ranked
+        .store(ranked, std::sync::atomic::Ordering::Relaxed);
     Ok((session, people))
 }
 
@@ -541,6 +1062,559 @@ pub async fn search_messages_cancellable(
     })
     .await?;
     Ok((session, map_message_search_page(from, page)))
+}
+
+const SUBSTRATE_SEARCH_ENDPOINTS: &[&str] = &[
+    "https://substrate.office.com/search/api/v2/query",
+    "https://teams.microsoft.com/search/api/v2/query",
+];
+const OSEARCH_ENDPOINT: &str = "https://us-prod.asyncgw.teams.microsoft.com/msgsearch/v1/query";
+const CHAT_SEARCH_GRAPH_MAX_PAGES: usize = 3;
+
+pub(crate) fn substrate_chat_messages_body(
+    chat_id: &str,
+    query: &str,
+    from: usize,
+    size: usize,
+    filters: ChatSearchFilters,
+    owner_oid: Option<&str>,
+) -> Value {
+    let size = size.clamp(1, 25);
+    let mut kql = format!("{} AND clientthreadid:{}", query.trim(), chat_id.trim());
+    if filters.has_attachment {
+        kql.push_str(" AND hasattachment:true");
+    }
+    if filters.mentions_me
+        && let Some(oid) = owner_oid.filter(|id| !id.trim().is_empty())
+    {
+        kql.push_str(&format!(" AND mentions:{oid}"));
+    }
+    kql.push_str(" AND NOT (isClientSoftDeleted:TRUE)");
+    let correlation_id = format!(
+        "{:08x}-{:04x}-4{:03x}-{:04x}-{:012x}",
+        rand::random::<u32>(),
+        rand::random::<u16>(),
+        rand::random::<u16>() & 0x0fff,
+        (rand::random::<u16>() & 0x3fff) | 0x8000,
+        rand::random::<u64>() & 0x0000_ffff_ffff_ffff,
+    );
+    serde_json::json!({
+        "entityRequests": [
+            {
+                "entityType": "Message",
+                "contentSources": ["Teams"],
+                "propertySet": "Optimized",
+                "fields": [
+                    "Extension_SkypeSpaces_ConversationPost_Extension_FromSkypeInternalId_String",
+                    "Extension_SkypeSpaces_ConversationPost_Extension_ThreadType_String",
+                    "Extension_SkypeSpaces_ConversationPost_Extension_SkypeGroupId_String",
+                    "Extension_SkypeSpaces_ConversationPost_Extension_SenderTenantId_String"
+                ],
+                "query": {
+                    "queryString": kql,
+                    "displayQueryString": query.trim(),
+                },
+                "from": from,
+                "size": size,
+                "sort": [{ "Field": "Time", "SortDirection": "Desc" }]
+            }
+        ],
+        "QueryAlterationOptions": {
+            "EnableAlteration": true,
+            "EnableSuggestion": true,
+            "SupportedRecourseDisplayTypes": ["Suggestion"]
+        },
+        "cvid": correlation_id,
+        "logicalId": correlation_id,
+        "scenario": {
+            "Name": "powerbar",
+            "Dimensions": [
+                { "DimensionName": "QueryType", "DimensionValue": "Contextual" }
+            ]
+        }
+    })
+}
+
+fn clean_substrate_summary(raw: &str) -> String {
+    let cleaned = raw
+        .replace('\u{e000}', "")
+        .replace('\u{e001}', "")
+        .replace("<c0>", "")
+        .replace("</c0>", "")
+        .replace("<ddd/>", "…")
+        .replace("<ddd />", "…");
+    plain_search_preview(&cleaned)
+}
+
+fn extract_message_id_from_conversation(value: &str) -> Option<String> {
+    let (_, tail) = value.split_once(";messageid=")?;
+    let id = tail.split([';', ' ', '?']).next()?.trim();
+    (!id.is_empty()).then(|| id.to_owned())
+}
+
+pub(crate) fn parse_substrate_chat_messages(
+    value: &Value,
+    chat_id: &str,
+    from: usize,
+) -> MessageSearchPage {
+    let Some(entity_sets) = value.get("EntitySets").and_then(Value::as_array) else {
+        return MessageSearchPage::default();
+    };
+    let mut hits = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut total: Option<i64> = None;
+    let mut more = false;
+    for entity_set in entity_sets {
+        let Some(result_sets) = entity_set.get("ResultSets").and_then(Value::as_array) else {
+            continue;
+        };
+        for result_set in result_sets {
+            if total.is_none() {
+                total = result_set.get("Total").and_then(Value::as_i64);
+            }
+            if result_set
+                .get("MoreResultsAvailable")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+            {
+                more = true;
+            }
+            let Some(results) = result_set.get("Results").and_then(Value::as_array) else {
+                continue;
+            };
+            for item in results {
+                let Some(source) = item.get("Source") else {
+                    continue;
+                };
+                let thread_id = source
+                    .get("ClientThreadId")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|v| !v.is_empty());
+                if let Some(thread_id) = thread_id
+                    && thread_id != chat_id
+                {
+                    continue;
+                }
+                let message_id = source
+                    .get("ClientConversationId")
+                    .and_then(Value::as_str)
+                    .and_then(extract_message_id_from_conversation)
+                    .or_else(|| {
+                        source
+                            .get("ServerMessageId")
+                            .or_else(|| source.get("ClientMessageId"))
+                            .or_else(|| item.get("Id"))
+                            .or_else(|| item.get("ReferenceId"))
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|v| !v.is_empty())
+                            .map(str::to_owned)
+                    });
+                let Some(message_id) = message_id else {
+                    continue;
+                };
+                if !seen.insert(message_id.clone()) {
+                    continue;
+                }
+                let sender = source
+                    .pointer("/Sender/EmailAddress/Name")
+                    .or_else(|| source.pointer("/From/EmailAddress/Name"))
+                    .or_else(|| source.pointer("/Sender/EmailAddress/Address"))
+                    .or_else(|| source.pointer("/From/EmailAddress/Address"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .unwrap_or_default()
+                    .to_owned();
+                let sender_id = source
+                    .pointer("/Extensions/SkypeSpaces_ConversationPost_Extension_FromSkypeInternalId")
+                    .or_else(|| {
+                        source.pointer(
+                            "/Extensions/SkypeSpaces_ConversationPost_Extension_FromSkypeInternalId_String",
+                        )
+                    })
+                    .or_else(|| {
+                        source.get("Extension_SkypeSpaces_ConversationPost_Extension_FromSkypeInternalId_String")
+                    })
+                    .and_then(Value::as_str)
+                    .and_then(crate::avatars::person_id);
+                let timestamp = source
+                    .get("DateTimeSent")
+                    .or_else(|| source.get("LastDeliveryTime"))
+                    .or_else(|| source.get("DateTimeReceived"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .unwrap_or_default()
+                    .to_owned();
+                let preview = item
+                    .get("HitHighlightedSummary")
+                    .or_else(|| source.get("HitHighlightedSummary"))
+                    .or_else(|| source.get("Preview"))
+                    .and_then(Value::as_str)
+                    .map(clean_substrate_summary)
+                    .unwrap_or_default();
+                let subject = source
+                    .get("Subject")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|v| !v.is_empty())
+                    .map(str::to_owned);
+                hits.push(MessageSearchResult {
+                    message_id,
+                    chat_id: chat_id.to_owned(),
+                    team_id: None,
+                    channel_id: None,
+                    sender,
+                    sender_id,
+                    timestamp,
+                    preview,
+                    subject,
+                });
+            }
+        }
+    }
+    let next_from = (more && !hits.is_empty()).then_some(from + hits.len());
+    MessageSearchPage {
+        hits,
+        total,
+        next_from,
+    }
+}
+
+async fn try_substrate_chat_messages(
+    session: &TeamsSession,
+    chat_id: &str,
+    query: &str,
+    from: usize,
+    size: usize,
+    filters: ChatSearchFilters,
+) -> Option<MessageSearchPage> {
+    if session
+        .people_search_hints()
+        .substrate_search_unsupported
+        .load(std::sync::atomic::Ordering::Relaxed)
+    {
+        return None;
+    }
+    let creds = session.substrate_credentials().ok()?;
+    let anchor = anchor_mailbox_from_jwt(&creds.aad);
+    let owner_oid = anchor
+        .as_deref()
+        .and_then(|value| value.strip_prefix("Oid:").or_else(|| value.strip_prefix("OID:")))
+        .and_then(|value| value.split('@').next());
+    let body = substrate_chat_messages_body(chat_id, query, from, size, filters, owner_oid);
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(12))
+        .build()
+        .ok()?;
+    let request_id = format!(
+        "{:08x}-{:04x}-4{:03x}-{:04x}-{:012x}",
+        rand::random::<u32>(),
+        rand::random::<u16>(),
+        rand::random::<u16>() & 0x0fff,
+        (rand::random::<u16>() & 0x3fff) | 0x8000,
+        rand::random::<u64>() & 0x0000_ffff_ffff_ffff,
+    );
+    for endpoint in SUBSTRATE_SEARCH_ENDPOINTS {
+        let mut req = client
+            .post(*endpoint)
+            .bearer_auth(&creds.token)
+            .header("Content-Type", "application/json")
+            .header("Accept", "application/json")
+            .header("X-Client-Flights", "SearchV2Flight,SubstrateSearchFanoutFlight")
+            .header("client-request-id", &request_id)
+            .header("x-ms-request-id", &request_id)
+            .header("x-ms-client-type", "desktop")
+            .json(&body);
+        if let Some(anchor) = &anchor {
+            req = req
+                .header("X-AnchorMailbox", anchor)
+                .header("X-RoutingParameter-SessionKey", anchor);
+        }
+        let Ok(response) = req.send().await else {
+            continue;
+        };
+        let status = response.status().as_u16();
+        if response.status().is_success() {
+            if let Ok(value) = response.json::<Value>().await {
+                return Some(parse_substrate_chat_messages(&value, chat_id, from));
+            }
+            return None;
+        }
+        if matches!(status, 401 | 403) {
+            session
+                .people_search_hints()
+                .substrate_search_unsupported
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+            return None;
+        }
+    }
+    None
+}
+
+pub(crate) fn osearch_chat_messages_body(
+    chat_id: &str,
+    query: &str,
+    from: usize,
+    size: usize,
+) -> Value {
+    let size = size.clamp(1, 25);
+    serde_json::json!({
+        "OPTION": {
+            "RESULTBASE": from,
+            "RESULTCOUNT": size + 1,
+            "ANCHORDATETIME": chrono::Utc::now().to_rfc3339(),
+        },
+        "QUERYSTRING": {
+            "and": [
+                { "All": query },
+                { "ThreadId": chat_id }
+            ]
+        }
+    })
+}
+
+fn plain_search_preview(raw: &str) -> String {
+    let text = if raw.contains('<') && raw.contains('>') {
+        crate::message_body::Document::from_html(raw)
+            .map(|doc| doc.clipboard_payload().text)
+            .unwrap_or_else(|| raw.to_owned())
+    } else {
+        raw.to_owned()
+    };
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+pub(crate) fn parse_osearch_messages(
+    value: &Value,
+    chat_id: &str,
+    from: usize,
+    size: usize,
+) -> MessageSearchPage {
+    let items = value
+        .as_array()
+        .or_else(|| value.get("results").and_then(Value::as_array))
+        .or_else(|| value.get("Results").and_then(Value::as_array));
+    let Some(items) = items else {
+        return MessageSearchPage::default();
+    };
+    let size = size.clamp(1, 25);
+    let mut hits = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut matched_total = 0usize;
+    for item in items {
+        let message_id = item
+            .get("ServerMessageId")
+            .or_else(|| item.get("serverMessageId"))
+            .or_else(|| item.get("MessageId"))
+            .or_else(|| item.get("id"))
+            .or_else(|| item.get("ClientMessageId"))
+            .and_then(|v| {
+                v.as_str()
+                    .map(str::to_owned)
+                    .or_else(|| v.as_u64().map(|n| n.to_string()))
+            })
+            .map(|v| v.trim().to_owned())
+            .filter(|v| !v.is_empty());
+        let Some(message_id) = message_id else {
+            continue;
+        };
+        let thread_id = item
+            .get("ConversationId")
+            .or_else(|| item.get("ThreadId"))
+            .or_else(|| item.get("ClientThreadId"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .unwrap_or(chat_id);
+        if thread_id != chat_id {
+            continue;
+        }
+        if !seen.insert(message_id.clone()) {
+            continue;
+        }
+        matched_total += 1;
+        if hits.len() >= size {
+            continue;
+        }
+        let sender = item
+            .get("SenderDisplayName")
+            .or_else(|| item.get("FromDisplayName"))
+            .or_else(|| item.get("SenderName"))
+            .or_else(|| item.get("From"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or_default()
+            .to_owned();
+        let timestamp = item
+            .get("OriginalArrivalTime")
+            .or_else(|| item.get("CreationTime"))
+            .or_else(|| item.get("DateTimeSent"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or_default()
+            .to_owned();
+        let preview = item
+            .get("Content")
+            .or_else(|| item.get("Preview"))
+            .or_else(|| item.get("HitHighlightSummary"))
+            .and_then(Value::as_str)
+            .map(plain_search_preview)
+            .unwrap_or_default();
+        let subject = item
+            .get("Subject")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .map(str::to_owned);
+        hits.push(MessageSearchResult {
+            message_id,
+            chat_id: chat_id.to_owned(),
+            team_id: None,
+            channel_id: None,
+            sender,
+            sender_id: item
+                .get("From")
+                .and_then(Value::as_str)
+                .and_then(crate::avatars::person_id),
+            timestamp,
+            preview,
+            subject,
+        });
+    }
+    let next_from = (matched_total > size || items.len() > size).then_some(from + hits.len());
+    MessageSearchPage {
+        hits,
+        total: None,
+        next_from,
+    }
+}
+
+async fn try_osearch_chat_messages(
+    session: &TeamsSession,
+    chat_id: &str,
+    query: &str,
+    from: usize,
+    size: usize,
+) -> Option<MessageSearchPage> {
+    if session
+        .people_search_hints()
+        .osearch_unsupported
+        .load(std::sync::atomic::Ordering::Relaxed)
+    {
+        return None;
+    }
+    let creds = session.calendar_credentials().ok()?;
+    let body = osearch_chat_messages_body(chat_id, query, from, size);
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(12))
+        .build()
+        .ok()?;
+    let response = client
+        .post(OSEARCH_ENDPOINT)
+        .header("Authentication", format!("skypetoken={}", creds.skype))
+        .header("X-Skypetoken", &creds.skype)
+        .header("Content-Type", "application/json")
+        .header("Accept", "application/json")
+        .header("x-ms-client-type", "desktop")
+        .json(&body)
+        .send()
+        .await
+        .ok()?;
+    let status = response.status().as_u16();
+    if matches!(status, 401 | 403 | 404 | 405) {
+        session
+            .people_search_hints()
+            .osearch_unsupported
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        return None;
+    }
+    if !response.status().is_success() {
+        return None;
+    }
+    let value = response.json::<Value>().await.ok()?;
+    Some(parse_osearch_messages(&value, chat_id, from, size))
+}
+
+/// Search messages inside a single chat using official Teams Substrate 3S
+/// (`clientthreadid:{chat_id}`), falling back to Teams OSearch and finally
+/// Microsoft Graph `/v1.0/search/query` filtered to `chat_id`.
+pub async fn search_chat_messages_cancellable(
+    session: TeamsSession,
+    chat_id: &str,
+    query: &str,
+    from: usize,
+    size: usize,
+    filters: ChatSearchFilters,
+    cancellation: tokio::sync::oneshot::Receiver<()>,
+) -> Result<(TeamsSession, MessageSearchPage), String> {
+    let query = query.trim();
+    if query.is_empty() {
+        return Ok((session, MessageSearchPage::default()));
+    }
+    if query.chars().take(257).count() > 256 {
+        return Err("A busca deve ter no máximo 256 caracteres.".into());
+    }
+    let target_size = size.clamp(1, ost::api::SEARCH_MAX_SIZE);
+    let page = with_search_cancellation(cancellation, async {
+        if let Some(page) =
+            try_substrate_chat_messages(&session, chat_id, query, from, target_size, filters).await
+        {
+            return Ok(page);
+        }
+        if !filters.has_attachment
+            && !filters.mentions_me
+            && let Some(page) =
+                try_osearch_chat_messages(&session, chat_id, query, from, target_size).await
+        {
+            return Ok(page);
+        }
+        let client = session.native_client()?;
+        let mut graph_query = query.to_owned();
+        if filters.has_attachment {
+            graph_query.push_str(" hasAttachment:true");
+        }
+        if filters.mentions_me {
+            graph_query.push_str(" isMentioned:true");
+        }
+        let mut collected = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        let mut cursor = from;
+        let mut next_cursor = None;
+        for _ in 0..CHAT_SEARCH_GRAPH_MAX_PAGES {
+            let page = ost::api::search_messages_data(
+                &client,
+                &graph_query,
+                cursor,
+                ost::api::SEARCH_MAX_SIZE,
+            )
+            .await
+            .map_err(native_error)?;
+            let mapped = map_message_search_page(cursor, page);
+            for hit in mapped.hits {
+                if (hit.chat_id == chat_id || hit.channel_id.as_deref() == Some(chat_id))
+                    && seen.insert(hit.message_id.clone())
+                {
+                    collected.push(hit);
+                }
+            }
+            next_cursor = mapped.next_from;
+            if collected.len() >= target_size {
+                break;
+            }
+            let Some(next) = next_cursor else {
+                break;
+            };
+            cursor = next;
+        }
+        Ok(MessageSearchPage {
+            hits: collected,
+            total: None,
+            next_from: next_cursor,
+        })
+    })
+    .await?;
+    Ok((session, page))
 }
 
 async fn with_search_cancellation<T, F>(
@@ -569,6 +1643,7 @@ fn map_message_search_page(from: usize, page: ost::api::SearchPage) -> MessageSe
                 team_id: hit.team_id,
                 channel_id: hit.channel_id,
                 sender: hit.sender,
+                sender_id: None,
                 timestamp: hit.timestamp,
                 preview: hit.preview,
                 subject: hit.subject,
@@ -709,6 +1784,7 @@ where
         unread: None,
         active_call: None,
         has_thread_properties: false,
+        has_pinned_items_property: false,
         pinned_message_ids: Vec::new(),
     })
 }
@@ -1015,6 +2091,7 @@ where
         unread: None,
         active_call: None,
         has_thread_properties: false,
+        has_pinned_items_property: false,
         pinned_message_ids: Vec::new(),
     })
 }
@@ -1911,6 +2988,7 @@ fn chat_summary(chat: ost::api::ChatInfo, owner: &str, own_name: &str) -> ChatSu
         unread: chat.unread,
         active_call: if self_chat { None } else { chat.active_call },
         has_thread_properties: chat.has_thread_properties,
+        has_pinned_items_property: chat.has_pinned_items_property,
         pinned_message_ids: chat.pinned_items,
         id: chat.id,
         title: if self_chat {
@@ -2420,6 +3498,233 @@ pub fn send_composed_message_with_id(
     ))
 }
 
+pub fn send_gif_message_with_id(
+    session: TeamsSession,
+    chat_id: &str,
+    gif: &crate::giphy::GifItem,
+    caption: &str,
+    client_id: &str,
+    importance: ost::api::MessageImportance,
+) -> Result<(TeamsSession, GraphMessage), String> {
+    if !crate::images::valid_media_url(&gif.compose_url) {
+        return Err("Endereço de GIF inválido.".into());
+    }
+    let client = session.native_client()?;
+    let html = crate::giphy::giphy_message_html(gif, caption);
+    let payload = ost::api::send_message_html_body(&html);
+    let receipt_id = runtime()?.block_on(post_chat_payload(
+        &client, chat_id, payload, client_id, importance,
+    ))?;
+    let parsed = crate::message_body::Document::from_html(&html);
+    let images = parsed
+        .as_ref()
+        .map(crate::message_body::Document::inline_images)
+        .unwrap_or_default();
+    let now = chrono::Local::now();
+    Ok((
+        session,
+        GraphMessage {
+            importance,
+            id: receipt_id.unwrap_or_else(|| format!("local:{client_id}")),
+            client_message_id: Some(client_id.to_owned()),
+            timestamp: now.with_timezone(&chrono::Utc).to_rfc3339(),
+            date: now.format("%d/%m/%Y").to_string(),
+            author: "Você".into(),
+            time: now.format("%H:%M").to_string(),
+            body: caption.trim().to_owned(),
+            images,
+            rich: parsed.map(std::sync::Arc::new),
+            is_mine: true,
+            ..Default::default()
+        },
+    ))
+}
+
+const MAX_VIDEO_CACHE_BYTES: usize = 250 * 1024 * 1024;
+const MAX_VIDEO_THUMBNAIL_BYTES: usize = 8 * 1024 * 1024;
+
+fn video_cache_dir() -> std::path::PathBuf {
+    let base = std::env::var_os("XDG_CACHE_HOME")
+        .filter(|value| !value.is_empty())
+        .map(std::path::PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .filter(|value| !value.is_empty())
+                .map(|home| std::path::PathBuf::from(home).join(".cache"))
+        })
+        .unwrap_or_else(std::env::temp_dir);
+    base.join("teams-linux-rs").join("videos")
+}
+
+fn video_cache_path(key: &str, name: &str) -> std::path::PathBuf {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(key.as_bytes());
+    let mut hex = String::with_capacity(32);
+    for byte in digest.iter().take(16) {
+        hex.push_str(&format!("{byte:02x}"));
+    }
+    let ext = name
+        .rsplit_once('.')
+        .map(|(_, ext)| ext.to_ascii_lowercase())
+        .filter(|ext| {
+            !ext.is_empty()
+                && ext.len() <= 6
+                && ext.bytes().all(|b| b.is_ascii_alphanumeric())
+        })
+        .unwrap_or_else(|| "mp4".into());
+    video_cache_dir().join(format!("{hex}.{ext}"))
+}
+
+fn encode_graph_share_id(url: &str) -> String {
+    use base64::Engine as _;
+    format!(
+        "u!{}",
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(url.as_bytes())
+    )
+}
+
+pub fn load_video_thumbnail(
+    session: TeamsSession,
+    share_url: Option<String>,
+    object_url: String,
+) -> Result<crate::images::LoadedImage, String> {
+    let client = session.native_client()?;
+    runtime()?.block_on(async move {
+        let candidates: Vec<&str> = [share_url.as_deref(), Some(object_url.as_str())]
+            .into_iter()
+            .flatten()
+            .map(str::trim)
+            .filter(|url| !url.is_empty())
+            .collect();
+        let http = reqwest::Client::builder()
+            .timeout(Duration::from_secs(12))
+            .build()
+            .map_err(|_| "Não foi possível carregar a prévia do vídeo.".to_owned())?;
+        for url in candidates {
+            let share_id = encode_graph_share_id(url);
+            let meta_path = format!("/shares/{share_id}/driveItem/thumbnails");
+            if let Ok(resp) = client.graph_get(&meta_path).await
+                && let Ok(json) = resp.json::<Value>().await
+            {
+                let thumb_url = json
+                    .pointer("/value/0/large/url")
+                    .or_else(|| json.pointer("/value/0/medium/url"))
+                    .or_else(|| json.pointer("/value/0/small/url"))
+                    .and_then(Value::as_str);
+                if let Some(thumb_url) = thumb_url
+                    && let Ok(img_resp) = http.get(thumb_url).send().await
+                    && img_resp.status().is_success()
+                    && let Ok(bytes) = img_resp.bytes().await
+                    && !bytes.is_empty()
+                    && bytes.len() <= MAX_VIDEO_THUMBNAIL_BYTES
+                    && let Ok(loaded) = crate::images::decode_image_bytes(&bytes)
+                {
+                    return Ok(loaded);
+                }
+            }
+            let content_path = format!("/shares/{share_id}/driveItem/thumbnails/0/large/content");
+            if let Ok(resp) = client.graph_get_download(&content_path).await
+                && let Ok(bytes) = resp.bytes().await
+                && !bytes.is_empty()
+                && bytes.len() <= MAX_VIDEO_THUMBNAIL_BYTES
+                && let Ok(loaded) = crate::images::decode_image_bytes(&bytes)
+            {
+                return Ok(loaded);
+            }
+        }
+        Err("Prévia do vídeo indisponível.".into())
+    })
+}
+
+pub fn download_video_to_cache(
+    session: TeamsSession,
+    share_url: Option<String>,
+    object_url: String,
+    name: String,
+) -> Result<(TeamsSession, std::path::PathBuf), String> {
+    let key = share_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(object_url.trim())
+        .to_owned();
+    let dest = video_cache_path(&key, &name);
+    if let Ok(meta) = std::fs::metadata(&dest)
+        && meta.len() > 1024
+    {
+        return Ok((session, dest));
+    }
+    let client = session.native_client()?;
+    let downloaded = runtime()?.block_on(async move {
+        let candidates: Vec<&str> = [share_url.as_deref(), Some(object_url.as_str())]
+            .into_iter()
+            .flatten()
+            .map(str::trim)
+            .filter(|url| !url.is_empty())
+            .collect();
+        let mut last_err = "Não foi possível baixar o vídeo.".to_owned();
+        for url in candidates {
+            let share_id = encode_graph_share_id(url);
+            let content_path = format!("/shares/{share_id}/driveItem/content");
+            match client.graph_get_download(&content_path).await {
+                Ok(mut resp) => {
+                    if let Some(parent) = dest.parent() {
+                        std::fs::create_dir_all(parent)
+                            .map_err(|_| "Não foi possível preparar o cache de vídeo.".to_owned())?;
+                    }
+                    let part = dest.with_extension("part");
+                    let mut file = std::fs::File::create(&part)
+                        .map_err(|_| "Não foi possível salvar o vídeo em cache.".to_owned())?;
+                    let mut written: usize = 0;
+                    use std::io::Write as _;
+                    let mut stream_err = None;
+                    while let Some(chunk) = resp.chunk().await.transpose() {
+                        match chunk {
+                            Ok(bytes) => {
+                                written = written.saturating_add(bytes.len());
+                                if written > MAX_VIDEO_CACHE_BYTES {
+                                    stream_err =
+                                        Some("O vídeo ultrapassa o limite de 250 MB.".to_owned());
+                                    break;
+                                }
+                                if file.write_all(&bytes).is_err() {
+                                    stream_err =
+                                        Some("Falha ao gravar o vídeo no disco.".to_owned());
+                                    break;
+                                }
+                            }
+                            Err(_) => {
+                                stream_err =
+                                    Some("Download do vídeo interrompido.".to_owned());
+                                break;
+                            }
+                        }
+                    }
+                    drop(file);
+                    if let Some(err) = stream_err {
+                        let _ = std::fs::remove_file(&part);
+                        last_err = err;
+                        continue;
+                    }
+                    if written == 0 {
+                        let _ = std::fs::remove_file(&part);
+                        last_err = "O servidor retornou um vídeo vazio.".into();
+                        continue;
+                    }
+                    std::fs::rename(&part, &dest)
+                        .map_err(|_| "Não foi possível finalizar o arquivo de vídeo.".to_owned())?;
+                    return Ok(dest);
+                }
+                Err(err) => {
+                    last_err = native_error(err);
+                }
+            }
+        }
+        Err(last_err)
+    })?;
+    Ok((session, downloaded))
+}
+
 async fn chat_file_recipients(
     client: &ost::api::client::TeamsClient,
     chat_id: &str,
@@ -2796,6 +4101,18 @@ pub fn apply_pin_mutation(existing: &[String], message_id: &str, pinned: bool) -
     next
 }
 
+pub fn merge_pinned_message_ids(primary: &[String], secondary: &[String]) -> Vec<String> {
+    let mut merged = Vec::with_capacity(primary.len() + secondary.len());
+    for id in primary.iter().chain(secondary.iter()) {
+        let trimmed = id.trim();
+        if !trimmed.is_empty() && !merged.iter().any(|existing| existing == trimmed) {
+            merged.push(trimmed.to_owned());
+        }
+    }
+    merged.truncate(MAX_PINNED_MESSAGES);
+    merged
+}
+
 pub fn load_pinned_messages(
     session: TeamsSession,
     chat_id: &str,
@@ -2804,10 +4121,21 @@ pub fn load_pinned_messages(
     skip_ids: &[String],
 ) -> Result<(TeamsSession, Vec<String>, Vec<GraphMessage>), String> {
     let client = session.native_teams_client()?;
+    let csa_bearer = session.csa_bearer().ok();
     let (pinned_ids, fetched) = runtime()?.block_on(async {
-        let mut pinned_ids = match ost::api::read_thread_pinned_item_ids(&client, chat_id).await {
-            Ok(ids) => ids,
-            Err(_) => fallback_ids.to_vec(),
+        let (thread_res, pinbar_res) = futures::future::join(
+            ost::api::read_thread_pinned_item_ids(&client, chat_id),
+            ost::api::read_chat_pinbar_messages(&client, csa_bearer.as_deref(), chat_id),
+        )
+        .await;
+        let pinbar_ids: Vec<String> = pinbar_res
+            .as_ref()
+            .map(|items| items.iter().map(|item| item.message_id.clone()).collect())
+            .unwrap_or_default();
+        let thread_ids: Vec<String> = thread_res.as_ref().cloned().unwrap_or_default();
+        let mut pinned_ids = match (&thread_res, &pinbar_res) {
+            (Err(_), Err(_)) => fallback_ids.to_vec(),
+            _ => merge_pinned_message_ids(&pinbar_ids, &thread_ids),
         };
         pinned_ids.truncate(MAX_PINNED_MESSAGES);
         let missing: Vec<String> = pinned_ids
@@ -2815,16 +4143,21 @@ pub fn load_pinned_messages(
             .filter(|id| !skip_ids.iter().any(|loaded| loaded == *id))
             .cloned()
             .collect();
-        let responses = futures::future::join_all(
-            missing
-                .iter()
-                .map(|id| ost::api::read_message_with_client(&client, chat_id, id)),
-        )
+        let csa_bearer_ref = csa_bearer.as_deref();
+        let responses = futures::future::join_all(missing.iter().map(|id| {
+            let client = &client;
+            async move {
+                match ost::api::read_message_with_client(client, chat_id, id).await {
+                    Ok(Some(msg)) => Some(msg),
+                    _ => ost::api::read_chat_message_via_csa(client, csa_bearer_ref, chat_id, id)
+                        .await
+                        .ok()
+                        .flatten(),
+                }
+            }
+        }))
         .await;
-        let fetched: Vec<ost::api::MessageInfo> = responses
-            .into_iter()
-            .filter_map(|result| result.ok().flatten())
-            .collect();
+        let fetched: Vec<ost::api::MessageInfo> = responses.into_iter().flatten().collect();
         Ok::<_, String>((pinned_ids, fetched))
     })?;
     let effective_user_id;
@@ -2857,15 +4190,60 @@ pub fn set_chat_pinned_message(
     pinned: bool,
 ) -> Result<(TeamsSession, Vec<String>), String> {
     let client = session.native_client()?;
+    let csa_bearer = session.csa_bearer().ok();
     let updated = runtime()?.block_on(async {
-        let current = ost::api::read_thread_pinned_item_ids(&client, chat_id)
-            .await
-            .unwrap_or_default();
-        let updated = apply_pin_mutation(&current, message_id, pinned);
-        ost::api::set_pinned_items_with_client(&client, chat_id, &updated)
-            .await
-            .map_err(native_error)?;
-        Ok::<_, String>(updated)
+        let (thread_res, pinbar_res) = futures::future::join(
+            ost::api::read_thread_pinned_item_ids(&client, chat_id),
+            ost::api::read_chat_pinbar_messages(&client, csa_bearer.as_deref(), chat_id),
+        )
+        .await;
+        let current_thread = thread_res.unwrap_or_default();
+        let mut pinbar_items = pinbar_res.unwrap_or_default();
+        let next_thread = apply_pin_mutation(&current_thread, message_id, pinned);
+        let thread_changed = next_thread != current_thread;
+        let mut mutated_any = false;
+        let mut last_error: Option<String> = None;
+
+        if pinned || thread_changed {
+            match ost::api::set_pinned_items_with_client(&client, chat_id, &next_thread).await {
+                Ok(()) => mutated_any = true,
+                Err(err) => last_error = Some(native_error(err)),
+            }
+        }
+
+        if !pinned {
+            let matching: Vec<_> = pinbar_items
+                .iter()
+                .filter(|item| item.message_id == message_id || item.root_message_id == message_id)
+                .cloned()
+                .collect();
+            for item in &matching {
+                match ost::api::delete_chat_pinbar_item(&client, csa_bearer.as_deref(), chat_id, item).await {
+                    Ok(()) => {
+                        mutated_any = true;
+                        pinbar_items.retain(|existing| existing.message_id != item.message_id);
+                    }
+                    Err(err) => last_error = Some(native_error(err)),
+                }
+            }
+        }
+
+        if !mutated_any
+            && let Some(err) = last_error
+        {
+            return Err(err);
+        }
+
+        let remaining_pinbar: Vec<String> = pinbar_items
+            .into_iter()
+            .map(|item| item.message_id)
+            .collect();
+        let merged = if pinned {
+            merge_pinned_message_ids(&next_thread, &remaining_pinbar)
+        } else {
+            merge_pinned_message_ids(&remaining_pinbar, &next_thread)
+        };
+        Ok::<_, String>(merged)
     })?;
     Ok((session, updated))
 }
@@ -3241,7 +4619,7 @@ mod tests {
         let owner = "11111111-1111-1111-1111-111111111111";
         let info = |sender: Option<&str>| ost::api::ChatInfo {
             id: "chat".into(), name: "Chat".into(), peer_name_verified: false,
-            is_group: false, picture: None, is_meeting: false, active_call: None, has_thread_properties: false, pinned_items: vec![], muted: None,
+            is_group: false, picture: None, is_meeting: false, active_call: None, has_thread_properties: false, has_pinned_items_property: false, pinned_items: vec![], muted: None,
             hidden: None, unread: None, last_message_time: None,
             last_message_sender: Some("Identical display name".into()),
             last_message_sender_mri: sender.map(str::to_owned), last_message_preview: None,
@@ -3256,7 +4634,7 @@ mod tests {
         let owner = "11111111-1111-1111-1111-111111111111";
         let info = |sender: Option<&str>, group: bool| ost::api::ChatInfo {
             id: "chat".into(), name: "Chat".into(), peer_name_verified: false,
-            is_group: group, picture: None, is_meeting: false, active_call: None, has_thread_properties: false, pinned_items: vec![], muted: None,
+            is_group: group, picture: None, is_meeting: false, active_call: None, has_thread_properties: false, has_pinned_items_property: false, pinned_items: vec![], muted: None,
             hidden: None, unread: None, last_message_time: None,
             last_message_sender: Some("Nome Da Conta".into()),
             last_message_sender_mri: sender.map(str::to_owned),
@@ -3292,6 +4670,7 @@ mod tests {
             is_meeting: false,
             active_call: None,
             has_thread_properties: false,
+            has_pinned_items_property: false,
             pinned_items: vec![],
             muted: None,
             hidden: None,
@@ -3689,6 +5068,7 @@ mod tests {
                 is_meeting: false,
                 active_call: None,
                 has_thread_properties: false,
+                has_pinned_items_property: false,
                 pinned_items: vec![],
                 picture: None,
                 last_message_preview: Some("Minha anotação".into()),
@@ -4037,6 +5417,165 @@ mod tests {
         assert_eq!(results.len(), 1);
         assert_eq!(results[0].email, "alex@example.test");
         server.join().unwrap();
+    }
+
+    #[test]
+    fn parse_3s_suggestions_preserves_affinity_order_and_extracts_ids() {
+        let first_id = "11111111-1111-1111-1111-111111111111";
+        let second_id = "22222222-2222-2222-2222-222222222222";
+        let payload = serde_json::json!({
+            "Groups": [
+                {
+                    "Type": "File",
+                    "Suggestions": [
+                        {
+                            "ExternalDirectoryObjectId": first_id,
+                            "DisplayName": "Should Ignore File Group"
+                        }
+                    ]
+                },
+                {
+                    "Type": "People",
+                    "Suggestions": [
+                        {
+                            "ExternalDirectoryObjectId": first_id,
+                            "DisplayName": "Carla Lead",
+                            "EmailAddresses": ["carla@contoso.test"],
+                            "JobTitle": "Tech Lead"
+                        },
+                        {
+                            "MRI": format!("8:orgid:{second_id}"),
+                            "DisplayName": "Carlos Peer",
+                            "UserPrincipalName": "carlos@contoso.test",
+                            "JobTitle": "Engineer"
+                        },
+                        {
+                            "ExternalDirectoryObjectId": first_id,
+                            "DisplayName": "Carla Lead Duplicate",
+                            "EmailAddresses": ["carla@contoso.test"]
+                        }
+                    ]
+                }
+            ]
+        });
+
+        let results = parse_3s_suggestions_response(&payload);
+        assert_eq!(results.len(), 2);
+        assert_eq!(results[0].id, first_id);
+        assert_eq!(results[0].display_name, "Carla Lead");
+        assert_eq!(results[0].email, "carla@contoso.test");
+        assert_eq!(results[0].job_title.as_deref(), Some("Tech Lead"));
+        assert_eq!(results[1].id, second_id);
+        assert_eq!(results[1].email, "carlos@contoso.test");
+    }
+
+    #[test]
+    fn parse_search_v2_preserves_order_and_skips_bots() {
+        let first_id = "aaaaaaaa-1111-2222-3333-444444444444";
+        let second_id = "bbbbbbbb-1111-2222-3333-444444444444";
+        let bot_id = "cccccccc-1111-2222-3333-444444444444";
+        let payload = serde_json::json!({
+            "value": [
+                {
+                    "objectId": first_id,
+                    "displayName": "Dora Manager",
+                    "email": "dora@contoso.test",
+                    "jobTitle": "Engineering Manager",
+                    "skypeTeamsInfo": { "isBot": false }
+                },
+                {
+                    "objectId": bot_id,
+                    "mri": format!("28:{bot_id}"),
+                    "displayName": "Helper Bot",
+                    "skypeTeamsInfo": { "isBot": true }
+                },
+                {
+                    "mri": format!("8:orgid:{second_id}"),
+                    "displayName": "Daniel Guest",
+                    "userPrincipalName": "daniel@contoso.test"
+                }
+            ]
+        });
+
+        let results = parse_search_v2_response(&payload);
+        assert_eq!(results.len(), 2);
+        assert_eq!(results[0].id, first_id);
+        assert_eq!(results[0].display_name, "Dora Manager");
+        assert_eq!(results[1].id, second_id);
+        assert_eq!(results[1].email, "daniel@contoso.test");
+    }
+
+    #[test]
+    fn parse_graph_me_people_picks_highest_scored_email_and_filters_non_people() {
+        let first_id = "dddddddd-1111-2222-3333-444444444444";
+        let payload = serde_json::json!({
+            "value": [
+                {
+                    "id": first_id,
+                    "displayName": "Elena Lead",
+                    "jobTitle": "Staff Engineer",
+                    "personType": { "class": "Person", "subclass": "OrganizationUser" },
+                    "scoredEmailAddresses": [
+                        { "address": "elena-old@contoso.test", "relevanceScore": 5.0 },
+                        { "address": "elena@contoso.test", "relevanceScore": 42.5 }
+                    ]
+                },
+                {
+                    "id": "eeeeeeee-1111-2222-3333-444444444444",
+                    "displayName": "Conference Room",
+                    "personType": { "class": "Other", "subclass": "Room" }
+                },
+                {
+                    "id": "not-a-guid-contact-id",
+                    "displayName": "External Contact",
+                    "personType": { "class": "Person" }
+                }
+            ]
+        });
+
+        let results = parse_graph_me_people_response(&payload);
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].id, first_id);
+        assert_eq!(results[0].email, "elena@contoso.test");
+        assert_eq!(results[0].job_title.as_deref(), Some("Staff Engineer"));
+    }
+
+    #[test]
+    fn mt_3s_payload_urls_graph_me_people_path_and_jwt_anchor_mailbox() {
+        use base64::Engine as _;
+
+        let body = mt_3s_suggestions_body("elena", 10, "cvid-1", "logical-1");
+        assert_eq!(body["Scenario"]["Name"], "peoplepicker.newChat");
+        assert_eq!(body["EntityRequests"][0]["EntityType"], "People");
+        assert_eq!(
+            body["EntityRequests"][0]["Provenances"],
+            serde_json::json!(["Mailbox", "Directory"])
+        );
+
+        let v2 = mt_search_v2_url("https://teams.microsoft.com/api/mt/amer").unwrap();
+        assert_eq!(v2.path(), "/api/mt/amer/beta/users/searchV2");
+        assert!(v2.query().unwrap().contains("source=allTrue"));
+
+        let s3 = mt_suggestions_url("https://teams.microsoft.com/api/mt/amer").unwrap();
+        assert_eq!(s3.as_str(), "https://teams.microsoft.com/api/mt/amer/v1/suggestions");
+
+        let me_path = graph_me_people_path("elena", 10).unwrap();
+        assert!(me_path.starts_with("/me/people?"));
+        assert!(me_path.contains("%22elena%22"));
+        assert!(graph_me_people_path("a", 10).is_err());
+
+        let oid = "11111111-2222-3333-4444-555555555555";
+        let tid = "66666666-7777-8888-9999-aaaaaaaaaaaa";
+        let claims = serde_json::json!({ "oid": oid, "tid": tid }).to_string();
+        let jwt = format!(
+            "eyJhbGciOiJub25lIn0.{}.sig",
+            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(claims)
+        );
+        assert_eq!(
+            anchor_mailbox_from_jwt(&jwt).as_deref(),
+            Some("Oid:11111111-2222-3333-4444-555555555555@66666666-7777-8888-9999-aaaaaaaaaaaa")
+        );
+        assert_eq!(anchor_mailbox_from_jwt("not-a-jwt"), None);
     }
 
     #[test]
@@ -4831,32 +6370,153 @@ mod avatar_group_transport_tests {
     }
 
     #[test]
-    fn reconcile_chat_directory_preserves_pins_only_when_thread_properties_absent() {
+    fn reconcile_chat_directory_preserves_pins_unless_pinned_items_explicitly_present() {
         let previous = vec![ChatSummary {
             id: "19:room@thread.v2".into(),
             title: "Room".into(),
             has_thread_properties: true,
+            has_pinned_items_property: true,
             pinned_message_ids: vec!["1727000000100".into()],
             ..Default::default()
         }];
-        let partial = vec![ChatSummary {
+        // CSA `view=mychats` returns `threadProperties` (topic/picture) without `pinnedItems`.
+        // Refreshing the chat directory must NOT wipe previously resolved pinned messages!
+        let mychats_refresh = vec![ChatSummary {
             id: "19:room@thread.v2".into(),
             title: "Room".into(),
-            has_thread_properties: false,
+            has_thread_properties: true,
+            has_pinned_items_property: false,
             pinned_message_ids: vec![],
             ..Default::default()
         }];
-        let kept = reconcile_chat_directory(&previous, partial, None);
+        let kept = reconcile_chat_directory(&previous, mychats_refresh, None);
         assert_eq!(kept[0].pinned_message_ids, ["1727000000100"]);
 
         let cleared = vec![ChatSummary {
             id: "19:room@thread.v2".into(),
             title: "Room".into(),
             has_thread_properties: true,
+            has_pinned_items_property: true,
             pinned_message_ids: vec![],
             ..Default::default()
         }];
         let updated = reconcile_chat_directory(&previous, cleared, None);
         assert!(updated[0].pinned_message_ids.is_empty());
+    }
+
+    #[test]
+    fn merge_pinned_message_ids_deduplicates_and_preserves_order() {
+        let merged = merge_pinned_message_ids(
+            &["1727000000900".into(), "1727000000500".into()],
+            &["1727000000500".into(), "1727000000100".into()],
+        );
+        assert_eq!(
+            merged,
+            ["1727000000900", "1727000000500", "1727000000100"]
+        );
+    }
+
+    #[test]
+    fn osearch_chat_messages_filters_by_thread_strips_html_and_paginates() {
+        let body = osearch_chat_messages_body("19:room@thread.v2", "deploy", 0, 2);
+        assert_eq!(body["OPTION"]["RESULTCOUNT"], 3);
+        assert_eq!(body["QUERYSTRING"]["and"][0]["All"], "deploy");
+        assert_eq!(body["QUERYSTRING"]["and"][1]["ThreadId"], "19:room@thread.v2");
+
+        let response = serde_json::json!([
+            {
+                "ServerMessageId": "1001",
+                "ConversationId": "19:room@thread.v2",
+                "SenderDisplayName": "Ana",
+                "OriginalArrivalTime": "2026-12-20T10:15:00Z",
+                "Content": "<p>Deploy <b>aprovado</b> agora</p>"
+            },
+            {
+                "ServerMessageId": "1002",
+                "ConversationId": "19:other@thread.v2",
+                "SenderDisplayName": "Outro",
+                "OriginalArrivalTime": "2026-12-20T10:16:00Z",
+                "Content": "<p>Deploy em outro chat</p>"
+            },
+            {
+                "ServerMessageId": "1003",
+                "ConversationId": "19:room@thread.v2",
+                "SenderDisplayName": "Bruno",
+                "OriginalArrivalTime": "2026-12-19T18:00:00Z",
+                "Content": "Deploy anterior"
+            },
+            {
+                "ServerMessageId": "1004",
+                "ConversationId": "19:room@thread.v2",
+                "SenderDisplayName": "Carla",
+                "OriginalArrivalTime": "2026-12-18T12:00:00Z",
+                "Content": "Deploy antigo"
+            }
+        ]);
+
+        let page = parse_osearch_messages(&response, "19:room@thread.v2", 0, 2);
+        assert_eq!(page.hits.len(), 2);
+        assert_eq!(page.hits[0].message_id, "1001");
+        assert_eq!(page.hits[0].sender, "Ana");
+        assert_eq!(page.hits[0].preview, "Deploy aprovado agora");
+        assert_eq!(page.hits[1].message_id, "1003");
+        assert_eq!(page.next_from, Some(2));
+    }
+
+    #[test]
+    fn substrate_chat_messages_builds_clientthreadid_query_and_parses_results() {
+        let body = substrate_chat_messages_body(
+            "19:usera_userb@unq.gbl.spaces",
+            "aws",
+            0,
+            20,
+            ChatSearchFilters {
+                has_attachment: true,
+                mentions_me: true,
+            },
+            Some("aaaaaaaa-1111-2222-3333-444444444444"),
+        );
+        let kql = body["entityRequests"][0]["query"]["queryString"]
+            .as_str()
+            .expect("queryString");
+        assert!(kql.contains("aws AND clientthreadid:19:usera_userb@unq.gbl.spaces"));
+        assert!(kql.contains("hasattachment:true"));
+        assert!(kql.contains("mentions:aaaaaaaa-1111-2222-3333-444444444444"));
+        assert!(kql.contains("NOT (isClientSoftDeleted:TRUE)"));
+
+        let response = serde_json::json!({
+            "EntitySets": [{
+                "EntityType": "Message",
+                "ResultSets": [{
+                    "Total": 2,
+                    "MoreResultsAvailable": true,
+                    "Results": [{
+                        "Id": "opaque-1",
+                        "HitHighlightedSummary": "ensaio pra migração da <c0>AWS</c0>?<ddd/>",
+                        "Source": {
+                            "ClientThreadId": "19:usera_userb@unq.gbl.spaces",
+                            "ClientConversationId": "19:usera_userb@unq.gbl.spaces;messageid=1766067600123",
+                            "DateTimeSent": "2026-12-18T14:20:00Z",
+                            "Sender": { "EmailAddress": { "Name": "Ana Lima" } },
+                            "Extensions": {
+                                "SkypeSpaces_ConversationPost_Extension_FromSkypeInternalId": "8:orgid:bbbbbbbb-1111-2222-3333-444444444444"
+                            }
+                        }
+                    }]
+                }]
+            }]
+        });
+
+        let page = parse_substrate_chat_messages(&response, "19:usera_userb@unq.gbl.spaces", 0);
+        assert_eq!(page.total, Some(2));
+        assert_eq!(page.next_from, Some(1));
+        assert_eq!(page.hits.len(), 1);
+        assert_eq!(page.hits[0].message_id, "1766067600123");
+        assert_eq!(page.hits[0].sender, "Ana Lima");
+        assert_eq!(
+            page.hits[0].sender_id.as_deref(),
+            Some("bbbbbbbb-1111-2222-3333-444444444444")
+        );
+        assert_eq!(page.hits[0].preview, "ensaio pra migração da AWS?…");
     }
 }

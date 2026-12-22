@@ -130,9 +130,11 @@ pub use chat::{
     set_chat_muted_with_client, send_typing_indicator_with_client,
 };
 pub use chat::{
-    PinSource, PinnedRef, chat_pinned_messages_data, chat_unpin_message_with_client,
-    fill_pin_from_message, graph_pins_path, graph_unpin_path, parse_graph_pins,
-    parse_pinned_item_ids, parse_thread_pins, pick_pins, pinned_items_property_body,
+    PinSource, PinbarMessageItem, PinnedRef, chat_message_csa_url, chat_pinbar_url,
+    chat_pinned_messages_data, chat_unpin_message_with_client, delete_chat_pinbar_item,
+    fill_pin_from_message, graph_pins_path, graph_unpin_path, parse_chat_pinbar_messages,
+    parse_graph_pins, parse_pinned_item_ids, parse_thread_pins, pick_pins,
+    pinned_items_property_body, read_chat_message_via_csa, read_chat_pinbar_messages,
     read_thread_pinned_item_ids, set_pinned_items_with_client, thread_pins_url,
     thread_property_url,
 };

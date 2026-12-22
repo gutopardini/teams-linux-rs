@@ -2,9 +2,10 @@
 //! own so a term cannot match across the boundary of two fields.
 use super::{AppMessage, semibold};
 use crate::appearance::{ui_text, Tone};
-use crate::graph::{GraphMessage, MessageSearchResult};
-use iced::widget::{row, text};
-use iced::Element;
+use crate::graph::{ChatSearchFilters, GraphMessage, MessageSearchResult};
+use crate::i18n::{Language, language, tr};
+use iced::widget::{rich_text, row, text, text::Span, text::Wrapping};
+use iced::{Color, Element};
 use std::collections::HashSet;
 use std::ops::Range;
 
@@ -234,4 +235,328 @@ pub(crate) fn highlighted_line<'a>(value: &str, query: &str, size: f32) -> Eleme
         line = line.push(label);
     }
     line.into()
+}
+
+pub(crate) fn highlighted_snippet<'a>(
+    value: &str,
+    query: &str,
+    size: f32,
+) -> Element<'a, AppMessage> {
+    let mut spans = Vec::new();
+    for (piece, hit) in search_highlight_spans(value, query) {
+        if piece.is_empty() {
+            continue;
+        }
+        let mut span = Span::<()>::new(piece);
+        if hit {
+            span = span
+                .background(Color::from_rgb8(0xf2, 0xb8, 0x30))
+                .color(Color::from_rgb8(0x1a, 0x1a, 0x1a))
+                .font(semibold());
+        }
+        spans.push(span);
+    }
+    if spans.is_empty() {
+        spans.push(Span::new(String::new()));
+    }
+    rich_text(spans)
+        .size(size)
+        .line_height(1.35)
+        .wrapping(Wrapping::WordOrGlyph)
+        .style(ui_text(Tone::Text))
+        .into()
+}
+
+pub(crate) fn month_group_label(timestamp: &str, today: chrono::NaiveDate) -> String {
+    use chrono::Datelike;
+    let parsed_date = chrono::DateTime::parse_from_rfc3339(timestamp)
+        .ok()
+        .map(|dt| dt.with_timezone(&chrono::Local).date_naive())
+        .or_else(|| {
+            let date_part = timestamp.split('T').next().unwrap_or(timestamp);
+            chrono::NaiveDate::parse_from_str(date_part, "%Y-%m-%d").ok()
+        });
+    let Some(date) = parsed_date else {
+        return String::new();
+    };
+    if date.year() == today.year() && date.month() == today.month() {
+        return tr("This month").to_owned();
+    }
+    let pt_months = [
+        "janeiro",
+        "fevereiro",
+        "março",
+        "abril",
+        "maio",
+        "junho",
+        "julho",
+        "agosto",
+        "setembro",
+        "outubro",
+        "novembro",
+        "dezembro",
+    ];
+    let en_months = [
+        "January",
+        "February",
+        "March",
+        "April",
+        "May",
+        "June",
+        "July",
+        "August",
+        "September",
+        "October",
+        "November",
+        "December",
+    ];
+    let idx = (date.month().saturating_sub(1) as usize).min(11);
+    match language() {
+        Language::PortugueseBrazil => format!("{} de {}", pt_months[idx], date.year()),
+        Language::English => format!("{} {}", en_months[idx], date.year()),
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ChatSearchHit {
+    pub message_id: String,
+    pub author: String,
+    pub sender_id: Option<String>,
+    pub is_mine: bool,
+    pub timestamp: String,
+    pub timestamp_label: String,
+    pub month_group: String,
+    pub preview: String,
+    pub loaded_index: Option<usize>,
+}
+
+fn compact_snippet(value: &str, max_chars: usize) -> String {
+    let normalized = value.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut chars = normalized.chars();
+    let snippet: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{snippet}…")
+    } else {
+        snippet
+    }
+}
+
+fn local_message_preview(message: &GraphMessage) -> String {
+    let body = compact_snippet(&message.body, 140);
+    if !body.is_empty() {
+        return body;
+    }
+    if let Some(file) = message.files.first() {
+        return compact_snippet(&file.name, 140);
+    }
+    if let Some(forwarded) = &message.forwarded {
+        let content = compact_snippet(&forwarded.content, 140);
+        if !content.is_empty() {
+            return content;
+        }
+    }
+    String::new()
+}
+
+fn sender_is_self(
+    sender_id: Option<&str>,
+    sender_name: &str,
+    own_user_id: &str,
+    own_user_name: &str,
+) -> bool {
+    if let (Some(sid), Some(oid)) = (
+        sender_id.and_then(crate::avatars::person_id),
+        crate::avatars::person_id(own_user_id),
+    ) && sid == oid
+    {
+        return true;
+    }
+    !own_user_name.trim().is_empty()
+        && sender_name.trim().eq_ignore_ascii_case(own_user_name.trim())
+}
+
+pub(crate) fn collect_chat_search_hits(
+    messages: &[GraphMessage],
+    server_hits: &[MessageSearchResult],
+    query: &str,
+    filters: ChatSearchFilters,
+    own_user_id: &str,
+    own_user_name: &str,
+) -> Vec<ChatSearchHit> {
+    let trimmed = query.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    let today = chrono::Local::now().date_naive();
+    let local_indices = message_search_match_indices(messages, trimmed);
+    let mut results = Vec::with_capacity(local_indices.len() + server_hits.len());
+    let mut seen = HashSet::new();
+    for index in local_indices.into_iter().rev() {
+        let Some(message) = messages.get(index) else {
+            continue;
+        };
+        if message.id.is_empty() {
+            continue;
+        }
+        if filters.has_attachment && message.files.is_empty() && message.images.is_empty() {
+            continue;
+        }
+        if filters.mentions_me && !message.mentions_me {
+            continue;
+        }
+        if !seen.insert(message.id.clone()) {
+            continue;
+        }
+        let timestamp_label = if !message.timestamp.is_empty() {
+            search_result_date(&message.timestamp)
+        } else if !message.date.is_empty() {
+            message.date.split('/').take(2).collect::<Vec<_>>().join("/")
+        } else {
+            message.time.clone()
+        };
+        let is_mine = message.is_mine
+            || sender_is_self(
+                message.author_id.as_deref(),
+                &message.author,
+                own_user_id,
+                own_user_name,
+            );
+        let sender_id = if is_mine {
+            crate::avatars::person_id(own_user_id).or_else(|| message.author_id.clone())
+        } else {
+            message.author_id.clone()
+        };
+        results.push(ChatSearchHit {
+            message_id: message.id.clone(),
+            author: if is_mine {
+                tr("You").to_owned()
+            } else {
+                message.author.clone()
+            },
+            sender_id,
+            is_mine,
+            timestamp: message.timestamp.clone(),
+            timestamp_label,
+            month_group: month_group_label(&message.timestamp, today),
+            preview: local_message_preview(message),
+            loaded_index: Some(index),
+        });
+    }
+    for hit in server_hits {
+        if hit.message_id.is_empty() || !seen.insert(hit.message_id.clone()) {
+            continue;
+        }
+        let loaded_index = messages.iter().position(|message| message.id == hit.message_id);
+        let preview = if !hit.preview.trim().is_empty() {
+            compact_snippet(&hit.preview, 140)
+        } else if let Some(subject) = &hit.subject {
+            compact_snippet(subject, 140)
+        } else {
+            String::new()
+        };
+        let is_mine = sender_is_self(
+            hit.sender_id.as_deref(),
+            &hit.sender,
+            own_user_id,
+            own_user_name,
+        );
+        let sender_id = if is_mine {
+            crate::avatars::person_id(own_user_id).or_else(|| hit.sender_id.clone())
+        } else {
+            hit.sender_id.clone()
+        };
+        results.push(ChatSearchHit {
+            message_id: hit.message_id.clone(),
+            author: if is_mine {
+                tr("You").to_owned()
+            } else {
+                hit.sender.clone()
+            },
+            sender_id,
+            is_mine,
+            timestamp: hit.timestamp.clone(),
+            timestamp_label: search_result_date(&hit.timestamp),
+            month_group: month_group_label(&hit.timestamp, today),
+            preview,
+            loaded_index,
+        });
+    }
+    results.sort_by(|left, right| {
+        right
+            .timestamp
+            .cmp(&left.timestamp)
+            .then_with(|| right.message_id.cmp(&left.message_id))
+    });
+    results
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn collect_chat_search_hits_merges_local_newest_first_and_deduplicates_server_hits() {
+        let messages = vec![
+            GraphMessage {
+                id: "m-1".into(),
+                author: "Ana".into(),
+                date: "20/12".into(),
+                time: "09:10".into(),
+                timestamp: "2026-12-20T09:10:00Z".into(),
+                body: "Deploy agendado".into(),
+                ..Default::default()
+            },
+            GraphMessage {
+                id: "m-2".into(),
+                author: "Bruno".into(),
+                date: "21/12".into(),
+                time: "14:00".into(),
+                timestamp: "2026-12-21T14:00:00Z".into(),
+                body: "Deploy concluído".into(),
+                ..Default::default()
+            },
+        ];
+        let server_hits = vec![
+            MessageSearchResult {
+                message_id: "m-2".into(),
+                chat_id: "chat-1".into(),
+                team_id: None,
+                channel_id: None,
+                sender: "Bruno".into(),
+                sender_id: None,
+                timestamp: "2026-12-21T14:00:00Z".into(),
+                preview: "Deploy concluído".into(),
+                subject: None,
+            },
+            MessageSearchResult {
+                message_id: "m-old".into(),
+                chat_id: "chat-1".into(),
+                team_id: None,
+                channel_id: None,
+                sender: "Carla".into(),
+                sender_id: Some("11111111-2222-3333-4444-555555555555".into()),
+                timestamp: "2026-11-05T11:30:00Z".into(),
+                preview: "Deploy antigo".into(),
+                subject: None,
+            },
+        ];
+
+        let hits = collect_chat_search_hits(
+            &messages,
+            &server_hits,
+            "deploy",
+            ChatSearchFilters::default(),
+            "owner-id",
+            "Owner Name",
+        );
+        assert_eq!(hits.len(), 3);
+        assert_eq!(hits[0].message_id, "m-2");
+        assert_eq!(hits[0].loaded_index, Some(1));
+        assert_eq!(hits[1].message_id, "m-1");
+        assert_eq!(hits[1].loaded_index, Some(0));
+        assert_eq!(hits[2].message_id, "m-old");
+        assert_eq!(hits[2].loaded_index, None);
+        assert_eq!(hits[2].timestamp_label, "05/11");
+        assert!(!hits[2].month_group.is_empty());
+    }
 }

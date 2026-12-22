@@ -7,8 +7,8 @@ use crate::{
 use calendar::{CalendarEvent, CalendarView};
 use chrono::{Datelike, Local, Timelike, TimeZone};
 use iced::widget::{
-    button, checkbox, column, container, mouse_area, pick_list, responsive, row, scrollable, space,
-    stack, text, text_input,
+    button, checkbox, column, container, image, mouse_area, pick_list, responsive, row, scrollable,
+    space, stack, text, text_input,
 };
 use iced::{Alignment, Element, Fill};
 
@@ -71,6 +71,7 @@ struct Model {
     schedule_people_query: String,
     schedule_people_results: Vec<calendar::ScheduleAttendee>,
     schedule_people_loading: bool,
+    schedule_avatars: std::collections::HashMap<String, iced::widget::image::Handle>,
     schedule_location: String,
     schedule_body: String,
     schedule_show_as: calendar::ScheduleShowAs,
@@ -134,6 +135,23 @@ pub fn view(state: &TeamsApp) -> Element<'static, AppMessage> {
         schedule_people_query: state.schedule_people_query.clone(),
         schedule_people_results: state.schedule_people_results.clone(),
         schedule_people_loading: state.schedule_people_loading,
+        schedule_avatars: {
+            let mut photos = std::collections::HashMap::new();
+            for person in state
+                .schedule_attendees
+                .iter()
+                .chain(state.schedule_people_results.iter())
+            {
+                if let Some(id) = person.person_id.as_deref() {
+                    if !photos.contains_key(id) {
+                        if let Some(handle) = state.avatars.photo(id) {
+                            photos.insert(id.to_owned(), handle.clone());
+                        }
+                    }
+                }
+            }
+            photos
+        },
         schedule_location: state.schedule_location.clone(),
         schedule_body: state.schedule_body.clone(),
         schedule_show_as: state.schedule_show_as,
@@ -1395,6 +1413,22 @@ fn attendee_initials(name: &str, email: &str) -> String {
     if out.is_empty() { "?".into() } else { out }
 }
 
+fn attendee_avatar(
+    photo: Option<&iced::widget::image::Handle>,
+    name: &str,
+    email: &str,
+    size: f32,
+) -> Element<'static, AppMessage> {
+    if let Some(photo) = photo {
+        return image(photo.clone())
+            .width(size)
+            .height(size)
+            .content_fit(iced::ContentFit::Cover)
+            .into();
+    }
+    attendee_avatar_badge(name, email, size)
+}
+
 fn attendee_avatar_badge(name: &str, email: &str, size: f32) -> Element<'static, AppMessage> {
     const PALETTE: [u32; 8] = [
         0x4f6bed, 0x008272, 0x8764b8, 0xc239b3, 0xca5010, 0x038387, 0x498205, 0x7a7574,
@@ -1541,8 +1575,12 @@ fn schedule_dialog(state: &Model) -> Element<'static, AppMessage> {
             } else {
                 tr("Optional (click to make required)")
             };
+            let photo = person
+                .person_id
+                .as_deref()
+                .and_then(|id| state.schedule_avatars.get(id));
             let pill_row = row![
-                attendee_avatar_badge(&person.name, &person.email, 22.0),
+                attendee_avatar(photo, &person.name, &person.email, 22.0),
                 hint(
                     button(
                         row![
@@ -1670,16 +1708,29 @@ fn schedule_dialog(state: &Model) -> Element<'static, AppMessage> {
             .padding([2, 6]),
         );
         for person in filtered_results {
+            let photo = person
+                .person_id
+                .as_deref()
+                .and_then(|id| state.schedule_avatars.get(id));
+            let subtitle = match person
+                .job_title
+                .as_deref()
+                .map(str::trim)
+                .filter(|title| !title.is_empty())
+            {
+                Some(title) => format!("{title} · {}", person.email),
+                None => person.email.clone(),
+            };
             dropdown = dropdown.push(
                 button(
                     row![
-                        attendee_avatar_badge(&person.name, &person.email, 28.0),
+                        attendee_avatar(photo, &person.name, &person.email, 32.0),
                         column![
                             text(person.name.clone())
                                 .size(13)
                                 .font(semibold())
                                 .style(ui_text(Tone::Text)),
-                            text(person.email.clone())
+                            text(subtitle)
                                 .size(11)
                                 .style(ui_text(Tone::Muted)),
                         ]
@@ -1700,10 +1751,7 @@ fn schedule_dialog(state: &Model) -> Element<'static, AppMessage> {
                 )
                 .width(Fill)
                 .padding([6, 8])
-                .on_press_maybe((!locked).then_some(AppMessage::SchedulePickPerson(
-                    person.name.clone(),
-                    person.email.clone(),
-                )))
+                .on_press_maybe((!locked).then_some(AppMessage::SchedulePickPerson(person.clone())))
                 .style(ui_button(Tone::Transparent, Tone::Hover, Tone::Text, 5.0)),
             );
         }

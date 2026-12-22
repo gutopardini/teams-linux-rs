@@ -31,6 +31,9 @@ const GRAPH_SCOPE: &str = "https://graph.microsoft.com/.default offline_access";
 // when it retrieves /users/{id}/photo/$value. Keep it separate from the
 // Graph .default token used by directory and native API helpers.
 const GRAPH_PHOTO_SCOPE: &str = "https://graph.microsoft.com/files.readWrite.all offline_access";
+const SUBSTRATE_OUTLOOK_SCOPE: &str = "https://outlook.office.com/.default offline_access";
+const SUBSTRATE_OFFICE_SCOPE: &str = "https://substrate.office.com/.default offline_access";
+const CHATSVCAGG_SCOPE: &str = "https://chatsvcagg.teams.microsoft.com/.default offline_access";
 
 #[derive(Clone)]
 pub struct AuthConfig {
@@ -65,12 +68,23 @@ impl AuthConfig {
     }
 }
 
+#[derive(Default)]
+pub(crate) struct PeopleSearchHints {
+    pub mt_suggestions_unsupported: AtomicBool,
+    pub mt_search_v2_unsupported: AtomicBool,
+    pub graph_me_people_unsupported: AtomicBool,
+    pub substrate_search_unsupported: AtomicBool,
+    pub osearch_unsupported: AtomicBool,
+    pub last_ranked: AtomicBool,
+}
+
 #[derive(Clone)]
 pub struct TeamsSession {
     config: AuthConfig,
     tokens: Arc<Mutex<TokenSet>>,
     persistent: Arc<AtomicBool>,
     profile_images: Arc<crate::avatars::ProfileImages>,
+    people_search_hints: Arc<PeopleSearchHints>,
 }
 
 pub(crate) struct ProfileImageCredentials {
@@ -93,6 +107,12 @@ pub(crate) struct CalendarCredentials {
     pub root: String,
     pub aad: String,
     pub skype: String,
+}
+
+/// Short-lived Substrate 3S search credentials; deliberately has no Debug output.
+pub(crate) struct SubstrateCredentials {
+    pub token: String,
+    pub aad: String,
 }
 
 /// Proactive refresh margin for AAD, Graph, and Skype tokens. Must stay above
@@ -149,6 +169,8 @@ struct TokenSet {
     refresh: Option<String>,
     graph: Option<AccessToken>,
     graph_photo: Option<AccessToken>,
+    substrate: Option<AccessToken>,
+    chatsvcagg: Option<AccessToken>,
     skype: Option<AccessToken>,
     region_gtms: Option<Value>,
     call_token_fallbacks: HashMap<calling::CallingTokenSource, calling::CallingTokenType>,
@@ -610,11 +632,14 @@ impl TeamsSession {
             config: AuthConfig::work("fixture-client"),
             persistent: Arc::new(AtomicBool::new(false)),
             profile_images: Arc::new(crate::avatars::ProfileImages::default()),
+            people_search_hints: Arc::new(PeopleSearchHints::default()),
             tokens: Arc::new(Mutex::new(TokenSet {
                 aad: AccessToken::new("fixture-aad".into(), Some(3600)),
                 refresh: None,
                 graph: None,
                 graph_photo: None,
+                substrate: None,
+                chatsvcagg: None,
                 skype: Some(AccessToken::new("fixture-skype".into(), Some(3600))),
                 region_gtms: None,
                 call_token_fallbacks: HashMap::new(),
@@ -631,11 +656,14 @@ impl TeamsSession {
             config,
             persistent: Arc::new(AtomicBool::new(false)),
             profile_images: Arc::new(crate::avatars::ProfileImages::default()),
+            people_search_hints: Arc::new(PeopleSearchHints::default()),
             tokens: Arc::new(Mutex::new(TokenSet {
                 aad,
                 refresh: reply.refresh_token,
                 graph: None,
                 graph_photo: None,
+                substrate: None,
+                chatsvcagg: None,
                 skype: None,
                 region_gtms: None,
                 call_token_fallbacks: HashMap::new(),
@@ -962,11 +990,63 @@ impl TeamsSession {
             .ok_or_else(|| tr("Could not authorize meeting creation.").to_owned())
     }
 
+    pub(crate) fn people_search_hints(&self) -> &PeopleSearchHints {
+        &self.people_search_hints
+    }
+
+    pub(crate) fn last_people_search_ranked(&self) -> bool {
+        self.people_search_hints.last_ranked.load(Ordering::Relaxed)
+    }
+
     pub(crate) fn calendar_credentials(&self) -> Result<CalendarCredentials, String> {
         let client = self.native_teams_client()?;
         let tokens = self.tokens.lock().map_err(|_| tr("Could not access the calendar session.").to_owned())?;
         Ok(CalendarCredentials { root: client.middle_tier_url(), aad: tokens.aad.value.clone(),
             skype: tokens.skype.as_ref().ok_or(tr("The Teams session expired."))?.value.clone() })
+    }
+
+    pub(crate) fn substrate_credentials(&self) -> Result<SubstrateCredentials, String> {
+        let mut tokens = self
+            .tokens
+            .lock()
+            .map_err(|_| tr("Could not access the search session.").to_owned())?;
+        self.ensure_aad(&mut tokens)?;
+        if !tokens.substrate.as_ref().is_some_and(AccessToken::valid) {
+            let acquired = self
+                .refresh_grant(&mut tokens, SUBSTRATE_OUTLOOK_SCOPE, "Token Substrate Search")
+                .or_else(|_| {
+                    self.refresh_grant(&mut tokens, SUBSTRATE_OFFICE_SCOPE, "Token Substrate Search")
+                })?;
+            tokens.substrate = Some(acquired);
+        }
+        let token = tokens
+            .substrate
+            .as_ref()
+            .map(|token| token.value.clone())
+            .ok_or_else(|| tr("Could not access the search session.").to_owned())?;
+        Ok(SubstrateCredentials {
+            token,
+            aad: tokens.aad.value.clone(),
+        })
+    }
+
+    /// Short-lived CSA (chatsvcagg) bearer token used by official Teams for
+    /// `/api/csa/api/v1/chats/{id}/pinbar` and chat message lookups.
+    pub(crate) fn csa_bearer(&self) -> Result<String, String> {
+        let mut tokens = self
+            .tokens
+            .lock()
+            .map_err(|_| tr("Could not access the session.").to_owned())?;
+        self.ensure_aad(&mut tokens)?;
+        if !tokens.chatsvcagg.as_ref().is_some_and(AccessToken::valid) {
+            let acquired = self.refresh_grant(&mut tokens, CHATSVCAGG_SCOPE, "Token CSA")?;
+            tokens.chatsvcagg = Some(acquired);
+        }
+        tokens
+            .chatsvcagg
+            .as_ref()
+            .map(|token| token.value.clone())
+            .ok_or_else(|| tr("The Teams session expired.").to_owned())
     }
 
     /// In-memory credentials for the regional image service observed in the
@@ -1205,11 +1285,14 @@ mod tests {
             config,
             persistent: Arc::new(AtomicBool::new(false)),
             profile_images: Arc::new(crate::avatars::ProfileImages::default()),
+            people_search_hints: Arc::new(PeopleSearchHints::default()),
             tokens: Arc::new(Mutex::new(TokenSet {
                 aad,
                 refresh: refresh.map(str::to_owned),
                 graph,
                 graph_photo: None,
+                substrate: None,
+                chatsvcagg: None,
                 skype,
                 region_gtms: None,
                 call_token_fallbacks: HashMap::new(),
@@ -1763,12 +1846,15 @@ mod tests {
                 refresh: Some("refresh-1".into()),
                 graph: Some(AccessToken::new("graph-expired".into(), Some(0))),
                 graph_photo: None,
+                substrate: None,
+                chatsvcagg: None,
                 skype: Some(AccessToken::new("skype-expired".into(), Some(0))),
                 region_gtms: None,
                 call_token_fallbacks: HashMap::new(),
             })),
             persistent: Arc::new(AtomicBool::new(false)),
             profile_images: Arc::new(crate::avatars::ProfileImages::default()),
+            people_search_hints: Arc::new(PeopleSearchHints::default()),
         };
 
         let callers = 8;
