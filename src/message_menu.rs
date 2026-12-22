@@ -6,25 +6,24 @@ use iced::widget::column;
 
 pub const WIDTH: f32 = 240.0;
 
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Page {
     #[default]
     Main,
     Forward,
-    Translation,
-    More,
 }
 
 #[derive(Clone, PartialEq, Eq)]
 pub enum Action {
     Show(Page),
     Reply,
+    CopyMessage,
+    CopyLink,
+    Edit,
     Delete,
     TogglePin,
-    CopyLink,
     MarkUnread,
-    Outlook,
-    OpenTeams,
+    WhoReacted,
     ForwardTo(String),
 }
 
@@ -81,11 +80,6 @@ fn item(
     }
     if matches!(action, Action::Show(Page::Forward)) {
         content = content.push(vertical_separator());
-    }
-    if matches!(
-        action,
-        Action::Show(Page::Forward | Page::Translation | Page::More)
-    ) {
         content = content.push(icon_tone(Icon::ChevronRight, Tone::MenuText, 16.0));
     }
     button(content)
@@ -165,7 +159,16 @@ pub fn view(state: &TeamsApp, message: &GraphMessage) -> Element<'static, AppMes
                     "F",
                     Action::Show(Page::Forward),
                 ))
+                .push(item(
+                    Some(Icon::Copy),
+                    tr("Copy message"),
+                    "",
+                    Action::CopyMessage,
+                ))
                 .push(item(Some(Icon::Link), tr("Copy link"), "", Action::CopyLink));
+            if message_can_edit(message) && state.pending_message_mutation.is_none() {
+                actions = actions.push(item(Some(Icon::Edit), tr("Edit"), "", Action::Edit));
+            }
             if message_can_delete(message) && state.pending_message_mutation.is_none() {
                 actions = actions.push(item(Some(Icon::Delete), tr("Delete"), "Del", Action::Delete));
             }
@@ -187,53 +190,13 @@ pub fn view(state: &TeamsApp, message: &GraphMessage) -> Element<'static, AppMes
                     tr("Mark as unread"),
                     "U",
                     Action::MarkUnread,
-                ))
-                .push(item(
-                    Some(Icon::Mail),
-                    tr("Share to Outlook"),
-                    "",
-                    Action::Outlook,
-                ))
-                .push(item(
-                    Some(Icon::Translate),
-                    tr("Translation"),
-                    "",
-                    Action::Show(Page::Translation),
-                ))
-                .push(separator())
-                .push(item(None, tr("More actions"), "", Action::Show(Page::More)));
-        }
-        Page::More => {
-            actions = actions
-                .push(message_menu_action(
-                    Icon::Copy,
-                    tr("Copy message"),
-                    Some(AppMessage::CopyMessage(id.clone())),
-                    Tone::Text,
-                ))
-                .push(message_menu_action(
-                    Icon::Reaction,
-                    tr("React"),
-                    Some(AppMessage::OpenReactionPicker(id.clone())),
-                    Tone::Text,
                 ));
             if !message.reactions.is_empty() {
-                actions = actions.push(message_menu_action(
-                    Icon::GroupMembers,
+                actions = actions.push(item(
+                    Some(Icon::GroupMembers),
                     tr("Who reacted"),
-                    Some(AppMessage::OpenReactionParticipants(id.clone())),
-                    Tone::Text,
-                ));
-            }
-            if message_can_edit(message) {
-                actions = actions.push(message_menu_action(
-                    Icon::Edit,
-                    tr("Edit"),
-                    state
-                        .pending_message_mutation
-                        .is_none()
-                        .then(|| AppMessage::BeginMessageEdit(id.clone())),
-                    Tone::Text,
+                    "",
+                    Action::WhoReacted,
                 ));
             }
         }
@@ -260,17 +223,6 @@ pub fn view(state: &TeamsApp, message: &GraphMessage) -> Element<'static, AppMes
                 ));
             }
         }
-        Page::Translation => {
-            let prompt = tr("To translate this message, open its menu in Teams on the web.");
-            actions = actions
-                .push(container(text(prompt).size(14).style(ui_text(Tone::MenuText))).padding(10))
-                .push(item(
-                    Some(Icon::External),
-                    tr("Open in Teams on the web"),
-                    "",
-                    Action::OpenTeams,
-                ));
-        }
     }
     panel(actions.into())
 }
@@ -280,13 +232,6 @@ fn message_link(chat: &str, id: &str) -> String {
         "https://teams.microsoft.com/l/message/{}/{}?context=%7B%22contextType%22%3A%22chat%22%7D",
         urlencoding::encode(chat),
         urlencoding::encode(id)
-    )
-}
-
-fn outlook_draft(link: &str) -> String {
-    format!(
-        "https://outlook.office.com/mail/deeplink/compose?body={}",
-        urlencoding::encode(link)
     )
 }
 
@@ -352,12 +297,10 @@ pub fn update(state: &mut TeamsApp, action: Action) -> Task<AppMessage> {
                 .move_to(message_body::editor_cursor_at(&state.draft, end));
             Task::batch([open, edit, state.restore_composer_selection((end, end))])
         }
-        Action::OpenTeams if state.message_menu_page == Page::Translation => {
-            drop(update_inner(state, AppMessage::CloseMessageMenu));
-            update_inner(state, AppMessage::OpenMessageLink(message_link(&chat, &id)))
-        }
         _ if state.message_menu_page != Page::Main => Task::none(),
         Action::Reply => update_inner(state, AppMessage::ReplyToMessage(id)),
+        Action::CopyMessage => update_inner(state, AppMessage::CopyMessage(id)),
+        Action::Edit => update_inner(state, AppMessage::BeginMessageEdit(id)),
         Action::Delete => update_inner(state, AppMessage::RequestMessageDelete(id)),
         Action::TogglePin => {
             let target_pinned = !state.is_message_pinned_in_selected_chat(&id);
@@ -372,14 +315,11 @@ pub fn update(state: &mut TeamsApp, action: Action) -> Task<AppMessage> {
             }
             update_inner(state, AppMessage::CloseMessageMenu)
         }
-        Action::CopyLink | Action::Outlook => {
+        Action::WhoReacted => update_inner(state, AppMessage::OpenReactionParticipants(id)),
+        Action::CopyLink => {
             drop(update_inner(state, AppMessage::CloseMessageMenu));
             let link = message_link(&chat, &id);
-            if action == Action::CopyLink {
-                update_inner(state, AppMessage::CopyPlainText(link))
-            } else {
-                update_inner(state, AppMessage::OpenMessageLink(outlook_draft(&link)))
-            }
+            update_inner(state, AppMessage::CopyPlainText(link))
         }
         _ => Task::none(),
     }
@@ -396,9 +336,16 @@ mod tests {
         assert_eq!(url.host_str(), Some("teams.microsoft.com"));
         assert_eq!(url.path(), "/l/message/19%3Ademo%40thread.v2/42%3F%23%2Fabc");
         assert_eq!(url.query_pairs().next().unwrap().1, r#"{"contextType":"chat"}"#);
-        let outlook = url::Url::parse(&outlook_draft(&link)).unwrap();
-        assert_eq!(outlook.host_str(), Some("outlook.office.com"));
-        assert_eq!(outlook.query_pairs().next().unwrap().1, link);
+    }
+
+    #[test]
+    fn copy_message_action_closes_menu_from_main_page() {
+        let mut state = TeamsApp::from_client_id(String::new());
+        let id = state.messages[0].id.clone();
+        drop(update_inner(&mut state, AppMessage::OpenMessageMenu(id)));
+        assert_eq!(state.message_menu_page, Page::Main);
+        drop(update(&mut state, Action::CopyMessage));
+        assert!(state.message_menu_for.is_none());
     }
 
     #[test]

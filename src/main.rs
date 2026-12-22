@@ -575,13 +575,19 @@ enum AppMessage {
     SetChatListFilter(ChatListFilter),
     ToggleSidebarSection(chat_sidebar::Section),
     ToggleSidebarMenu,
+    ToggleChatMenu(String),
+    CloseChatMenu,
+    SetChatUnread(String, bool),
     SetChatFavorite(String, bool),
+    CopyChatLink(String),
     SidebarLoaded(u64, String, Result<chat_sidebar::Organization, String>),
     SidebarSaved(u64, Result<(), String>),
     ToggleChatActions,
     SetSelectedChatMuted(bool),
+    SetChatMuted(String, bool),
     ChatMuteFinished(u64, String, bool, Result<(), String>),
     SetSelectedChatHidden(bool),
+    SetChatHidden(String, bool),
     ChatHideFinished(u64, String, bool, Result<(), String>),
     HiddenChatCacheSaved(u64, String, bool, Result<(), String>),
     OpenMessageLink(String),
@@ -1060,6 +1066,11 @@ enum AppMessage {
     ConfirmLeaveGroup,
     CancelLeaveGroup,
     GroupLeaveFinished(u64, String, Result<(), String>),
+    RequestLeaveChat(String),
+    ToggleLeaveChatRemoveHistory(bool),
+    CancelLeaveChat,
+    ConfirmLeaveChat,
+    LeaveChatFinished(u64, String, bool, Result<graph::LeaveChatOutcome, String>),
     FocusSearch,
     DismissGlobalSearch,
     ToggleChatListSearch,
@@ -2272,6 +2283,13 @@ struct CalendarCancelPrompt {
 }
 
 #[derive(Clone, Debug)]
+struct LeaveChatDialog {
+    chat_id: String,
+    remove_history: bool,
+    error: Option<String>,
+}
+
+#[derive(Clone, Debug)]
 struct ScheduleEditState {
     local_event_id: String,
     target_event_id: String,
@@ -2612,6 +2630,9 @@ struct TeamsApp {
     saving_group_name: bool,
     group_leave_confirmation: bool,
     leaving_group_chat: Option<String>,
+    chat_menu_for: Option<String>,
+    leave_chat_dialog: Option<LeaveChatDialog>,
+    left_chats: HashSet<String>,
     group_search_query: String,
     group_search_results: Vec<PersonSearchResult>,
     group_search_loading: bool,
@@ -4331,6 +4352,47 @@ impl TeamsApp {
 
     fn chat_person_id(&self, chat: &ChatSummary) -> Option<String> {
         self.chat_person(chat).and_then(avatars::person_id)
+    }
+
+    fn is_left_chat(&self, chat_id: &str) -> bool {
+        if self.left_chats.contains(chat_id) {
+            return true;
+        }
+        let Some(owner) = avatars::person_id(&self.user_id) else {
+            return false;
+        };
+        let messages = if self.chat_messages_loaded_for.as_deref() == Some(chat_id) {
+            Some(self.messages.as_slice())
+        } else {
+            self.conversation_cache
+                .histories()
+                .find(|(id, _)| *id == chat_id)
+                .map(|(_, history)| history.messages.as_slice())
+        };
+        let Some(messages) = messages else {
+            return false;
+        };
+        let mut left = false;
+        for message in messages {
+            match message.system_activity.as_ref() {
+                Some(graph::SystemActivity::RemoveMember { targets, .. })
+                    if targets
+                        .iter()
+                        .any(|(id, _)| avatars::person_id(id).as_deref() == Some(owner.as_str())) =>
+                {
+                    left = true;
+                }
+                Some(graph::SystemActivity::AddMember { targets, .. })
+                    if targets
+                        .iter()
+                        .any(|(id, _)| avatars::person_id(id).as_deref() == Some(owner.as_str())) =>
+                {
+                    left = false;
+                }
+                _ => {}
+            }
+        }
+        left
     }
 
     fn is_self_chat(&self, chat: &ChatSummary) -> bool {
@@ -6384,6 +6446,9 @@ impl TeamsApp {
             saving_group_name: false,
             group_leave_confirmation: false,
             leaving_group_chat: None,
+            chat_menu_for: None,
+            leave_chat_dialog: None,
+            left_chats: HashSet::new(),
             group_search_query: String::new(),
             group_search_results: Vec::new(),
             group_search_loading: false,
@@ -8378,9 +8443,14 @@ impl TeamsApp {
                 }
                 body = body.push(
                     container(quote)
-                        .padding([8, 10])
+                        .padding(iced::Padding {
+                            top: 8.0,
+                            right: 14.0,
+                            bottom: 10.0,
+                            left: 12.0,
+                        })
                         .width(Fill)
-                        .style(quiet_frame(Tone::Canvas, 5.0)),
+                        .style(appearance::reply_card_style(message.is_mine, 6.0)),
                 );
                 }
             }
@@ -8478,6 +8548,8 @@ impl TeamsApp {
             } else {bubble.into()};
             let priority = message_priority_label(message.importance).filter(|_| !message.is_deleted);
             let important = priority.is_some();
+            let mut message_header = column![].spacing(if important { 3 } else { 4 });
+            let mut has_message_header = false;
             let mut message_content = column![].spacing(if important { 3 } else { 6 });
             if !grouped {
                 let author_label: Element<'_, AppMessage> = if !message.is_mine
@@ -8529,8 +8601,11 @@ impl TeamsApp {
                     message_content = message_content.push(
                         container(meta).padding(iced::Padding { right: 22.0, ..Default::default() }),
                     );
-                } else {
+                } else if message.is_mine {
                     message_content = message_content.push(meta);
+                } else {
+                    message_header = message_header.push(meta);
+                    has_message_header = true;
                 }
             }
             let pinned_in_chat = self.shows_chat_conversation()
@@ -8548,7 +8623,8 @@ impl TeamsApp {
                         container(pinned_tag).padding(iced::Padding { right: 22.0, ..Default::default() }),
                     );
                 } else {
-                    message_content = message_content.push(pinned_tag);
+                    message_header = message_header.push(pinned_tag);
+                    has_message_header = true;
                 }
             }
             if message.edited && !message.is_deleted {
@@ -8559,8 +8635,11 @@ impl TeamsApp {
                     message_content = message_content.push(
                         container(edited_label).padding(iced::Padding { right: 22.0, ..Default::default() }),
                     );
-                } else {
+                } else if message.is_mine {
                     message_content = message_content.push(edited_label);
+                } else {
+                    message_header = message_header.push(edited_label);
+                    has_message_header = true;
                 }
             }
             let interactive = !message.is_deleted
@@ -8799,7 +8878,7 @@ impl TeamsApp {
                 } else {
                     self.person_avatar(&sender_names::resolve(&message.author,message.author_id.as_deref(),&reaction_names), message.author_id.as_deref(), appearance::metrics::MESSAGE_AVATAR)
                 };
-                if important {
+                let body_row: Element<'_, AppMessage> = if important {
                     row![face, message_content, priority_bang()]
                         .spacing(appearance::metrics::MESSAGE_AVATAR_GAP)
                         .align_y(Alignment::Center)
@@ -8811,6 +8890,20 @@ impl TeamsApp {
                         .align_y(Alignment::Start)
                         .width(Fill)
                         .into()
+                };
+                if has_message_header {
+                    column![
+                        container(message_header).padding(iced::Padding {
+                            left: appearance::metrics::MESSAGE_LEADING,
+                            ..Default::default()
+                        }),
+                        body_row,
+                    ]
+                    .spacing(if important { 3 } else { 5 })
+                    .width(Fill)
+                    .into()
+                } else {
+                    body_row
                 }
             };
             history = history.push(
@@ -10164,13 +10257,18 @@ impl TeamsApp {
                 .and_then(|millis| chat_time::stamp_millis(millis, chrono::Local::now().fixed_offset()))
                 .unwrap_or_default();
             let card=row![
-                container(space::vertical()).width(3).height(44).style(quote_mark(1.0)),
+                container(space::vertical()).width(3.5).height(44).style(quote_mark(2.0)),
                 column![text(format!("{}  {}",target.author,date)).size(12).style(ui_text(Tone::Muted)),
-                    text(preview_line(&target.excerpt,160)).size(14).style(ui_text(Tone::Text))].spacing(4).width(Fill),
+                    text(preview_line(&target.excerpt,160)).size(14).line_height(1.35).style(ui_text(Tone::Text))].spacing(5).width(Fill),
                 hint(button(text("×").size(22)).padding([0,4]).on_press(AppMessage::ClearReplyTarget)
                     .style(ui_button(Tone::Transparent,Tone::Hover,Tone::Secondary,4.0)),tr("Cancel quoted reply")),
             ].spacing(10).align_y(Alignment::Start);
-            compose=compose.push(container(card).width(Fill).max_width(600).padding(10).style(quiet_frame(Tone::Canvas,4.0)));
+            compose=compose.push(container(card).width(Fill).max_width(580).padding(iced::Padding {
+                top: 8.0,
+                right: 12.0,
+                bottom: 10.0,
+                left: 8.0,
+            }).style(appearance::reply_card_style(false, 6.0)));
         }
         if let Some(target) = self.active_channel_reply_target() {
             let preview = if target.excerpt.is_empty() {
@@ -10836,15 +10934,51 @@ impl TeamsApp {
         {
             content = content.push(meeting_tab_placeholder(self.active_conversation_surface()));
         } else {
+            let left_chat_id = self
+                .shows_chat_conversation()
+                .then(|| self.selected_chat.as_deref())
+                .flatten()
+                .filter(|id| self.is_left_chat(id));
+            let footer: Element<'_, AppMessage> = if let Some(chat_id) = left_chat_id {
+                let hide_pending = self.pending_chat_hide.is_some() || self.pending_chat_mute.is_some();
+                let is_hidden = self
+                    .chats
+                    .iter()
+                    .find(|chat| chat.id == chat_id)
+                    .is_some_and(|chat| chat.hidden == Some(true));
+                let can_hide = !hide_pending && (self.demo_mode || self.session.is_some());
+                let hide_action = button(text(if is_hidden { tr("Show") } else { tr("Hide") }).size(13))
+                    .padding([6, 12])
+                    .on_press_maybe(can_hide.then(|| AppMessage::SetChatHidden(chat_id.to_owned(), !is_hidden)))
+                    .style(ui_button(Tone::Selected, Tone::SelectedHover, Tone::Accent, 6.0));
+                container(
+                    row![
+                        text(tr("You can't send messages because you aren't a member of the chat."))
+                            .size(14)
+                            .style(ui_text(Tone::Muted))
+                            .width(Fill),
+                        hide_action,
+                    ]
+                    .spacing(10)
+                    .align_y(Alignment::Center),
+                )
+                .width(Fill)
+                .max_width(appearance::metrics::COMPOSER_WIDTH)
+                .padding([12, 16])
+                .style(ui_surface(Tone::Composer, true, 8.0))
+                .into()
+            } else {
+                composer
+            };
             let transcript = column![
                 history,
-                container(composer)
+                container(footer)
                     .width(Fill).center_x(Fill)
                     .padding(if compact { iced::Padding::from([8, 12]) } else {
                         iced::Padding {
                             top: 16.0,
                             right: 24.0,
-                            bottom: if has_composer_hint { 8.0 } else { 24.0 },
+                            bottom: if left_chat_id.is_none() && has_composer_hint { 8.0 } else { 24.0 },
                             left: 24.0,
                         }
                     }),
@@ -10852,7 +10986,7 @@ impl TeamsApp {
             .spacing(0)
             .width(Fill)
             .height(Fill);
-            let transcript: Element<'_, AppMessage> = if self.file_drag_hovered && self.draft_key().is_some() {
+            let transcript: Element<'_, AppMessage> = if left_chat_id.is_none() && self.file_drag_hovered && self.draft_key().is_some() {
                 stack![transcript, share_in_chat_overlay()].width(Fill).height(Fill).into()
             } else {
                 transcript.into()
@@ -14419,7 +14553,63 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
             state.chat_organization.toggle(section);
             state.save_chat_organization()
         }
+        AppMessage::ToggleChatMenu(chat_id) => {
+            if state.chat_menu_for.as_deref() == Some(chat_id.as_str()) {
+                state.chat_menu_for = None;
+            } else if state.chats.iter().any(|chat| chat.id == chat_id) {
+                state.chat_menu_for = Some(chat_id);
+                state.message_menu_for = None;
+                state.sidebar_menu_open = false;
+                state.pinned_banner_menu_open = false;
+            }
+            Task::none()
+        }
+        AppMessage::CloseChatMenu => {
+            state.chat_menu_for = None;
+            Task::none()
+        }
+        AppMessage::SetChatUnread(chat_id, unread) => {
+            state.chat_menu_for = None;
+            let Some(summary) = state.chats.iter_mut().find(|chat| chat.id == chat_id) else {
+                return Task::none();
+            };
+            summary.unread = Some(unread);
+            state.unread_state_revision = state.unread_state_revision.wrapping_add(1);
+            if unread {
+                let marker = if state.chat_messages_loaded_for.as_deref() == Some(chat_id.as_str()) {
+                    state.messages.last().map(|m| m.id.clone())
+                } else {
+                    state
+                        .conversation_cache
+                        .histories()
+                        .find(|(id, _)| *id == chat_id.as_str())
+                        .and_then(|(_, history)| history.messages.last().map(|m| m.id.clone()))
+                }
+                .unwrap_or_default();
+                state.manual_unread.insert(chat_id, marker);
+                Task::none()
+            } else {
+                state.manual_unread.remove(&chat_id);
+                if state.selected_chat.as_deref() == Some(chat_id.as_str()) {
+                    mark_chat_read_task(state, &chat_id)
+                } else {
+                    Task::none()
+                }
+            }
+        }
+        AppMessage::CopyChatLink(chat_id) => {
+            state.chat_menu_for = None;
+            if chat_id.trim().is_empty() {
+                return Task::none();
+            }
+            let link = format!(
+                "https://teams.microsoft.com/l/chat/{}/conversations",
+                urlencoding::encode(chat_id.trim())
+            );
+            update_inner(state, AppMessage::CopyPlainText(link))
+        }
         AppMessage::SetChatFavorite(id, enabled) => {
+            state.chat_menu_for = None;
             if (!state.demo_mode && !state.chat_organization_loaded)
                 || !state.chats.iter().any(|chat|chat.id==id && chat.hidden!=Some(true)) {return Task::none();}
             if let Err(error)=state.chat_organization.favorite(&id,enabled) {state.status=error;return Task::none();}
@@ -14446,17 +14636,22 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
             Task::none()
         }
         AppMessage::SetSelectedChatMuted(muted) => {
-            if !state.shows_chat_conversation()
-                || state.pending_chat_mute.is_some()
+            if !state.shows_chat_conversation() {
+                return Task::none();
+            }
+            let Some(chat_id) = state.selected_chat.clone() else {
+                return Task::none();
+            };
+            update_inner(state, AppMessage::SetChatMuted(chat_id, muted))
+        }
+        AppMessage::SetChatMuted(chat_id, muted) => {
+            state.chat_menu_for = None;
+            if state.pending_chat_mute.is_some()
                 || state.pending_chat_hide.is_some()
+                || !state.chats.iter().any(|chat| chat.id == chat_id)
             {
                 return Task::none();
             }
-            let Some(chat_id) = state.selected_chat.clone().filter(|chat_id| {
-                state.chats.iter().any(|chat| chat.id == *chat_id)
-            }) else {
-                return Task::none();
-            };
             if state.demo_mode {
                 if let Some(chat) = state.chats.iter_mut().find(|chat| chat.id == chat_id) {
                     chat.muted = Some(muted);
@@ -14486,38 +14681,45 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
             )
         }
         AppMessage::SetSelectedChatHidden(hidden) => {
-            if !state.shows_chat_conversation()
-                || state.pending_chat_hide.is_some()
+            if !state.shows_chat_conversation() {
+                return Task::none();
+            }
+            let Some(chat_id) = state.selected_chat.clone() else {
+                return Task::none();
+            };
+            update_inner(state, AppMessage::SetChatHidden(chat_id, hidden))
+        }
+        AppMessage::SetChatHidden(chat_id, hidden) => {
+            state.chat_menu_for = None;
+            if state.pending_chat_hide.is_some()
                 || state.pending_chat_mute.is_some()
+                || !state.chats.iter().any(|chat| chat.id == chat_id)
             {
                 return Task::none();
             }
-            let Some(chat_id) = state.selected_chat.clone().filter(|chat_id| {
-                state.chats.iter().any(|chat| chat.id == *chat_id)
-            }) else {
-                return Task::none();
-            };
             if state.demo_mode {
                 if let Some(chat) = state.chats.iter_mut().find(|chat| chat.id == chat_id) {
                     chat.hidden = Some(hidden);
                 }
                 if hidden {
                     state.chat_list_filter = ChatListFilter::Recent;
-                    let next = state
-                        .chats
-                        .iter()
-                        .find(|chat| chat.id != chat_id && chat.hidden != Some(true))
-                        .map(|chat| chat.id.clone());
-                    if let Some(next) = next {
-                        let task = update_inner(state, AppMessage::SelectConversation(next));
-                        state.status = tr("Chat hidden in the demo.").into();
-                        return task;
+                    if state.selected_chat.as_deref() == Some(chat_id.as_str()) {
+                        let next = state
+                            .chats
+                            .iter()
+                            .find(|chat| chat.id != chat_id && chat.hidden != Some(true))
+                            .map(|chat| chat.id.clone());
+                        if let Some(next) = next {
+                            let task = update_inner(state, AppMessage::SelectConversation(next));
+                            state.status = tr("Chat hidden in the demo.").into();
+                            return task;
+                        }
+                        state.pending_reply_origin_navigation = None;
+                        state.selected_chat = None;
+                        state.messages.clear();
+                        state.chat_messages_loaded_for = None;
+                        state.show_conversation_list = true;
                     }
-                    state.pending_reply_origin_navigation = None;
-                    state.selected_chat = None;
-                    state.messages.clear();
-                    state.chat_messages_loaded_for = None;
-                    state.show_conversation_list = true;
                 } else {
                     state.chat_list_filter = ChatListFilter::Recent;
                 }
@@ -21043,6 +21245,7 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
                 && (state.section != Section::Calendar || state.settings_open);
             state.cancel_audio_test();
             state.chat_actions_open = false;
+            state.chat_menu_for = None;
             state.pinned_banner_menu_open = false;
             state.pinned_messages_panel_open = false;
             state.new_message = Default::default();
@@ -21187,6 +21390,7 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
                 state.pending_global_message_jump = None;
             }
             state.chat_actions_open = false;
+            state.chat_menu_for = None;
             state.pinned_banner_menu_open = false;
             state.pinned_messages_panel_open = false;
             state.composer_emoji_open = false;
@@ -22699,6 +22903,116 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
             }
             Task::none()
         }
+        AppMessage::RequestLeaveChat(chat_id) => {
+            state.chat_menu_for = None;
+            if state.leaving_group_chat.is_some()
+                || !state
+                    .chats
+                    .iter()
+                    .any(|chat| chat.id == chat_id && chat.is_group && !graph::is_self_chat_thread(&chat.id))
+                || state.is_left_chat(&chat_id)
+            {
+                return Task::none();
+            }
+            state.leave_chat_dialog = Some(LeaveChatDialog {
+                chat_id,
+                remove_history: false,
+                error: None,
+            });
+            Task::none()
+        }
+        AppMessage::ToggleLeaveChatRemoveHistory(enabled) => {
+            if state.leaving_group_chat.is_none()
+                && let Some(dialog) = state.leave_chat_dialog.as_mut()
+            {
+                dialog.remove_history = enabled;
+                dialog.error = None;
+            }
+            Task::none()
+        }
+        AppMessage::CancelLeaveChat => {
+            if state.leaving_group_chat.is_none() {
+                state.leave_chat_dialog = None;
+            }
+            Task::none()
+        }
+        AppMessage::ConfirmLeaveChat => {
+            if state.leaving_group_chat.is_some() {
+                return Task::none();
+            }
+            let Some(dialog) = state.leave_chat_dialog.clone() else {
+                return Task::none();
+            };
+            if !state
+                .chats
+                .iter()
+                .any(|chat| chat.id == dialog.chat_id && chat.is_group && !graph::is_self_chat_thread(&chat.id))
+            {
+                state.leave_chat_dialog = None;
+                return Task::none();
+            }
+            if state.demo_mode {
+                let outcome = graph::LeaveChatOutcome {
+                    history_removed: dialog.remove_history,
+                    hide_error: None,
+                };
+                return apply_leave_chat_success(state, dialog.chat_id, outcome, true);
+            }
+            let Some(owner) = avatars::person_id(&state.user_id) else {
+                if let Some(active) = state.leave_chat_dialog.as_mut() {
+                    active.error = Some(tr("This account identity cannot leave this chat.").into());
+                }
+                return Task::none();
+            };
+            let Some(session) = state.session.clone() else {
+                if let Some(active) = state.leave_chat_dialog.as_mut() {
+                    active.error = Some(tr("Sign in to leave this chat.").into());
+                }
+                return Task::none();
+            };
+            let epoch = state.session_epoch;
+            let chat_id = dialog.chat_id;
+            let remove_history = dialog.remove_history;
+            let request_chat_id = chat_id.clone();
+            state.leaving_group_chat = Some(chat_id.clone());
+            if let Some(active) = state.leave_chat_dialog.as_mut() {
+                active.error = None;
+            }
+            Task::perform(
+                background::run(move || {
+                    graph::leave_group_chat_with_options(
+                        session,
+                        &request_chat_id,
+                        &owner,
+                        remove_history,
+                    )
+                }),
+                move |result| AppMessage::LeaveChatFinished(epoch, chat_id, remove_history, result),
+            )
+        }
+        AppMessage::LeaveChatFinished(epoch, chat_id, _remove_history, result) => {
+            if epoch != state.session_epoch
+                || state.leaving_group_chat.as_deref() != Some(chat_id.as_str())
+            {
+                return Task::none();
+            }
+            state.leaving_group_chat = None;
+            match result {
+                Ok(outcome) => apply_leave_chat_success(state, chat_id, outcome, false),
+                Err(error) => {
+                    if let Some(dialog) = state
+                        .leave_chat_dialog
+                        .as_mut()
+                        .filter(|dialog| dialog.chat_id == chat_id)
+                    {
+                        dialog.error = Some(error);
+                    } else {
+                        state.status = error;
+                    }
+                    Task::none()
+                }
+            }
+        }
         AppMessage::StartBrowserSignIn | AppMessage::StartSignIn => {
             let client_id = state.client_id.trim().to_owned();
             if client_id.is_empty() {
@@ -22864,6 +23178,7 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
             state.pending_chat_mute = None;
             state.pending_chat_hide = None;
             state.chat_actions_open = false;
+            state.chat_menu_for = None;
             state.pinned_banner_menu_open = false;
             state.pinned_messages_panel_open = false;
             state.pinned_messages_cache.clear();
@@ -23951,6 +24266,14 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
         }
         AppMessage::SendMessage if state.new_conversation_open => update_inner(state, AppMessage::RecipientList(true)),
         AppMessage::SendMessage => {
+            if state.shows_chat_conversation()
+                && state
+                    .selected_chat
+                    .as_deref()
+                    .is_some_and(|chat_id| state.is_left_chat(chat_id))
+            {
+                return Task::none();
+            }
             if let Some(id)=state.editing_message_id.clone() {return update_inner(state,AppMessage::SaveMessageEdit(id));}
             let preparing_document = state
                 .pending_document_stage
@@ -24486,6 +24809,7 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
             state.pending_chat_mute = None;
             state.pending_chat_hide = None;
             state.chat_actions_open = false;
+            state.chat_menu_for = None;
             state.pinned_banner_menu_open = false;
             state.pinned_messages_panel_open = false;
             state.pinned_messages_cache.clear();
@@ -24537,6 +24861,9 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
             state.saving_group_name = false;
             state.group_leave_confirmation = false;
             state.leaving_group_chat = None;
+            state.chat_menu_for = None;
+            state.leave_chat_dialog = None;
+            state.left_chats.clear();
             state.group_search_sequence = state.group_search_sequence.wrapping_add(1);
             state.group_search_query.clear();
             state.group_search_results.clear();
@@ -26404,6 +26731,283 @@ fn discard_draft_dialog() -> Element<'static, AppMessage> {
     .into()
 }
 
+fn apply_leave_chat_success(
+    state: &mut TeamsApp,
+    chat_id: String,
+    outcome: graph::LeaveChatOutcome,
+    demo: bool,
+) -> Task<AppMessage> {
+    state.leave_chat_dialog = None;
+    state.chat_menu_for = None;
+    let was_selected = state.selected_chat.as_deref() == Some(chat_id.as_str());
+    if state.group_details_chat_id.as_deref() == Some(chat_id.as_str()) {
+        state.group_details_open = false;
+        state.group_people_open = false;
+        state.group_details_chat_id = None;
+        state.group_members_dirty = false;
+        state.group_leave_confirmation = false;
+        state.group_details_sequence = state.group_details_sequence.wrapping_add(1);
+        state.group_search_sequence = state.group_search_sequence.wrapping_add(1);
+        state.group_search_query.clear();
+        state.group_search_results.clear();
+        state.group_search_loading = false;
+        state.group_members.clear();
+        state.group_members_loading = false;
+        state.group_details_error = None;
+        state.group_roster_mutation = None;
+    }
+
+    if outcome.history_removed {
+        state.chats.retain(|chat| chat.id != chat_id);
+        state.left_chats.remove(&chat_id);
+        state.manual_unread.remove(&chat_id);
+        let _ = state.conversation_cache.take(&chat_id);
+        let mut save_org_task = Task::none();
+        if state.chat_organization.is_favorite(&chat_id)
+            && state.chat_organization.favorite(&chat_id, false).is_ok()
+        {
+            save_org_task = state.save_chat_organization();
+        }
+        if was_selected {
+            state.remember_draft();
+            state.selected_chat = None;
+            state.messages.clear();
+            state.chat_messages_loaded_for = None;
+            state.loading_messages = false;
+            state.syncing_messages = false;
+            state.history_before = None;
+            state.history_viewport = None;
+            state.pending_history_anchor = None;
+            state.draft.clear();
+            state.draft_selection = None;
+            state.formatting_open = false;
+            state.draft_preview_open = false;
+            state.link_editor_open = false;
+            state.link_target = None;
+            state.link_url.clear();
+            state.chat_actions_open = false;
+        }
+        let next_chat = (was_selected && state.shows_chat_conversation())
+            .then(|| {
+                state
+                    .chats
+                    .iter()
+                    .find(|chat| chat.hidden != Some(true))
+                    .map(|chat| chat.id.clone())
+            })
+            .flatten();
+        let next_task = if let Some(next_chat) = next_chat {
+            update_inner(state, AppMessage::SelectConversation(next_chat))
+        } else {
+            Task::none()
+        };
+        state.status = if demo {
+            tr("You left the chat in the demo.").into()
+        } else {
+            tr("You left the chat.").into()
+        };
+        return Task::batch([save_org_task, next_task]);
+    }
+
+    state.left_chats.insert(chat_id.clone());
+    if demo {
+        let now = chrono::Local::now();
+        let own_id = avatars::person_id(&state.user_id)
+            .unwrap_or_else(|| "00000000-0000-0000-0000-000000000000".to_owned());
+        let own_name = if state.user_name.trim().is_empty() {
+            tr("You").to_owned()
+        } else {
+            state.user_name.clone()
+        };
+        let activity = graph::SystemActivity::RemoveMember {
+            initiator_id: Some(own_id.clone()),
+            initiator_name: Some(own_name.clone()),
+            targets: vec![(own_id, Some(own_name.clone()))],
+        };
+        let names = state.identity_names();
+        let label = format_system_activity(&activity, &state.user_id, &names);
+        let event_message = GraphMessage {
+            id: format!("local:leave:{}", now.timestamp_millis()),
+            author: own_name,
+            body: label.clone(),
+            timestamp: now.to_rfc3339(),
+            date: now.format("%Y-%m-%d").to_string(),
+            time: now.format("%H:%M").to_string(),
+            is_mine: true,
+            system_activity: Some(activity),
+            ..Default::default()
+        };
+        if was_selected {
+            state.messages.push(event_message);
+        } else if let Some(mut history) = state.conversation_cache.take(&chat_id) {
+            history.messages.push(event_message);
+            state.conversation_cache.insert(chat_id.clone(), history);
+        }
+        if let Some(chat) = state.chats.iter_mut().find(|chat| chat.id == chat_id) {
+            chat.preview = label;
+            chat.last_message_time = Some(now.to_rfc3339());
+        }
+    }
+    let refresh_task = if !demo && was_selected && state.shows_chat_conversation() {
+        update_inner(state, AppMessage::RefreshOpenChat)
+    } else {
+        Task::none()
+    };
+    state.status = if let Some(error) = outcome.hide_error {
+        i18n::format(
+            "You left the chat, but its history could not be hidden: {error}",
+            &[("error", &error)],
+        )
+    } else if demo {
+        tr("You left the chat in the demo.").into()
+    } else {
+        tr("You left the chat.").into()
+    };
+    refresh_task
+}
+
+fn leave_chat_dialog(state: &TeamsApp) -> Element<'static, AppMessage> {
+    let Some(dialog) = state.leave_chat_dialog.as_ref() else {
+        return space::vertical().into();
+    };
+    let busy = state.leaving_group_chat.is_some();
+    let checked = dialog.remove_history;
+    let check_box = container(if checked {
+        icon_tone(Icon::Check, Tone::OnPrimary, 14.0)
+    } else {
+        space::vertical().into()
+    })
+    .width(18)
+    .height(18)
+    .center_x(18)
+    .center_y(18)
+    .style(move |theme| container::Style {
+        background: Some(Background::Color(if checked {
+            tone(theme, Tone::Primary)
+        } else {
+            Color::TRANSPARENT
+        })),
+        border: Border::default()
+            .rounded(3.0)
+            .width(1.5)
+            .color(if checked {
+                tone(theme, Tone::Primary)
+            } else {
+                tone(theme, Tone::Secondary)
+            }),
+        ..Default::default()
+    });
+    let checkbox_row = button(
+        row![
+            container(check_box).padding(iced::Padding {
+                top: 2.0,
+                ..Default::default()
+            }),
+            column![
+                text(tr("Remove chat history"))
+                    .size(14)
+                    .style(ui_text(Tone::Text)),
+                text(tr(
+                    "This will remove the chat from your list and search. It only affects you."
+                ))
+                .size(12)
+                .style(ui_text(Tone::Secondary)),
+            ]
+            .spacing(3)
+            .width(Fill),
+        ]
+        .spacing(12)
+        .align_y(Alignment::Start),
+    )
+    .width(Fill)
+    .padding([6, 4])
+    .on_press_maybe((!busy).then_some(AppMessage::ToggleLeaveChatRemoveHistory(!checked)))
+    .style(ui_button(Tone::Transparent, Tone::Hover, Tone::Text, 6.0));
+
+    let cancel = button(text(tr("Cancel")).size(14))
+        .padding([8, 18])
+        .on_press_maybe((!busy).then_some(AppMessage::CancelLeaveChat))
+        .style(|theme, status| {
+            let mut style = ui_button(Tone::Surface, Tone::Hover, Tone::Text, 4.0)(theme, status);
+            style.border = Border::default()
+                .rounded(4.0)
+                .width(1.0)
+                .color(tone(theme, Tone::Border));
+            style
+        });
+    let confirm = button(text(if busy { tr("Leaving…") } else { tr("Leave") }).size(14))
+        .padding([8, 20])
+        .on_press_maybe((!busy).then_some(AppMessage::ConfirmLeaveChat))
+        .style(ui_button(
+            Tone::Primary,
+            Tone::SelectedHover,
+            Tone::OnPrimary,
+            4.0,
+        ));
+
+    let mut body = column![
+        text(tr("Leave this chat?"))
+            .size(20)
+            .font(semibold())
+            .style(ui_text(Tone::Text)),
+        text(tr(
+            "This chat will remain in your list, but you can hide it at any time or remove the chat history now."
+        ))
+        .size(14)
+        .style(ui_text(Tone::Secondary)),
+        checkbox_row,
+    ]
+    .spacing(14);
+    if let Some(error) = &dialog.error {
+        body = body.push(
+            text(error.clone())
+                .size(13)
+                .style(ui_text(Tone::Danger)),
+        );
+    }
+    body = body.push(
+        row![space::horizontal(), cancel, confirm]
+            .spacing(10)
+            .align_y(Alignment::Center),
+    );
+    let card = container(body)
+        .width(480)
+        .padding(24)
+        .style(|theme| container::Style {
+            shadow: iced::Shadow {
+                color: Color::BLACK.scale_alpha(0.45),
+                offset: iced::Vector::new(0.0, 8.0),
+                blur_radius: 24.0,
+            },
+            ..ui_surface(Tone::Surface, true, 8.0)(theme)
+        });
+    let dimmer = mouse_area(
+        container(space::vertical())
+            .width(Fill)
+            .height(Fill)
+            .style(|_| container::Style {
+                background: Some(Background::Color(Color::from_rgba(0.0, 0.0, 0.0, 0.55))),
+                ..container::Style::default()
+            }),
+    );
+    let dimmer: Element<'static, AppMessage> = if busy {
+        dimmer.into()
+    } else {
+        dimmer.on_press(AppMessage::CancelLeaveChat).into()
+    };
+    stack![
+        dimmer,
+        container(card)
+            .width(Fill)
+            .height(Fill)
+            .center_x(Fill)
+            .center_y(Fill),
+    ]
+    .width(Fill)
+    .height(Fill)
+    .into()
+}
+
 fn share_in_chat_overlay() -> Element<'static, AppMessage> {
     let brand = brand_logo(64.0);
     let card = column![
@@ -27144,6 +27748,11 @@ fn view_impl(state: &TeamsApp) -> Element<'_, AppMessage> {
             } else {
                 content
             };
+            let content = if state.leave_chat_dialog.is_some() {
+                stack![content, leave_chat_dialog(state)].width(Fill).height(Fill).into()
+            } else {
+                content
+            };
             // Always keep the outer notification Stack mounted so appearing/expiring
             // toasts never change the widget tag above `content` (which would rebuild
             // the entire subtree and drop focus from the message composer).
@@ -27165,9 +27774,15 @@ fn view_impl(state: &TeamsApp) -> Element<'_, AppMessage> {
             || state.person_card.is_some()
             || state.profile_menu_open
             || state.status_note_open
-            || state.app_menu.surface.is_some(),
+            || state.app_menu.surface.is_some()
+            || state.leave_chat_dialog.is_some()
+            || state.chat_menu_for.is_some(),
         state.message_search_open,
-        if state.draft_discard_for.is_some() {
+        if state.leave_chat_dialog.is_some() {
+            Some(AppMessage::CancelLeaveChat)
+        } else if state.chat_menu_for.is_some() {
+            Some(AppMessage::CloseChatMenu)
+        } else if state.draft_discard_for.is_some() {
             Some(AppMessage::CancelDiscardDraft)
         } else if state.image_viewer.is_some() {
             Some(AppMessage::CloseImageViewer)
@@ -27190,6 +27805,7 @@ fn formatting_escape_action(state: &TeamsApp) -> Option<AppMessage> {
         || state.message_menu_for.is_some() || state.new_conversation_open
         || state.group_details_open || state.image_viewer.is_some() || state.profile_menu_open
         || state.status_note_open || state.person_card.is_some() || state.app_menu.surface.is_some()
+        || state.leave_chat_dialog.is_some() || state.chat_menu_for.is_some()
     { return None; }
     if !state.formatting_open {
         return empty_composer_block_shell(state).then_some(AppMessage::ClearDraftText);
@@ -33858,6 +34474,213 @@ mod tests {
         assert!(state.group_details_open);
         assert!(state.leaving_group_chat.is_none());
         assert_eq!(state.group_details_error.as_deref(), Some("403 Forbidden"));
+    }
+
+    #[test]
+    fn sidebar_leave_chat_without_removing_history_keeps_chat_and_blocks_sending() {
+        let mut state = TeamsApp::from_client_id(String::new());
+        let group_id = "19:squad@thread.v2";
+        let direct_id = "19:direct@thread.v2";
+        state.user_id = "aaaaaaaa-1111-2222-3333-444444444444".into();
+        state.selected_chat = Some(group_id.into());
+        state.chats = vec![
+            ChatSummary {
+                id: group_id.into(),
+                title: "Example Group".into(),
+                is_group: true,
+                ..Default::default()
+            },
+            ChatSummary {
+                id: direct_id.into(),
+                title: "Direct".into(),
+                is_group: false,
+                ..Default::default()
+            },
+        ];
+
+        let _ = update_inner(&mut state, AppMessage::ToggleChatMenu(group_id.into()));
+        assert_eq!(state.chat_menu_for.as_deref(), Some(group_id));
+
+        // Direct chats cannot open the leave dialog.
+        let _ = update_inner(&mut state, AppMessage::RequestLeaveChat(direct_id.into()));
+        assert!(state.leave_chat_dialog.is_none());
+
+        let _ = update_inner(&mut state, AppMessage::RequestLeaveChat(group_id.into()));
+        assert!(state.chat_menu_for.is_none());
+        let dialog = state.leave_chat_dialog.as_ref().expect("leave dialog open");
+        assert_eq!(dialog.chat_id, group_id);
+        assert!(!dialog.remove_history);
+
+        let epoch = state.session_epoch;
+        state.leaving_group_chat = Some(group_id.into());
+        let _ = update_inner(
+            &mut state,
+            AppMessage::LeaveChatFinished(
+                epoch,
+                group_id.into(),
+                false,
+                Ok(graph::LeaveChatOutcome {
+                    history_removed: false,
+                    hide_error: None,
+                }),
+            ),
+        );
+
+        assert!(state.leave_chat_dialog.is_none());
+        assert!(state.leaving_group_chat.is_none());
+        assert!(state.chats.iter().any(|chat| chat.id == group_id));
+        assert!(state.is_left_chat(group_id));
+        assert_eq!(state.selected_chat.as_deref(), Some(group_id));
+        assert_eq!(state.status, "You left the chat.");
+
+        // Sending a message to a left chat is blocked.
+        state.draft = "test".into();
+        let before = state.messages.len();
+        let _ = update_inner(&mut state, AppMessage::SendMessage);
+        assert_eq!(state.messages.len(), before);
+        assert!(!state.sending_message);
+    }
+
+    #[test]
+    fn sidebar_leave_chat_with_remove_history_removes_chat_favorite_and_cache() {
+        let mut state = TeamsApp::from_client_id(String::new());
+        let group_id = "19:squad@thread.v2";
+        let next_id = "19:direct@thread.v2";
+        state.user_id = "aaaaaaaa-1111-2222-3333-444444444444".into();
+        state.selected_chat = Some(group_id.into());
+        state.chats = vec![
+            ChatSummary {
+                id: group_id.into(),
+                title: "Example Group".into(),
+                is_group: true,
+                ..Default::default()
+            },
+            ChatSummary {
+                id: next_id.into(),
+                title: "Direct".into(),
+                is_group: false,
+                ..Default::default()
+            },
+        ];
+        state.chat_organization.favorite(group_id, true).unwrap();
+        state.conversation_cache.insert(
+            group_id.into(),
+            conversation_cache::History {
+                messages: vec![GraphMessage {
+                    id: "m1".into(),
+                    body: "hello".into(),
+                    ..Default::default()
+                }],
+                before: None,
+                viewport: None,
+                follow_tail: true,
+                receipts: Vec::new(),
+            },
+        );
+
+        let _ = update_inner(&mut state, AppMessage::RequestLeaveChat(group_id.into()));
+        let _ = update_inner(&mut state, AppMessage::ToggleLeaveChatRemoveHistory(true));
+        assert!(state.leave_chat_dialog.as_ref().unwrap().remove_history);
+
+        let epoch = state.session_epoch;
+        state.leaving_group_chat = Some(group_id.into());
+        let _ = update_inner(
+            &mut state,
+            AppMessage::LeaveChatFinished(
+                epoch,
+                group_id.into(),
+                true,
+                Ok(graph::LeaveChatOutcome {
+                    history_removed: true,
+                    hide_error: None,
+                }),
+            ),
+        );
+
+        assert!(state.leave_chat_dialog.is_none());
+        assert!(state.chats.iter().all(|chat| chat.id != group_id));
+        assert!(!state.chat_organization.is_favorite(group_id));
+        assert!(state.conversation_cache.take(group_id).is_none());
+        assert_eq!(state.selected_chat.as_deref(), Some(next_id));
+    }
+
+    #[test]
+    fn sidebar_leave_chat_failure_keeps_dialog_open_and_demo_mode_appends_activity() {
+        let mut state = TeamsApp::from_client_id(String::new());
+        state.demo_mode = true;
+        let group_id = state
+            .chats
+            .iter()
+            .find(|chat| chat.is_group)
+            .expect("demo group chat")
+            .id
+            .clone();
+        let _ = update_inner(&mut state, AppMessage::SelectConversation(group_id.clone()));
+        let _ = update_inner(&mut state, AppMessage::RequestLeaveChat(group_id.clone()));
+        let _ = leave_chat_dialog(&state);
+
+        // Simulated server failure preserves the dialog with error text.
+        let epoch = state.session_epoch;
+        state.leaving_group_chat = Some(group_id.clone());
+        let _ = update_inner(
+            &mut state,
+            AppMessage::LeaveChatFinished(epoch, group_id.clone(), false, Err("403 Forbidden".into())),
+        );
+        assert_eq!(
+            state.leave_chat_dialog.as_ref().and_then(|d| d.error.as_deref()),
+            Some("403 Forbidden")
+        );
+        assert!(!state.is_left_chat(&group_id));
+
+        // Demo confirmation succeeds locally, keeps the chat, and appends a RemoveMember activity.
+        let before = state.messages.len();
+        let _ = update_inner(&mut state, AppMessage::ConfirmLeaveChat);
+        assert!(state.leave_chat_dialog.is_none());
+        assert!(state.is_left_chat(&group_id));
+        assert_eq!(state.messages.len(), before + 1);
+        assert!(matches!(
+            state.messages.last().and_then(|m| m.system_activity.as_ref()),
+            Some(graph::SystemActivity::RemoveMember { .. })
+        ));
+    }
+
+    #[test]
+    fn sidebar_chat_menu_actions_target_unselected_chat_without_switching_selection() {
+        let mut state = TeamsApp::from_client_id(String::new());
+        state.demo_mode = true;
+        let selected = state.selected_chat.clone().expect("selected demo chat");
+        let other = state
+            .chats
+            .iter()
+            .find(|chat| chat.id != selected && chat.hidden != Some(true))
+            .expect("other demo chat")
+            .id
+            .clone();
+
+        let _ = update_inner(&mut state, AppMessage::ToggleChatMenu(other.clone()));
+        assert_eq!(state.chat_menu_for.as_deref(), Some(other.as_str()));
+
+        let _ = update_inner(&mut state, AppMessage::SetChatUnread(other.clone(), true));
+        assert!(state.chat_menu_for.is_none());
+        assert_eq!(
+            state.chats.iter().find(|c| c.id == other).and_then(|c| c.unread),
+            Some(true)
+        );
+        assert_eq!(state.selected_chat.as_deref(), Some(selected.as_str()));
+
+        let _ = update_inner(&mut state, AppMessage::SetChatMuted(other.clone(), true));
+        assert_eq!(
+            state.chats.iter().find(|c| c.id == other).and_then(|c| c.muted),
+            Some(true)
+        );
+        assert_eq!(state.selected_chat.as_deref(), Some(selected.as_str()));
+
+        let _ = update_inner(&mut state, AppMessage::SetChatHidden(other.clone(), true));
+        assert_eq!(
+            state.chats.iter().find(|c| c.id == other).and_then(|c| c.hidden),
+            Some(true)
+        );
+        assert_eq!(state.selected_chat.as_deref(), Some(selected.as_str()));
     }
 
     #[test]

@@ -1343,6 +1343,12 @@ fn group_leave_endpoint(service_url: &str, thread_id: &str, owner: &str) -> Resu
     )
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LeaveChatOutcome {
+    pub history_removed: bool,
+    pub hide_error: Option<String>,
+}
+
 pub fn leave_group_chat(
     session: TeamsSession,
     thread_id: &str,
@@ -1362,6 +1368,31 @@ pub fn leave_group_chat(
             })
         },
     ))
+}
+
+pub fn leave_group_chat_with_options(
+    session: TeamsSession,
+    thread_id: &str,
+    owner: &str,
+    remove_history: bool,
+) -> Result<LeaveChatOutcome, String> {
+    leave_group_chat(session.clone(), thread_id, owner)?;
+    if !remove_history {
+        return Ok(LeaveChatOutcome {
+            history_removed: false,
+            hide_error: None,
+        });
+    }
+    match set_chat_hidden(session, thread_id, true) {
+        Ok(()) => Ok(LeaveChatOutcome {
+            history_removed: true,
+            hide_error: None,
+        }),
+        Err(error) => Ok(LeaveChatOutcome {
+            history_removed: false,
+            hide_error: Some(error),
+        }),
+    }
 }
 
 fn agent() -> &'static Agent {

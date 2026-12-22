@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 pub enum Placement {
     Message { outgoing: bool },
     Avatar,
+    ChatRow,
 }
 
 const PROFILE_HOVER_DELAY: Duration = Duration::from_millis(350);
@@ -87,6 +88,38 @@ fn profile_bounds(anchor: Rectangle, size: Size, viewport: Rectangle) -> Rectang
         anchor.x.clamp(4.0, (viewport.width - size.width - 4.0).max(4.0)),
         y.clamp(4.0, (viewport.height - size.height - 4.0).max(4.0)),
     ), size)
+}
+
+fn chat_row_toolbar_bounds(anchor: Rectangle, size: Size, viewport: Rectangle) -> Rectangle {
+    let x = (anchor.x + anchor.width - size.width - 6.0).clamp(
+        viewport.x + 4.0,
+        (viewport.x + viewport.width - size.width).max(viewport.x + 4.0),
+    );
+    let y = (anchor.y + (anchor.height - size.height) * 0.5).clamp(
+        viewport.y,
+        (viewport.y + viewport.height - size.height).max(viewport.y),
+    );
+    Rectangle::new(Point::new(x, y), size)
+}
+
+fn chat_row_popup_bounds(toolbar: Rectangle, size: Size, window: Rectangle) -> Rectangle {
+    let x = toolbar.x.clamp(
+        window.x + 4.0,
+        (window.x + window.width - size.width - 4.0).max(window.x + 4.0),
+    );
+    let below = toolbar.y + toolbar.height + 4.0;
+    let above = toolbar.y - size.height - 4.0;
+    let y = if below + size.height <= window.y + window.height - 4.0 {
+        below
+    } else if above >= window.y + 4.0 {
+        above
+    } else {
+        below.clamp(
+            window.y + 4.0,
+            (window.y + window.height - size.height - 4.0).max(window.y + 4.0),
+        )
+    };
+    Rectangle::new(Point::new(x, y), size)
 }
 
 fn menu_side_x(toolbar: Rectangle, viewport: Rectangle) -> Option<f32> {
@@ -298,17 +331,24 @@ impl<R: renderer::Renderer> overlay::Overlay<AppMessage, Theme, R> for ActionsOv
         let toolbar_rect = match self.placement {
             Placement::Message { outgoing } => toolbar_bounds(self.anchor, toolbar.size(), viewport, outgoing),
             Placement::Avatar => profile_bounds(self.anchor, toolbar.size(), viewport),
+            Placement::ChatRow => chat_row_toolbar_bounds(self.anchor, toolbar.size(), viewport),
         };
         toolbar.move_to_mut(Point::new(toolbar_rect.x, toolbar_rect.y));
         let mut children = vec![toolbar];
         if let Some((popup, tree)) = &mut self.popup {
-            // The expanded picker can escape the history viewport on a small
-            // window; it remains an overlay and never resizes the conversation.
+            // The expanded picker and sidebar chat menus can extend past the
+            // scrollable viewport; they remain overlays and never resize layout.
             let popup_viewport = if self.reaction_picker {
                 Rectangle { x: 0.0, y: 64.0, width: bounds.width, height: (bounds.height - 72.0).max(1.0) }
-            } else { viewport };
+            } else if self.placement == Placement::ChatRow {
+                window
+            } else {
+                viewport
+            };
             let max_height = if self.reaction_picker {
                 (popup_viewport.height - 8.0).clamp(1.0, 448.0)
+            } else if self.placement == Placement::ChatRow {
+                (popup_viewport.height - 8.0).clamp(1.0, 440.0)
             } else {
                 // Keep both the action bar and a scrollable menu accessible on small windows.
                 menu_height_limit(toolbar_rect, popup_viewport)
@@ -317,8 +357,12 @@ impl<R: renderer::Renderer> overlay::Overlay<AppMessage, Theme, R> for ActionsOv
             let mut popup = popup.as_widget_mut().layout(
                 tree, renderer, &layout::Limits::new(Size::ZERO, available),
             );
-            let mut rect = popup_bounds(toolbar_rect, popup.size(), popup_viewport);
-            if !self.reaction_picker && rect.intersects(&toolbar_rect)
+            let mut rect = if self.placement == Placement::ChatRow {
+                chat_row_popup_bounds(toolbar_rect, popup.size(), popup_viewport)
+            } else {
+                popup_bounds(toolbar_rect, popup.size(), popup_viewport)
+            };
+            if !self.reaction_picker && self.placement != Placement::ChatRow && rect.intersects(&toolbar_rect)
                 && let Some(x) = menu_side_x(toolbar_rect, popup_viewport)
             {
                 rect.x = x;
@@ -334,12 +378,17 @@ impl<R: renderer::Renderer> overlay::Overlay<AppMessage, Theme, R> for ActionsOv
         let popup_layout = children.next();
         let on_toolbar = toolbar_uncovered(layout) && cursor.is_over(toolbar.bounds());
         let on_popup = popup_layout.is_some_and(|layout| cursor.is_over(layout.bounds()));
+        let close_popup = || if self.placement == Placement::ChatRow {
+            AppMessage::CloseChatMenu
+        } else {
+            AppMessage::CloseMessageMenu
+        };
         // Never let the hover overlay hide the cursor from the parent scrollable.
         // The popup keeps its own wheel scrolling only when explicitly open.
         if matches!(event, Event::Mouse(mouse::Event::WheelScrolled { .. })) && !on_popup {
             *self.scroll_suppressed = true;
             set_hover(self.hovered, false, shell);
-            if self.popup.is_some() { shell.publish(AppMessage::CloseMessageMenu); }
+            if self.popup.is_some() { shell.publish(close_popup()); }
             return;
         }
         if matches!(event, Event::Mouse(mouse::Event::CursorMoved { .. })) {
@@ -350,15 +399,15 @@ impl<R: renderer::Renderer> overlay::Overlay<AppMessage, Theme, R> for ActionsOv
         }
         if matches!(event, Event::Window(iced::window::Event::Unfocused) | Event::Mouse(mouse::Event::CursorLeft)) {
             set_hover(self.hovered, false, shell);
-            if self.popup.is_some() { shell.publish(AppMessage::CloseMessageMenu); }
+            if self.popup.is_some() { shell.publish(close_popup()); }
         }
         if self.popup.is_some() {
             if matches!(event, Event::Keyboard(iced::keyboard::Event::KeyPressed { key: iced::keyboard::Key::Named(iced::keyboard::key::Named::Escape), .. })) {
-                shell.publish(AppMessage::CloseMessageMenu);
+                shell.publish(close_popup());
                 shell.capture_event();
                 return;
             }
-            if !self.reaction_picker
+            if !self.reaction_picker && self.placement != Placement::ChatRow
                 && let Some(action) = crate::message_menu::shortcut(event)
             {
                 shell.publish(AppMessage::MessageMenu(action));
@@ -366,12 +415,12 @@ impl<R: renderer::Renderer> overlay::Overlay<AppMessage, Theme, R> for ActionsOv
                 return;
             }
             if !on_toolbar && !on_popup && matches!(event, Event::Mouse(mouse::Event::ButtonPressed(_))) {
-                shell.publish(AppMessage::CloseMessageMenu);
+                shell.publish(close_popup());
                 shell.capture_event();
                 return;
             }
             if !on_popup && matches!(event, Event::Mouse(mouse::Event::WheelScrolled { .. })) {
-                shell.publish(AppMessage::CloseMessageMenu);
+                shell.publish(close_popup());
             }
         }
         if let Some(((popup, tree), popup_layout)) = self.popup.as_mut().zip(popup_layout) {
@@ -778,5 +827,79 @@ mod tests {
                 if anchor.y > 400.0 { assert!(popup.y < toolbar.y); }
             }
         }
+    }
+
+    #[test]
+    fn chat_row_toolbar_is_right_aligned_and_popup_extends_into_window() {
+        let sidebar = Rectangle { x: 64.0, y: 120.0, width: 320.0, height: 600.0 };
+        let window = Rectangle { x: 0.0, y: 0.0, width: 1280.0, height: 800.0 };
+        let row = Rectangle { x: 84.0, y: 260.0, width: 292.0, height: 64.0 };
+        let toolbar = chat_row_toolbar_bounds(row, Size::new(56.0, 56.0), sidebar);
+        assert!(toolbar.is_within(&sidebar));
+        assert!((toolbar.x + toolbar.width - (row.x + row.width - 6.0)).abs() < 0.5);
+        assert!((toolbar.y - (row.y + 4.0)).abs() < 0.5);
+
+        let popup = chat_row_popup_bounds(toolbar, Size::new(240.0, 280.0), window);
+        assert!(popup.is_within(&window));
+        // Extends past the right edge of the sidebar onto the main canvas.
+        assert!(popup.x + popup.width > sidebar.x + sidebar.width);
+        assert!(popup.y > toolbar.y + toolbar.height);
+
+        let bottom_row = Rectangle { x: 84.0, y: 690.0, width: 292.0, height: 64.0 };
+        let bottom_toolbar = chat_row_toolbar_bounds(bottom_row, Size::new(56.0, 56.0), window);
+        let flipped = chat_row_popup_bounds(bottom_toolbar, Size::new(240.0, 280.0), window);
+        assert!(flipped.is_within(&window));
+        assert!(flipped.y + flipped.height < bottom_toolbar.y);
+    }
+
+    #[test]
+    fn chat_row_escape_and_outside_click_close_chat_menu_without_message_shortcuts() {
+        use iced::keyboard::{Event as KeyEvent, Key, Location, Modifiers, key::{Named, Physical}};
+        let mut widget: Actions<'_, ()> = Actions {
+            base: Space::new().width(292).height(64).into(),
+            build_toolbar: Box::new(|| Space::new().width(56).height(56).into()),
+            toolbar: None,
+            popup: Some(Space::new().width(240).height(220).into()),
+            context: "chat-row:19:group@thread.v2".into(),
+            placement: Placement::ChatRow,
+            enabled: true,
+            force_visible: true,
+            reaction_picker: false,
+        };
+        let mut tree = Tree::new(&widget as &dyn Widget<AppMessage, Theme, ()>);
+        let mut node = widget.layout(&mut tree, &(), &layout::Limits::new(Size::ZERO, VIEWPORT.size()));
+        node.move_to_mut(Point::new(20.0, 120.0));
+
+        // Message-menu shortcut 'u' must not fire for ChatRow popups.
+        let key_u = Event::Keyboard(KeyEvent::KeyPressed {
+            key: Key::Character("u".into()),
+            modified_key: Key::Character("u".into()),
+            physical_key: Physical::Unidentified(iced::keyboard::key::NativeCode::Unidentified),
+            location: Location::Standard,
+            modifiers: Modifiers::empty(),
+            text: None,
+            repeat: false,
+        });
+        let (messages, captured) = update_overlay(&mut widget, &mut tree, &node, Point::new(260.0, 150.0), key_u);
+        assert!(!captured);
+        assert!(messages.is_empty());
+
+        let escape = Event::Keyboard(KeyEvent::KeyPressed {
+            key: Key::Named(Named::Escape),
+            modified_key: Key::Named(Named::Escape),
+            physical_key: Physical::Unidentified(iced::keyboard::key::NativeCode::Unidentified),
+            location: Location::Standard,
+            modifiers: Modifiers::empty(),
+            text: None,
+            repeat: false,
+        });
+        let (messages, captured) = update_overlay(&mut widget, &mut tree, &node, Point::new(260.0, 150.0), escape);
+        assert!(captured);
+        assert!(matches!(messages.as_slice(), [AppMessage::CloseChatMenu]));
+
+        let outside = Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left));
+        let (messages, captured) = update_overlay(&mut widget, &mut tree, &node, Point::new(10.0, 10.0), outside);
+        assert!(captured);
+        assert!(matches!(messages.as_slice(), [AppMessage::CloseChatMenu]));
     }
 }

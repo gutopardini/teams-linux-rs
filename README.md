@@ -81,6 +81,14 @@ LK_CUSTOM_WEBRTC="$(scripts/prepare-libwebrtc.sh)" &&
   python3 scripts/install-desktop.py
 ```
 
+To build and install as a **Flatpak** (recommended on rolling/newer distros so
+the binary links against `org.gnome.Platform//50`'s glibc and OpenSSL 3 instead
+of the host libraries):
+
+```sh
+scripts/install-flatpak.sh
+```
+
 Open **Teams Linux** from your application menu. Work-account sign-in uses
 the GTK3 and WebKitGTK 4.1 runtimes. See the [sign-in documentation](docs/auth-port.md)
 for the authentication flow and device-code option.

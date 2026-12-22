@@ -494,7 +494,8 @@ fn chat_row_in(
         format!("{}\n{}", chat.title, preview)
     };
     let chat_details = column![heading, preview_row].spacing(2).width(Fill);
-    button(row![
+    let menu_open = state.chat_menu_for.as_deref() == Some(chat.id.as_str());
+    let row_button = button(row![
         sidebar_avatar(state, chat),
         hint(chat_details, accessibility_hint),
     ].spacing(12).align_y(Alignment::Center))
@@ -503,12 +504,140 @@ fn chat_row_in(
         .padding(iced::Padding { top: 8.0, right: 12.0, bottom: 8.0, left: 20.0 })
         .on_press(AppMessage::SelectConversation(chat.id.clone()))
         .style(ui_button(
-            if selected { Tone::Selected } else { Tone::Transparent },
+            if selected {
+                if menu_open { Tone::SelectedHover } else { Tone::Selected }
+            } else if menu_open {
+                Tone::Hover
+            } else {
+                Tone::Transparent
+            },
             if selected { Tone::SelectedHover } else { Tone::Hover },
             Tone::Text,
             7.0,
-        ))
-        .into()
+        ));
+    let chat_id = chat.id.clone();
+    let mask_tone = if selected { Tone::SelectedHover } else { Tone::Hover };
+    let build_more = move || {
+        let more_button = hint(
+            button(icon_tone(Icon::More, Tone::Text, 18.0))
+                .padding([6, 8])
+                .on_press(AppMessage::ToggleChatMenu(chat_id.clone()))
+                .style(ui_button(
+                    if menu_open { Tone::Selected } else { Tone::Transparent },
+                    Tone::Selected,
+                    Tone::Text,
+                    6.0,
+                )),
+            tr("Chat options"),
+        );
+        container(more_button)
+            .width(56.0)
+            .height(CHAT_ROW_HEIGHT - 8.0)
+            .align_x(Alignment::End)
+            .align_y(Alignment::Center)
+            .padding(iced::Padding { right: 6.0, ..Default::default() })
+            .style(ui_surface(mask_tone, false, 6.0))
+            .into()
+    };
+    let popup = menu_open.then(|| chat_row_menu(state, chat));
+    let hover_enabled = !(state.group_details_open
+        || state.new_conversation_open
+        || state.image_viewer.is_some()
+        || state.profile_menu_open
+        || state.person_card.is_some()
+        || state.app_menu.surface.is_some()
+        || state.leave_chat_dialog.is_some()
+        || state.draft_discard_for.is_some())
+        && (state.chat_menu_for.is_none() || menu_open);
+    message_actions::view(
+        row_button,
+        build_more,
+        popup,
+        message_actions::Config {
+            context: format!("chat-row:{}", chat.id),
+            placement: message_actions::Placement::ChatRow,
+            enabled: hover_enabled,
+            force_visible: menu_open,
+            reaction_picker: false,
+        },
+    )
+}
+
+fn chat_menu_item(
+    icon: Icon,
+    label: &'static str,
+    action: Option<AppMessage>,
+) -> Element<'static, AppMessage> {
+    let icon_color = if action.is_some() { Tone::MenuText } else { Tone::Muted };
+    let text_color = if action.is_some() { Tone::MenuText } else { Tone::Muted };
+    button(
+        row![
+            icon_tone(icon, icon_color, 18.0),
+            text(label).size(14).width(Fill),
+        ]
+        .spacing(10)
+        .align_y(Alignment::Center),
+    )
+    .width(Fill)
+    .padding([8, 10])
+    .on_press_maybe(action)
+    .style(ui_button(Tone::Transparent, Tone::Hover, text_color, 4.0))
+    .into()
+}
+
+fn chat_row_menu(state: &TeamsApp, chat: &ChatSummary) -> Element<'static, AppMessage> {
+    let mut items = column![].width(Fill);
+    let unread = chat.unread == Some(true);
+    items = items.push(chat_menu_item(
+        Icon::Unread,
+        if unread { tr("Mark as read") } else { tr("Mark as unread") },
+        Some(AppMessage::SetChatUnread(chat.id.clone(), !unread)),
+    ));
+    if chat.hidden != Some(true) && (state.demo_mode || state.chat_organization_loaded) {
+        let is_favorite = state.chat_organization.is_favorite(&chat.id);
+        items = items.push(chat_menu_item(
+            Icon::Star,
+            if is_favorite {
+                tr("Remove from favorites")
+            } else {
+                tr("Add to favorites")
+            },
+            Some(AppMessage::SetChatFavorite(chat.id.clone(), !is_favorite)),
+        ));
+    }
+    let has_pending_chat_mutation = state.pending_chat_mute.is_some() || state.pending_chat_hide.is_some();
+    let can_mutate_chat = !has_pending_chat_mutation && (state.demo_mode || state.session.is_some());
+    let is_muted = chat.muted == Some(true);
+    items = items.push(chat_menu_item(
+        if is_muted { Icon::Activity } else { Icon::Muted },
+        if is_muted { tr("Unmute") } else { tr("Mute") },
+        can_mutate_chat.then(|| AppMessage::SetChatMuted(chat.id.clone(), !is_muted)),
+    ));
+    if !chat.id.is_empty() && !graph::is_self_chat_thread(&chat.id) {
+        items = items.push(chat_menu_item(
+            Icon::Link,
+            tr("Copy link"),
+            Some(AppMessage::CopyChatLink(chat.id.clone())),
+        ));
+    }
+    items = items.push(container(crate::divider()).padding([4, 0]));
+    if chat.is_group && !graph::is_self_chat_thread(&chat.id) && !state.is_left_chat(&chat.id) {
+        let can_leave = state.leaving_group_chat.is_none()
+            && (state.demo_mode
+                || (state.session.is_some() && avatars::person_id(&state.user_id).is_some()));
+        items = items.push(chat_menu_item(
+            Icon::LeaveChat,
+            tr("Leave"),
+            can_leave.then(|| AppMessage::RequestLeaveChat(chat.id.clone())),
+        ));
+    }
+    let is_hidden = chat.hidden == Some(true);
+    items = items.push(chat_menu_item(
+        if is_hidden { Icon::Eye } else { Icon::HideChat },
+        if is_hidden { tr("Show") } else { tr("Hide") },
+        can_mutate_chat.then(|| AppMessage::SetChatHidden(chat.id.clone(), !is_hidden)),
+    ));
+    message_menu::panel(items.into())
 }
 
 /// Directory fields the host can supply today. Manager, org chart and LinkedIn
@@ -838,7 +967,9 @@ fn sidebar_avatar(state: &TeamsApp, chat: &ChatSummary) -> Element<'static, AppM
         context: chat.id.clone(),
         placement: message_actions::Placement::Avatar,
         enabled: !(state.group_details_open || state.new_conversation_open || state.image_viewer.is_some()
-            || state.profile_menu_open || state.person_card.is_some() || state.app_menu.surface.is_some()),
+            || state.profile_menu_open || state.person_card.is_some() || state.app_menu.surface.is_some()
+            || state.chat_menu_for.is_some() || state.leave_chat_dialog.is_some()
+            || state.draft_discard_for.is_some()),
         force_visible: state.demo_mode && chat.id == "chat-ana"
             && std::env::args().any(|arg| arg == "--avatar-card-demo"),
         reaction_picker: false,

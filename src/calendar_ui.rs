@@ -330,8 +330,8 @@ pub fn view(state: &TeamsApp) -> Element<'static, AppMessage> {
                 .into()
         } else {
             selected_event.map(|event|{
-                let card_width=470.0_f32.min((size.width-32.0).max(1.0));
-                let card_height=(size.height-112.0).clamp(160.0,580.0);
+                let card_width=380.0_f32.min((size.width-32.0).max(1.0));
+                let card_height=(size.height-132.0).clamp(160.0,540.0);
                 let menu_panels = match state.calendar_event_menu {
                     Some(crate::CalendarEventMenu::Scope { .. }) => 3.0,
                     Some(crate::CalendarEventMenu::Cancel | crate::CalendarEventMenu::Edit) => 2.0,
@@ -355,9 +355,10 @@ pub fn view(state: &TeamsApp) -> Element<'static, AppMessage> {
                 ];
                 if event.can_edit() && !cancelling && note.is_none() {
                     if let Some(menu) = state.calendar_event_menu {
+                        let menu_y = (at.y + 132.0).min((size.height - 160.0).max(16.0));
                         layers.push(
                             container(iced::widget::opaque(event_action_menus(event, menu)))
-                                .padding(iced::Padding { top: at.y + 92.0, left: menu_x, ..Default::default() })
+                                .padding(iced::Padding { top: menu_y, left: menu_x, ..Default::default() })
                                 .width(Fill)
                                 .height(Fill)
                                 .into(),
@@ -436,6 +437,28 @@ fn capitalize_first(value: &str) -> String {
     }
 }
 
+fn event_start_clock(event: &CalendarEvent) -> Option<String> {
+    event
+        .time_range()
+        .and_then(|range| range.split(['–', '-']).next().map(|s| s.trim().to_owned()))
+        .filter(|value| !value.is_empty())
+}
+
+fn event_duration_label(event: &CalendarEvent) -> Option<String> {
+    let range = event.time_range()?;
+    let (start, end) = range.split_once('–').or_else(|| range.split_once('-'))?;
+    let start_min = calendar::clock_minutes(start.trim())?;
+    let end_min = calendar::clock_minutes(end.trim())?;
+    let minutes = end_min.checked_sub(start_min).filter(|m| *m > 0)?;
+    let hours = minutes / 60;
+    let rem = minutes % 60;
+    Some(match (hours, rem) {
+        (h, 0) => format!("({h}h)"),
+        (0, m) => format!("({m}m)"),
+        (h, m) => format!("({h}h {m}m)"),
+    })
+}
+
 fn event_button(
     event: &CalendarEvent,
     height: f32,
@@ -447,45 +470,89 @@ fn event_button(
     } else {
         event.subject.clone()
     };
-    let mut label = column![
-        text(subject)
-            .size(13)
-            .font(semibold())
-            .line_height(1.2)
-            .style(ui_text(Tone::Text))
-    ]
-    .spacing(2);
-    if height >= 44.0 {
-        if let Some(organizer) = event.organizer.as_deref().filter(|v| !v.trim().is_empty()) {
-            label = label.push(text(organizer.to_owned()).size(11).style(ui_text(Tone::Secondary)));
-        } else if let Some(range) = event.time_range() {
-            label = label.push(text(range).size(11).style(ui_text(Tone::Secondary)));
+    let start_clock = event_start_clock(event);
+    let location = event
+        .location
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(str::to_owned)
+        .or_else(|| event.is_online.then(|| tr("Microsoft Teams meeting").to_owned()));
+    let label: Element<'static, AppMessage> = if height < 44.0 {
+        let mut inline = row![].spacing(5).align_y(Alignment::Center);
+        if let Some(clock) = start_clock {
+            inline = inline.push(text(clock).size(12).style(ui_text(Tone::Secondary)));
         }
-    }
-    if height >= 76.0 {
-        if event.organizer.as_deref().is_some_and(|v| !v.trim().is_empty()) {
-            if let Some(range) = event.time_range() {
-                label = label.push(text(range).size(10).style(ui_text(Tone::Muted)));
-            }
+        inline = inline.push(
+            text(subject)
+                .size(12)
+                .font(semibold())
+                .style(ui_text(Tone::Text)),
+        );
+        if let Some(loc) = location {
+            inline = inline.push(
+                text(format!("· {loc}"))
+                    .size(12)
+                    .style(ui_text(Tone::Secondary)),
+            );
         }
-    }
-    let content = container(label).clip(true).height(Fill).width(Fill);
+        container(inline).clip(true).center_y(Fill).width(Fill).into()
+    } else {
+        let mut col = column![
+            text(subject)
+                .size(13)
+                .font(semibold())
+                .line_height(1.2)
+                .style(ui_text(Tone::Text))
+        ]
+        .spacing(2);
+        let subtitle = match (start_clock, location) {
+            (Some(clock), Some(loc)) => Some(format!("{clock} · {loc}")),
+            (Some(clock), None) => event
+                .time_range()
+                .or(Some(clock)),
+            (None, Some(loc)) => Some(loc),
+            (None, None) => event
+                .organizer
+                .as_deref()
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+                .map(str::to_owned),
+        };
+        if let Some(subtitle) = subtitle {
+            col = col.push(text(subtitle).size(11).style(ui_text(Tone::Secondary)));
+        }
+        container(col).clip(true).height(Fill).width(Fill).into()
+    };
     hint(
         button(
             container(
                 row![
-                    container(space::vertical())
-                        .width(4)
-                        .height(Fill)
-                        .style(ui_surface(Tone::Accent, false, 2.0)),
-                    container(content).width(Fill).height(Fill).padding([4, 8])
+                    container(
+                        container(space::vertical())
+                            .width(4)
+                            .height(Fill)
+                            .style(ui_surface(
+                                if cancelled { Tone::Muted } else { Tone::Accent },
+                                false,
+                                2.0,
+                            ))
+                    )
+                    .padding(iced::Padding {
+                        top: 4.0,
+                        bottom: 4.0,
+                        left: 5.0,
+                        right: 0.0,
+                    })
+                    .height(Fill),
+                    container(label).width(Fill).height(Fill).padding([5, 8])
                 ]
                 .spacing(0),
             )
             .width(Fill)
             .height(Fill)
             .clip(true)
-            .style(ui_surface(Tone::Transparent, false, 8.0)),
+            .style(ui_surface(Tone::Transparent, false, 6.0)),
         )
         .width(Fill)
         .height(height.max(18.0))
@@ -500,16 +567,24 @@ fn event_button(
                 } else {
                     Tone::CalendarEvent
                 },
-                Tone::SelectedHover,
+                if cancelled {
+                    Tone::Hover
+                } else {
+                    Tone::CalendarSelectedEvent
+                },
                 Tone::Text,
-                8.0,
+                6.0,
             )(theme, status);
             style.border = iced::Border::default()
-                .rounded(8)
+                .rounded(6)
                 .width(if selected || cancelled { 1.0 } else { 0.0 })
                 .color(crate::appearance::tone(
                     theme,
-                    if selected { Tone::Accent } else if cancelled { Tone::Border } else { Tone::Accent },
+                    if selected {
+                        Tone::Accent
+                    } else {
+                        Tone::Border
+                    },
                 ));
             style
         }),
@@ -570,7 +645,7 @@ fn week(state: &Model) -> Element<'static, AppMessage> {
                 text(format!("{:02}", date.day()))
                     .size(20)
                     .font(if today { semibold() } else { crate::typography::regular() })
-                    .style(ui_text(if today { Tone::Accent } else { Tone::Secondary })),
+                    .style(ui_text(Tone::Accent)),
                 text(weekday_label)
                     .size(12)
                     .style(ui_text(if today { Tone::Accent } else { Tone::Muted })),
@@ -857,7 +932,7 @@ fn details_position(viewport:iced::Size,sidebar:f32,day:Option<i64>,days:i64,car
         let right=left+width+4.;
         if right<=max_x {right}else{left-card.width-4.}
     }).unwrap_or((viewport.width-card.width)/2.).clamp(16.,max_x);
-    iced::Point::new(x,92.0_f32.min((viewport.height-card.height-16.).max(16.)))
+    iced::Point::new(x,116.0_f32.min((viewport.height-card.height-16.).max(16.)))
 }
 fn detail_when(event:&CalendarEvent)->String {
     let date=event.date_key().and_then(|key|chrono::NaiveDate::parse_from_str(&key,"%Y-%m-%d").ok()).map(|date|{
@@ -1019,71 +1094,80 @@ fn cancel_note_editor(note: &str) -> Element<'static, AppMessage> {
 }
 
 fn details(event:&CalendarEvent,now:chrono::DateTime<Local>,can_chat:bool,removing:bool,cancelling:bool,cancel_note:Option<&str>,remove_error:Option<&str>,width:f32,height:f32)->Element<'static,AppMessage> {
-    let when=detail_when(event);
-    let mut heading=column![row![text(event.subject.clone()).size(24).font(semibold()).width(Fill),
-        hint(button(icon_tone(Icon::Dismiss,Tone::Secondary,18.0)).padding(5).on_press(AppMessage::CloseCalendarEvent)
-            .style(ui_button(Tone::Transparent,Tone::Hover,Tone::Text,14.0)),tr("Close details (Esc)"))].spacing(12).align_y(Alignment::Start)].spacing(12);
-    if let Some(label)=event.temporal_label(now){heading=heading.push(row![icon_tone(Icon::Clock,if event.cancelled{Tone::Danger}else{Tone::Accent},12.),text(label).size(14).style(ui_text(if event.cancelled{Tone::Danger}else{Tone::Accent}))].spacing(5).align_y(Alignment::Center));}
-    let mut actions=row![].spacing(8).align_y(Alignment::Center);
-    if let Some(link)=event.join_url.as_ref().filter(|link|!event.cancelled&&calendar::valid_teams_join_url(link)) {
-        actions=actions.push(button(row![icon_tone(Icon::Camera,Tone::CalendarButtonText,16.),text(tr("Join meeting")).size(14).font(semibold())].spacing(6).align_y(Alignment::Center))
-            .padding([8,16]).on_press(AppMessage::OpenCalendarMeeting(link.clone())).style(ui_button(Tone::CalendarAccent,Tone::SelectedHover,Tone::CalendarButtonText,18.0)));
-    }
-    let secondary_outline = |theme: &iced::Theme, status| {
-        let mut style = ui_button(Tone::Transparent, Tone::Hover, Tone::Text, 18.0)(theme, status);
-        style.border = iced::Border::default()
-            .rounded(18)
-            .width(1)
-            .color(crate::appearance::tone(theme, Tone::MenuBorder));
-        style
+    let when = match (detail_when(event), event_duration_label(event)) {
+        (w, Some(dur)) if !w.is_empty() => format!("{w} {dur}"),
+        (w, _) => w,
     };
-    if event.cancelled {
-        actions = actions.push(
-            button(
-                text(if removing {
-                    tr("Removing…")
-                } else {
-                    tr("Remove event")
-                })
-                .size(14)
-                .font(semibold()),
-            )
-            .padding([8, 16])
-            .on_press_maybe((!removing).then_some(AppMessage::RemoveCalendarEvent(event.id.clone())))
-            .style(secondary_outline),
+    let accent_pill = container(space::vertical())
+        .width(4)
+        .height(22)
+        .style(ui_surface(
+            if event.cancelled { Tone::Danger } else { Tone::Accent },
+            false,
+            2.0,
+        ));
+    let title_row = row![
+        container(accent_pill).padding(iced::Padding { top: 2.0, ..Default::default() }),
+        text(event.subject.clone())
+            .size(18)
+            .font(semibold())
+            .style(ui_text(Tone::Text))
+            .width(Fill),
+        hint(
+            button(icon_tone(Icon::Dismiss, Tone::Secondary, 16.0))
+                .padding(5)
+                .on_press(AppMessage::CloseCalendarEvent)
+                .style(ui_button(Tone::Transparent, Tone::Hover, Tone::Text, 6.0)),
+            tr("Close details (Esc)"),
+        ),
+    ]
+    .spacing(10)
+    .align_y(Alignment::Center);
+    let section = |icon, value: String| {
+        row![
+            container(icon_tone(icon, Tone::Muted, 16.0))
+                .width(20)
+                .padding(iced::Padding { top: 2.0, ..Default::default() }),
+            text(value)
+                .size(13)
+                .style(ui_text(Tone::Secondary))
+                .width(Fill),
+        ]
+        .spacing(10)
+        .align_y(Alignment::Start)
+    };
+    let mut body = column![title_row].spacing(12);
+    if let Some(label) = event
+        .temporal_label(now)
+        .filter(|label| event.cancelled || *label == "Agora")
+    {
+        body = body.push(
+            row![
+                icon_tone(
+                    Icon::Clock,
+                    if event.cancelled { Tone::Danger } else { Tone::Accent },
+                    12.0,
+                ),
+                text(label)
+                    .size(12)
+                    .font(semibold())
+                    .style(ui_text(if event.cancelled { Tone::Danger } else { Tone::Accent })),
+            ]
+            .spacing(5)
+            .align_y(Alignment::Center),
         );
     }
-    if can_chat && !event.cancelled {
-        actions=actions.push(button(row![icon_tone(Icon::Chat,Tone::Text,16.),text("Chat").size(14).font(semibold())].spacing(6).align_y(Alignment::Center)).padding([8,16]).on_press(AppMessage::OpenCalendarEventChat(event.id.clone())).style(secondary_outline));
+    let mut meta = column![].spacing(8);
+    if !when.is_empty() {
+        meta = meta.push(section(Icon::Clock, when));
     }
-    if cancelling {
-        actions = actions.push(text(tr("Canceling…")).size(14).style(ui_text(Tone::Secondary)));
+    if let Some(location) = event.location.as_ref().filter(|v| !v.trim().is_empty()) {
+        meta = meta.push(section(Icon::Location, location.clone()));
+    } else if event.is_online {
+        meta = meta.push(section(Icon::Location, tr("Microsoft Teams meeting").into()));
     }
-    if event.can_edit() && !cancelling {
-        actions = actions.push(
-            hint(
-                button(icon_tone(Icon::More, Tone::Text, 16.))
-                    .padding([8, 11])
-                    .on_press(AppMessage::ToggleCalendarEventMenu)
-                    .style(secondary_outline),
-                tr("More options"),
-            ),
-        );
-    }
-    heading = heading.push(actions.wrap());
-    if let Some(note) = cancel_note {
-        heading = heading.push(cancel_note_editor(note));
-    }
-    if let Some(error) = remove_error {
-        heading = heading.push(text(error.to_owned()).size(13).style(ui_text(Tone::Danger)));
-    }
-    let section=|icon,value:String|row![container(icon_tone(icon,Tone::Secondary,20.)).width(24),text(value).size(16).style(ui_text(Tone::Text)).width(Fill)].spacing(10).align_y(Alignment::Start);
-    let mut body=column![heading,crate::divider()].spacing(20);
-    if !when.is_empty(){body=body.push(section(Icon::Clock,when));}
-    if let Some(location)=event.location.as_ref().filter(|v|!v.trim().is_empty()) {body=body.push(section(Icon::Location,location.clone()));}
-    else if event.is_online{body=body.push(section(Icon::Location,tr("Microsoft Teams meeting").into()));}
-    if let Some(organizer)=event.organizer.as_ref().filter(|v|!v.trim().is_empty()) {
-        body=body.push(crate::divider()).push(section(Icon::GroupMembers,crate::i18n::format("Organizer · {name}", &[("name", organizer)])));
+    if let Some(organizer) = event.organizer.as_ref().filter(|v| !v.trim().is_empty()) {
+        meta = meta.push(section(Icon::GroupMembers, organizer.clone()));
     }
     if !event.attendees.is_empty() {
         let names = event
@@ -1104,7 +1188,7 @@ fn details(event:&CalendarEvent,now:chrono::DateTime<Local>,can_chat:bool,removi
         } else {
             String::new()
         };
-        body = body.push(section(
+        meta = meta.push(section(
             Icon::GroupMembers,
             crate::i18n::format(
                 "Attendees ({count}) · {names}",
@@ -1115,12 +1199,123 @@ fn details(event:&CalendarEvent,now:chrono::DateTime<Local>,can_chat:bool,removi
             ),
         ));
     }
-    if let Some(preview)=event.preview.as_ref().filter(|v|!v.trim().is_empty()) {
-        body=body.push(crate::divider()).push(section(Icon::Description,crate::preview_line(preview,480)));
+    body = body.push(meta);
+    if let Some(preview) = event.preview.as_ref().filter(|v| !v.trim().is_empty()) {
+        body = body
+            .push(crate::divider())
+            .push(section(Icon::Description, crate::preview_line(preview, 480)));
     }
-    container(column![container(space::horizontal()).height(4).width(Fill).style(ui_surface(Tone::Accent,false,0.0)),
-        container(scrollable(container(body).padding(iced::Padding{right:10.,..Default::default()})).height(iced::Length::Shrink).style(ui_scroll).direction(crate::scroll_axis())).padding(20).width(Fill).max_height((height-4.).max(1.)),
-    ]).width(width).max_height(height).clip(true).style(|theme|{let mut style=ui_surface(Tone::Surface,true,12.0)(theme);style.shadow=iced::Shadow{color:iced::Color::BLACK.scale_alpha(0.32),offset:iced::Vector::new(0.,6.),blur_radius:20.};style}).into()
+    let secondary_outline = |theme: &iced::Theme, status| {
+        let mut style = ui_button(Tone::Transparent, Tone::Hover, Tone::Text, 6.0)(theme, status);
+        style.border = iced::Border::default()
+            .rounded(6)
+            .width(1)
+            .color(crate::appearance::tone(theme, Tone::MenuBorder));
+        style
+    };
+    let mut actions = row![].spacing(8).align_y(Alignment::Center);
+    if let Some(link) = event
+        .join_url
+        .as_ref()
+        .filter(|link| !event.cancelled && calendar::valid_teams_join_url(link))
+    {
+        actions = actions.push(
+            button(
+                row![
+                    icon_tone(Icon::Camera, Tone::CalendarButtonText, 16.0),
+                    text(tr("Join meeting")).size(13).font(semibold()),
+                ]
+                .spacing(6)
+                .align_y(Alignment::Center),
+            )
+            .padding([7, 14])
+            .on_press(AppMessage::OpenCalendarMeeting(link.clone()))
+            .style(ui_button(
+                Tone::CalendarAccent,
+                Tone::Accent,
+                Tone::CalendarButtonText,
+                6.0,
+            )),
+        );
+    }
+    if event.cancelled {
+        actions = actions.push(
+            button(
+                text(if removing {
+                    tr("Removing…")
+                } else {
+                    tr("Remove event")
+                })
+                .size(13)
+                .font(semibold()),
+            )
+            .padding([7, 14])
+            .on_press_maybe((!removing).then_some(AppMessage::RemoveCalendarEvent(event.id.clone())))
+            .style(secondary_outline),
+        );
+    }
+    if can_chat && !event.cancelled {
+        actions = actions.push(
+            button(
+                row![
+                    icon_tone(Icon::Chat, Tone::Text, 15.0),
+                    text("Chat").size(13).font(semibold()),
+                ]
+                .spacing(6)
+                .align_y(Alignment::Center),
+            )
+            .padding([7, 14])
+            .on_press(AppMessage::OpenCalendarEventChat(event.id.clone()))
+            .style(secondary_outline),
+        );
+    }
+    if cancelling {
+        actions = actions.push(text(tr("Canceling…")).size(13).style(ui_text(Tone::Secondary)));
+    }
+    if event.can_edit() && !cancelling {
+        actions = actions.push(hint(
+            button(icon_tone(Icon::More, Tone::Text, 16.0))
+                .padding([7, 10])
+                .on_press(AppMessage::ToggleCalendarEventMenu)
+                .style(secondary_outline),
+            tr("More options"),
+        ));
+    }
+    body = body.push(container(actions.wrap()).padding(iced::Padding {
+        top: 4.0,
+        ..Default::default()
+    }));
+    if let Some(note) = cancel_note {
+        body = body.push(cancel_note_editor(note));
+    }
+    if let Some(error) = remove_error {
+        body = body.push(text(error.to_owned()).size(13).style(ui_text(Tone::Danger)));
+    }
+    container(
+        scrollable(
+            container(body).padding(iced::Padding {
+                right: 6.0,
+                ..Default::default()
+            }),
+        )
+        .height(iced::Length::Shrink)
+        .style(ui_scroll)
+        .direction(crate::scroll_axis()),
+    )
+    .padding(18)
+    .width(width)
+    .max_height(height)
+    .clip(true)
+    .style(|theme| {
+        let mut style = ui_surface(Tone::Surface, true, 10.0)(theme);
+        style.shadow = iced::Shadow {
+            color: iced::Color::BLACK.scale_alpha(0.42),
+            offset: iced::Vector::new(0.0, 8.0),
+            blur_radius: 24.0,
+        };
+        style
+    })
+    .into()
 }
 
 const MONTHS: [&str; 12] = [
@@ -2067,6 +2262,9 @@ mod tests {
     fn popup_shows_full_date_instead_of_losing_year_and_month_in_today_label(){
         let event=CalendarEvent{start:Some(calendar::CalendarDateTime{value:"2026-11-11T16:00:00".into(),time_zone:None}),end:Some(calendar::CalendarDateTime{value:"2026-11-11T16:30:00".into(),time_zone:None}),..Default::default()};
         assert_eq!(detail_when(&event),"Wed, 11/11/2026  16:00 – 16:30");
+        assert_eq!(event_duration_label(&event).as_deref(), Some("(30m)"));
+        let two_hours=CalendarEvent{start:Some(calendar::CalendarDateTime{value:"2026-12-23T12:00:00".into(),time_zone:None}),end:Some(calendar::CalendarDateTime{value:"2026-12-23T14:00:00".into(),time_zone:None}),..Default::default()};
+        assert_eq!(event_duration_label(&two_hours).as_deref(), Some("(2h)"));
     }
 
     #[test]
