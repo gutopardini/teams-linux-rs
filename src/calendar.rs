@@ -304,11 +304,15 @@ pub fn demo_events() -> Vec<CalendarEvent> {
                     name: "Mariana Costa".into(),
                     email: "mariana@contoso.com".into(),
                     required: true,
+                    person_id: None,
+                    job_title: None,
                 },
                 ScheduleAttendee {
                     name: "Lucas Pereira".into(),
                     email: "lucas@contoso.com".into(),
                     required: false,
+                    person_id: None,
+                    job_title: None,
                 },
             ],
             show_as: Some(ScheduleShowAs::Busy),
@@ -682,6 +686,10 @@ fn parse_native_attendees(
             .unwrap_or(email);
         if let Ok(mut person) = attendee_from_person(name, email) {
             person.required = !kind.eq_ignore_ascii_case("Optional");
+            person.person_id = entry
+                .get("mri")
+                .and_then(serde_json::Value::as_str)
+                .and_then(crate::avatars::person_id);
             result.push(person);
         }
     }
@@ -926,6 +934,8 @@ pub struct ScheduleAttendee {
     pub name: String,
     pub email: String,
     pub required: bool,
+    pub person_id: Option<String>,
+    pub job_title: Option<String>,
 }
 
 impl std::fmt::Debug for ScheduleAttendee {
@@ -993,7 +1003,23 @@ pub fn attendee_from_person(name: &str, email: &str) -> Result<ScheduleAttendee,
         name: name.to_owned(),
         email: email.to_owned(),
         required: true,
+        person_id: None,
+        job_title: None,
     })
+}
+
+pub fn attendee_from_directory_person(
+    person_id: Option<String>,
+    name: &str,
+    email: &str,
+    job_title: Option<String>,
+) -> Result<ScheduleAttendee, String> {
+    let mut person = attendee_from_person(name, email)?;
+    person.person_id = person_id.as_deref().and_then(crate::avatars::person_id);
+    person.job_title = job_title
+        .map(|title| title.trim().to_owned())
+        .filter(|title| !title.is_empty());
+    Ok(person)
 }
 
 pub fn push_attendee(
@@ -1738,12 +1764,22 @@ pub fn build_native_update_body(
             }
             merged_attendees.push(obj);
         } else {
-            merged_attendees.push(serde_json::json!({
+            let mut obj = serde_json::json!({
                 "address": person.email,
                 "name": person.name,
                 "type": kind,
                 "role": "Admin",
-            }));
+            });
+            if let Some(id) = person
+                .person_id
+                .as_deref()
+                .and_then(crate::avatars::person_id)
+            {
+                if let Some(map) = obj.as_object_mut() {
+                    map.insert("mri".into(), serde_json::json!(format!("8:orgid:{id}")));
+                }
+            }
+            merged_attendees.push(obj);
         }
     }
 
@@ -2577,6 +2613,46 @@ mod tests {
         let request = prepare_schedule("Fluxo", date, "10:00", "11:00", true).unwrap();
         assert_eq!(request.repeat, ScheduleRepeat::Once);
         assert!(graph_event_body(&request).get("recurrence").is_none());
+    }
+
+    #[test]
+    fn native_attendee_mri_round_trips_person_id_for_avatars_and_updates() {
+        let ana_id = "11111111-2222-3333-4444-555555555555";
+        let carla_id = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+        let editable = parse_editable_event(serde_json::json!({
+            "objectId": "AAMkMri1",
+            "subject": "Sync",
+            "startTime": "2026-11-06T12:00:00Z",
+            "endTime": "2026-11-06T12:30:00Z",
+            "isOrganizer": true,
+            "organizerAddress": "alex@contoso.com",
+            "organizerName": "Alex Silva",
+            "attendees": [
+                {"address": "ana@contoso.com", "name": "Ana Lima", "type": "Required", "mri": format!("8:orgid:{ana_id}")}
+            ]
+        }))
+        .unwrap();
+        assert_eq!(editable.event.attendees.len(), 1);
+        assert_eq!(editable.event.attendees[0].person_id.as_deref(), Some(ana_id));
+
+        let date = NaiveDate::from_ymd_opt(2026, 11, 6).unwrap();
+        let carla = attendee_from_directory_person(
+            Some(carla_id.into()),
+            "Carla Souza",
+            "carla@contoso.com",
+            Some("Tech Lead".into()),
+        )
+        .unwrap();
+        assert_eq!(carla.person_id.as_deref(), Some(carla_id));
+        assert_eq!(carla.job_title.as_deref(), Some("Tech Lead"));
+
+        let mut req = prepare_schedule("Sync", date, "10:00", "10:30", true).unwrap();
+        req.attendees = vec![carla];
+        let body = build_native_update_body(&editable, &req, false, "alex@contoso.com", "Alex Silva")
+            .unwrap();
+        let attendees = body["updatedCalendarEvent"]["attendees"].as_array().unwrap();
+        assert_eq!(attendees[1]["address"], "carla@contoso.com");
+        assert_eq!(attendees[1]["mri"], format!("8:orgid:{carla_id}"));
     }
 
 }

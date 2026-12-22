@@ -1794,6 +1794,10 @@ pub struct ChatInfo {
     /// True when the conversation payload carried `threadProperties` (so an
     /// absent `active_call` means the service currently reports no live call).
     pub has_thread_properties: bool,
+    /// True when the conversation payload explicitly carried a `pinnedItems`
+    /// field (CSA `view=mychats` summaries include `threadProperties` for
+    /// topic/picture while omitting `pinnedItems`).
+    pub has_pinned_items_property: bool,
     /// Ordered pinned message IDs from `threadProperties.pinnedItems` (newest pinned first).
     pub pinned_items: Vec<String>,
     /// Per-user notification state when the service returned `properties.alerts`.
@@ -2640,6 +2644,7 @@ pub fn parse_created_chat(value: &serde_json::Value) -> Result<ChatInfo> {
         is_meeting: false,
         active_call: None,
         has_thread_properties: false,
+        has_pinned_items_property: false,
         pinned_items: Vec::new(),
         muted: None,
         hidden: None,
@@ -2793,6 +2798,7 @@ pub async fn create_one_to_one_chat_data(client: &TeamsClient, user: &str) -> Re
         is_meeting: false,
         active_call: None,
         has_thread_properties: false,
+        has_pinned_items_property: false,
         pinned_items: Vec::new(),
         muted: None,
         hidden: None,
@@ -2925,6 +2931,7 @@ pub async fn create_group_chat_data(
         is_meeting: false,
         active_call: None,
         has_thread_properties: false,
+        has_pinned_items_property: false,
         pinned_items: Vec::new(),
         muted: None,
         hidden: None,
@@ -3214,6 +3221,7 @@ fn conversation_info(conv: &Conversation, now_unix_secs: i64) -> Option<ChatInfo
         .filter(|id| !id.trim().is_empty())?
         .to_owned();
     let last_message = conv.last_message.as_ref();
+    let (has_pinned_items_property, pinned_items) = pinned_items_from_conversation(conv);
     Some(ChatInfo {
         name: conversation_name(conv),
         peer_name_verified: false,
@@ -3230,7 +3238,8 @@ fn conversation_info(conv: &Conversation, now_unix_secs: i64) -> Option<ChatInfo
             .is_some_and(|kind| kind.eq_ignore_ascii_case("meeting")),
         active_call: active_call_from_conversation(conv, now_unix_secs),
         has_thread_properties: conv.thread_properties.is_some() || conv.active_meetup.is_some(),
-        pinned_items: pinned_items_from_conversation(conv),
+        has_pinned_items_property,
+        pinned_items,
         muted: conv.properties.as_ref().and_then(alerts_muted),
         hidden: conv.properties.as_ref().and_then(conversation_hidden),
         unread: conv.show_red_dot.as_ref().and_then(Value::as_bool),
@@ -5926,7 +5935,7 @@ pub fn parse_pinned_item_ids(value: &serde_json::Value) -> Vec<String> {
         .collect()
 }
 
-fn pinned_items_from_conversation(conv: &Conversation) -> Vec<String> {
+fn pinned_items_from_conversation(conv: &Conversation) -> (bool, Vec<String>) {
     if let Some(props) = conv.thread_properties.as_ref() {
         if let Some(value) = props
             .extra
@@ -5934,13 +5943,21 @@ fn pinned_items_from_conversation(conv: &Conversation) -> Vec<String> {
             .find(|(k, _)| k.eq_ignore_ascii_case("pinnedItems"))
             .map(|(_, v)| v)
         {
-            return parse_pinned_item_ids(value);
+            return (true, parse_pinned_item_ids(value));
+        }
+        if let Some(value) = props
+            .extra
+            .iter()
+            .find(|(k, _)| is_pinned_items_key(k))
+            .map(|(_, v)| v)
+        {
+            return (true, parse_pinned_item_ids(value));
         }
     }
     if let Some(value) = conv.pinned_items.as_ref() {
-        return parse_pinned_item_ids(value);
+        return (true, parse_pinned_item_ids(value));
     }
-    Vec::new()
+    (false, Vec::new())
 }
 
 /// Chat-service thread property PUT URL (`v1/threads/{id}/properties?name={name}`).
@@ -5972,7 +5989,267 @@ pub fn pinned_items_property_body(message_ids: &[String]) -> serde_json::Value {
     serde_json::json!({ "pinnedItems": encoded })
 }
 
-/// Read ordered pinned message IDs from `GET /v1/threads/{id}?view=msnp24Equivalent`.
+/// One pinned-message entry from the official Teams CSA PinBar API
+/// (`GET {csa_v1}/chats/{id}/pinbar?excludeTabs=true`).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct PinbarMessageItem {
+    pub pinbar_id: String,
+    pub pinbar_item_id: String,
+    pub parent_item_id: String,
+    pub position: usize,
+    pub message_id: String,
+    pub root_message_id: String,
+    pub pinned_date_time: Option<String>,
+}
+
+/// CSA PinBar URL for a chat (`{csa_base}/chats/{id}/pinbar`).
+pub fn chat_pinbar_url(base: &str, chat_id: &str, exclude_tabs: bool) -> String {
+    let suffix = if exclude_tabs { "?excludeTabs=true" } else { "" };
+    format!(
+        "{}/chats/{}/pinbar{}",
+        base.trim_end_matches('/'),
+        encode_uri_component(chat_id.trim()),
+        suffix
+    )
+}
+
+/// CSA single-message URL for a chat (`{csa_base}/chats/{id}/messages/{messageId}`).
+pub fn chat_message_csa_url(base: &str, chat_id: &str, message_id: &str) -> String {
+    format!(
+        "{}/chats/{}/messages/{}",
+        base.trim_end_matches('/'),
+        encode_uri_component(chat_id.trim()),
+        encode_uri_component(message_id.trim())
+    )
+}
+
+fn collect_pinbar_messages(
+    children: &[serde_json::Value],
+    pinbar_id: &str,
+    parent_item_id: &str,
+    depth: usize,
+    out: &mut Vec<(usize, PinbarMessageItem)>,
+) {
+    if depth > 6 {
+        return;
+    }
+    for (position, child) in children.iter().enumerate() {
+        let Some(obj) = child.as_object() else {
+            continue;
+        };
+        let item_type = pin_field(obj, &["type", "pinbarItemType"]).unwrap_or_default();
+        let item_id = pin_field(obj, &["pinBarItemId", "pinbarItemId", "id"]).unwrap_or_default();
+        if item_type.eq_ignore_ascii_case("folder") {
+            if let Some(nested) = obj.get("children").and_then(|v| v.as_array()) {
+                collect_pinbar_messages(nested, pinbar_id, &item_id, depth + 1, out);
+            }
+            continue;
+        }
+        if item_type.eq_ignore_ascii_case("pinmsg") {
+            let props = obj
+                .get("pinnedMessageProperties")
+                .and_then(|v| v.as_object());
+            let prop_message_id =
+                props.and_then(|p| pin_field(p, &["messageId", "rootMessageId"]));
+            let prop_root_id =
+                props.and_then(|p| pin_field(p, &["rootMessageId", "messageId"]));
+            let fallback_id = item_id
+                .strip_prefix("pinmsg::")
+                .unwrap_or(&item_id)
+                .trim()
+                .to_string();
+            let message_id = prop_message_id
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| fallback_id.clone());
+            if message_id.is_empty() || message_id.contains(['/', '?', '#', ' ']) {
+                continue;
+            }
+            let root_message_id = prop_root_id
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| message_id.clone());
+            let pinned_date_time =
+                props.and_then(|p| pin_field(p, &["pinnedDateTime", "pinnedAt", "createdAt"]));
+            let order_index = out.len();
+            out.push((
+                order_index,
+                PinbarMessageItem {
+                    pinbar_id: pinbar_id.to_owned(),
+                    pinbar_item_id: if item_id.is_empty() {
+                        message_id.clone()
+                    } else {
+                        item_id
+                    },
+                    parent_item_id: parent_item_id.to_owned(),
+                    position,
+                    message_id,
+                    root_message_id,
+                    pinned_date_time,
+                },
+            ));
+        }
+    }
+}
+
+/// Parse pinned message items from a CSA PinBar response (`GET .../chats/{id}/pinbar`).
+/// Walks both root items and folder children, orders most-recently-pinned first when
+/// `pinnedDateTime` is present, and deduplicates by `message_id`. Pure.
+pub fn parse_chat_pinbar_messages(value: &serde_json::Value) -> Vec<PinbarMessageItem> {
+    let pinbar_id = value
+        .as_object()
+        .and_then(|obj| pin_field(obj, &["pinBarId", "pinbarId", "id"]))
+        .unwrap_or_default();
+    let Some(children) = value.get("children").and_then(|v| v.as_array()) else {
+        return Vec::new();
+    };
+    let mut collected = Vec::new();
+    collect_pinbar_messages(children, &pinbar_id, "", 0, &mut collected);
+    // Most recently pinned first when timestamps are available, preserving wire order on ties.
+    collected.sort_by(|(idx_a, a), (idx_b, b)| {
+        match (a.pinned_date_time.as_deref(), b.pinned_date_time.as_deref()) {
+            (Some(ta), Some(tb)) => tb.cmp(ta).then_with(|| idx_a.cmp(idx_b)),
+            (Some(_), None) => std::cmp::Ordering::Less,
+            (None, Some(_)) => std::cmp::Ordering::Greater,
+            (None, None) => idx_a.cmp(idx_b),
+        }
+    });
+    let mut seen = std::collections::HashSet::new();
+    collected
+        .into_iter()
+        .map(|(_, item)| item)
+        .filter(|item| seen.insert(item.message_id.clone()))
+        .collect()
+}
+
+async fn csa_pinbar_get(
+    client: &TeamsClient,
+    csa_bearer: Option<&str>,
+    url: &str,
+) -> Result<serde_json::Value> {
+    if let Some(bearer) = csa_bearer.map(str::trim).filter(|b| !b.is_empty()) {
+        let resp = super::client::shared_http()
+            .get(url)
+            .bearer_auth(bearer)
+            .header("x-ms-client-version", "1415/24080616421")
+            .timeout(std::time::Duration::from_secs(20))
+            .send()
+            .await;
+        if let Ok(resp) = resp {
+            if resp.status().is_success() {
+                return resp
+                    .json::<serde_json::Value>()
+                    .await
+                    .context("Failed to parse CSA pinbar response");
+            }
+        }
+    }
+    let resp = client.csa_get(url).await?;
+    resp.json::<serde_json::Value>()
+        .await
+        .context("Failed to parse CSA pinbar response")
+}
+
+/// Read pinned messages stored in the modern Teams CSA PinBar
+/// (`GET {csa_v1}/chats/{id}/pinbar?excludeTabs=true`).
+pub async fn read_chat_pinbar_messages(
+    client: &TeamsClient,
+    csa_bearer: Option<&str>,
+    chat_id: &str,
+) -> Result<Vec<PinbarMessageItem>> {
+    let chat_id = chat_id.trim();
+    if chat_id.is_empty() || chat_id.contains(['/', '?', '#', ' ']) {
+        bail!("bad chat id");
+    }
+    let url = chat_pinbar_url(&client.csa_base(), chat_id, true);
+    tracing::debug!("Reading chat pinbar at {}", url);
+    let value = csa_pinbar_get(client, csa_bearer, &url).await?;
+    Ok(parse_chat_pinbar_messages(&value))
+}
+
+/// Delete a pinned message entry from the Teams CSA PinBar
+/// (`DELETE {csa_v1}/chats/{id}/pinbar`).
+pub async fn delete_chat_pinbar_item(
+    client: &TeamsClient,
+    csa_bearer: Option<&str>,
+    chat_id: &str,
+    item: &PinbarMessageItem,
+) -> Result<()> {
+    let chat_id = chat_id.trim();
+    if chat_id.is_empty() || chat_id.contains(['/', '?', '#', ' ']) {
+        bail!("bad chat id");
+    }
+    let url = chat_pinbar_url(&client.csa_base(), chat_id, false);
+    let mut body = serde_json::json!({
+        "pinbarId": item.pinbar_id,
+        "pinbarItemType": "pinmsg",
+        "pinbarItemId": item.pinbar_item_id,
+        "pinbarOperation": "remove",
+        "pinbarItemPosition": item.position,
+        "pinnedMessageProperties": {
+            "messageId": item.message_id,
+            "rootMessageId": item.root_message_id,
+        }
+    });
+    if !item.parent_item_id.is_empty() {
+        body["pinbarParentItemId"] = serde_json::Value::String(item.parent_item_id.clone());
+    }
+    if let Some(bearer) = csa_bearer.map(str::trim).filter(|b| !b.is_empty()) {
+        let resp = super::client::shared_http()
+            .delete(&url)
+            .bearer_auth(bearer)
+            .header("x-ms-client-version", "1415/24080616421")
+            .json(&body)
+            .timeout(std::time::Duration::from_secs(20))
+            .send()
+            .await
+            .context("CSA pinbar DELETE failed")?;
+        if resp.status().is_success() {
+            return Ok(());
+        }
+    }
+    let token = client.skype_token()?;
+    let resp = super::client::shared_http()
+        .delete(&url)
+        .bearer_auth(&token)
+        .header("x-ms-client-version", "1416/1.0.0.2024050301")
+        .json(&body)
+        .timeout(std::time::Duration::from_secs(20))
+        .send()
+        .await
+        .context("CSA pinbar DELETE failed")?;
+    if !resp.status().is_success() {
+        bail!("CSA pinbar DELETE: {}", resp.status());
+    }
+    Ok(())
+}
+
+/// Read one message from CSA (`GET {csa_v1}/chats/{id}/messages/{messageId}`),
+/// used as fallback when ChatService single-message read fails for older pins.
+pub async fn read_chat_message_via_csa(
+    client: &TeamsClient,
+    csa_bearer: Option<&str>,
+    chat_id: &str,
+    message_id: &str,
+) -> Result<Option<MessageInfo>> {
+    let chat_id = chat_id.trim();
+    let message_id = message_id.trim();
+    if chat_id.is_empty() || message_id.is_empty() {
+        bail!("bad chat or message id");
+    }
+    let url = chat_message_csa_url(&client.csa_base(), chat_id, message_id);
+    let value = csa_pinbar_get(client, csa_bearer, &url).await?;
+    let message: NativeMessage =
+        serde_json::from_value(value).context("Failed to parse CSA chat message response")?;
+    if let Some(id) = message.id.as_deref() {
+        if id != message_id {
+            bail!("Unexpected CSA chat message identity");
+        }
+    }
+    Ok(project_messages(&[message]).pop())
+}
+
+/// Read ordered pinned message IDs from `GET /v1/threads/{id}?view=msnp24Equivalent`,
+/// falling back to `GET /v1/users/ME/conversations/{id}?view=msnp24Equivalent` if
+/// the thread read fails or omits `pinnedItems`.
 pub async fn read_thread_pinned_item_ids(
     client: &TeamsClient,
     chat_id: &str,
@@ -5981,21 +6258,50 @@ pub async fn read_thread_pinned_item_ids(
     if chat_id.is_empty() || chat_id.contains(['/', '?', '#', ' ']) {
         bail!("bad chat id");
     }
-    let url = format!(
-        "{}/v1/threads/{}?view=msnp24Equivalent",
-        client.chat_service_url().trim_end_matches('/'),
-        encode_uri_component(chat_id)
-    );
-    let value: serde_json::Value = client
-        .chat_get(&url)
-        .await?
-        .json()
-        .await
-        .context("Failed to parse thread response")?;
-    Ok(parse_thread_pins(&value)
-        .into_iter()
-        .map(|pin| pin.message_id)
-        .collect())
+    let base = client.chat_service_url();
+    let base = base.trim_end_matches('/');
+    let encoded_id = encode_uri_component(chat_id);
+    let thread_url = format!("{base}/v1/threads/{encoded_id}?view=msnp24Equivalent");
+    let thread_result: Result<Vec<String>> = async {
+        let value: serde_json::Value = client
+            .chat_get(&thread_url)
+            .await?
+            .json()
+            .await
+            .context("Failed to parse thread response")?;
+        Ok(parse_thread_pins(&value)
+            .into_iter()
+            .map(|pin| pin.message_id)
+            .collect())
+    }
+    .await;
+    if let Ok(ids) = &thread_result {
+        if !ids.is_empty() {
+            return Ok(ids.clone());
+        }
+    }
+
+    let conv_url =
+        format!("{base}/v1/users/ME/conversations/{encoded_id}?view=msnp24Equivalent");
+    let conv_result: Result<Vec<String>> = async {
+        let value: serde_json::Value = client
+            .chat_get(&conv_url)
+            .await?
+            .json()
+            .await
+            .context("Failed to parse conversation response")?;
+        Ok(parse_thread_pins(&value)
+            .into_iter()
+            .map(|pin| pin.message_id)
+            .collect())
+    }
+    .await;
+    match (conv_result, thread_result) {
+        (Ok(ids), _) if !ids.is_empty() => Ok(ids),
+        (_, Ok(ids)) => Ok(ids),
+        (Ok(ids), Err(_)) => Ok(ids),
+        (Err(_), Err(err)) => Err(err),
+    }
 }
 
 /// Persist the ordered pinned message IDs on a chat thread via ChatService
@@ -6016,30 +6322,37 @@ pub async fn set_pinned_items_with_client(
     Ok(())
 }
 
-/// Pins from a chat-service thread body (`GET /v1/threads/{id}`). Reads
-/// `pinnedItems` (official Teams `{itemId, itemType}` format) and legacy
-/// pinned keys while ignoring `consumptionHorizonForPinnedMessages` and
-/// `unpinnedTime`. Deduplicated by message id, first wins. Pure (no network).
+fn collect_pins_from_map(props: &serde_json::Map<String, serde_json::Value>, out: &mut Vec<PinnedRef>) {
+    if let Some(pinned_items) = props
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("pinnedItems"))
+        .map(|(_, v)| v)
+    {
+        collect_thread_pins(pinned_items, 0, out);
+    }
+    for (k, v) in props {
+        if !k.eq_ignore_ascii_case("pinnedItems") && is_pinned_items_key(k) {
+            collect_thread_pins(v, 0, out);
+        }
+    }
+}
+
+/// Pins from a chat-service thread or conversation body (`GET /v1/threads/{id}`
+/// or `GET /v1/users/ME/conversations/{id}`). Reads `pinnedItems` (official Teams
+/// `{itemId, itemType}` format) and legacy pinned keys across `threadProperties`,
+/// `properties`, and top-level fields while ignoring
+/// `consumptionHorizonForPinnedMessages` and `unpinnedTime`. Deduplicated by
+/// message id, first wins. Pure (no network).
 pub fn parse_thread_pins(value: &serde_json::Value) -> Vec<PinnedRef> {
-    let props = value
-        .get("threadProperties")
-        .and_then(|p| p.as_object())
-        .or_else(|| value.get("properties").and_then(|p| p.as_object()))
-        .or_else(|| value.as_object());
     let mut out = Vec::new();
-    if let Some(props) = props {
-        if let Some(pinned_items) = props
-            .iter()
-            .find(|(k, _)| k.eq_ignore_ascii_case("pinnedItems"))
-            .map(|(_, v)| v)
-        {
-            collect_thread_pins(pinned_items, 0, &mut out);
-        }
-        for (k, v) in props {
-            if !k.eq_ignore_ascii_case("pinnedItems") && is_pinned_items_key(k) {
-                collect_thread_pins(v, 0, &mut out);
-            }
-        }
+    if let Some(props) = value.get("threadProperties").and_then(|p| p.as_object()) {
+        collect_pins_from_map(props, &mut out);
+    }
+    if let Some(props) = value.get("properties").and_then(|p| p.as_object()) {
+        collect_pins_from_map(props, &mut out);
+    }
+    if let Some(props) = value.as_object() {
+        collect_pins_from_map(props, &mut out);
     }
     let mut seen = std::collections::HashSet::new();
     out.retain(|p| seen.insert(p.message_id.clone()));
@@ -6375,6 +6688,86 @@ mod pinned_tests {
         );
         let empty = pinned_items_property_body(&[]);
         assert_eq!(empty["pinnedItems"].as_str(), Some("[]"));
+    }
+
+    #[test]
+    fn parse_chat_pinbar_messages_handles_root_and_nested_folders() {
+        let payload = serde_json::json!({
+            "pinBarId": "pb-1",
+            "children": [
+                {
+                    "pinBarItemId": "tab-shared",
+                    "type": "tab",
+                    "displayName": "Shared"
+                },
+                {
+                    "pinBarItemId": "1727000000100",
+                    "type": "pinmsg",
+                    "displayName": "Older pin",
+                    "pinnedMessageProperties": {
+                        "messageId": "1727000000100",
+                        "rootMessageId": "1727000000100",
+                        "pinnedDateTime": "2026-12-20T10:00:00Z"
+                    }
+                },
+                {
+                    "pinBarItemId": "folder-pins",
+                    "type": "folder",
+                    "displayName": "Pinned Messages",
+                    "children": [
+                        {
+                            "pinBarItemId": "pinmsg::1727000000900",
+                            "type": "pinmsg",
+                            "displayName": "Newest pin",
+                            "pinnedMessageProperties": {
+                                "messageId": "1727000000900",
+                                "rootMessageId": "1727000000900",
+                                "pinnedDateTime": "2026-12-22T14:30:00Z"
+                            }
+                        }
+                    ]
+                }
+            ]
+        });
+        let items = parse_chat_pinbar_messages(&payload);
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].message_id, "1727000000900");
+        assert_eq!(items[0].parent_item_id, "folder-pins");
+        assert_eq!(items[0].pinbar_id, "pb-1");
+        assert_eq!(items[1].message_id, "1727000000100");
+        assert_eq!(items[1].parent_item_id, "");
+        assert_eq!(
+            chat_pinbar_url("https://teams.microsoft.com/api/csa/api/v1", "19:a@thread.v2", true),
+            "https://teams.microsoft.com/api/csa/api/v1/chats/19%3Aa%40thread.v2/pinbar?excludeTabs=true"
+        );
+    }
+
+    #[test]
+    fn parse_thread_pins_checks_both_thread_properties_and_properties() {
+        let payload = serde_json::json!({
+            "id": "19:a@thread.v2",
+            "threadProperties": {
+                "topic": "PR Review"
+            },
+            "properties": {
+                "pinnedItems": "[{\"itemId\":\"1727000000777\",\"itemType\":\"Message\"}]"
+            }
+        });
+        let ids: Vec<_> = parse_thread_pins(&payload)
+            .into_iter()
+            .map(|p| p.message_id)
+            .collect();
+        assert_eq!(ids, ["1727000000777"]);
+
+        let conv: Conversation = serde_json::from_value(serde_json::json!({
+            "id": "19:a@thread.v2",
+            "threadProperties": { "topic": "PR Review" }
+        }))
+        .unwrap();
+        let info = conversation_info(&conv, 1_700_000_000).unwrap();
+        assert!(info.has_thread_properties);
+        assert!(!info.has_pinned_items_property);
+        assert!(info.pinned_items.is_empty());
     }
 }
 

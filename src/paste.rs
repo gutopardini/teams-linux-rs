@@ -249,10 +249,10 @@ fn shortcut_with_search(
     {
         return Some(AppMessage::FocusSearch);
     }
-    if !settings_open
+    if !*repeat
+        && !settings_open
         && !message_menu_open
         && !new_conversation_open
-        && !text_input_focused
         && modifiers.control()
         && !modifiers.alt()
         && !modifiers.shift()
@@ -1256,7 +1256,7 @@ mod tests {
     }
 
     #[test]
-    fn ctrl_f_focuses_conversation_search_without_stealing_text_input_or_overlays() {
+    fn ctrl_f_focuses_conversation_search_even_from_composer_without_stealing_overlays() {
         use iced::keyboard::{
             Event as KeyEvent, Key, Location, Modifiers,
             key::{Code, Physical},
@@ -1277,7 +1277,10 @@ mod tests {
             shortcut_with_overlays(&ctrl_f, false, false, false, false, false, false),
             Some(AppMessage::FocusMessageSearch)
         ));
-        assert!(shortcut_with_overlays(&ctrl_f, false, false, false, false, false, true).is_none());
+        assert!(matches!(
+            shortcut_with_overlays(&ctrl_f, false, false, false, false, false, true),
+            Some(AppMessage::FocusMessageSearch)
+        ));
         assert!(shortcut_with_overlays(&ctrl_f, true, false, false, false, false, false).is_none());
         assert!(shortcut_with_overlays(&ctrl_f, false, false, true, false, false, false).is_none());
         assert!(shortcut_with_overlays(&ctrl_f, false, false, false, true, false, false).is_none());
