@@ -103,9 +103,12 @@ pub(crate) enum Icon {
     Mail,
     Unread,
     Translate,
+    LeaveChat,
+    HideChat,
+    Star,
 }
 
-const ICONS: [Icon; 93] = [
+const ICONS: [Icon; 96] = [
     Icon::Camera,
     Icon::CameraOff,
     Icon::Microphone,
@@ -199,6 +202,9 @@ const ICONS: [Icon; 93] = [
     Icon::Mail,
     Icon::Unread,
     Icon::Translate,
+    Icon::LeaveChat,
+    Icon::HideChat,
+    Icon::Star,
 ];
 
 fn icon_bytes(icon: Icon) -> &'static [u8] {
@@ -296,6 +302,9 @@ fn icon_bytes(icon: Icon) -> &'static [u8] {
         Icon::Mail => include_bytes!("../assets/icons/mail.svg"),
         Icon::Unread => include_bytes!("../assets/icons/unread.svg"),
         Icon::Translate => include_bytes!("../assets/icons/translate.svg"),
+        Icon::LeaveChat => include_bytes!("../assets/icons/leave-chat.svg"),
+        Icon::HideChat => include_bytes!("../assets/icons/hide-chat.svg"),
+        Icon::Star => include_bytes!("../assets/icons/star.svg"),
     }
 }
 

@@ -1268,5 +1268,18 @@
   "Message unpinned.": "Mensagem desafixada.",
   "Message pinned for everyone in the demo.": "Mensagem fixada para todos na demonstração.",
   "Message unpinned in the demo.": "Mensagem desafixada na demonstração.",
-  "Sign in to pin messages.": "Entre para fixar mensagens."
+  "Sign in to pin messages.": "Entre para fixar mensagens.",
+  "Mark as read": "Marcar como lida",
+  "Chat options": "Mais opções do chat",
+  "Leave this chat?": "Sair desse bate-papo?",
+  "This chat will remain in your list, but you can hide it at any time or remove the chat history now.": "Esse chat permanecerá em sua lista, mas você poderá ocultá-lo a qualquer momento ou remover o histórico de chat agora.",
+  "Remove chat history": "Remover histórico de chats",
+  "This will remove the chat from your list and search. It only affects you.": "Isso removerá o chat da sua lista e pesquisa. Afeta apenas você.",
+  "You left the chat.": "Você saiu do chat.",
+  "You left this chat.": "Você saiu deste chat.",
+  "You can't send messages because you aren't a member of the chat.": "Você não pode enviar mensagens porque não é membro do chat.",
+  "You left the chat in the demo.": "Você saiu do chat na demonstração.",
+  "You left the chat, but its history could not be hidden: {error}": "Você saiu do chat, mas não foi possível remover o histórico: {error}",
+  "Sign in to leave this chat.": "Entre para sair deste chat.",
+  "This account identity cannot leave this chat.": "A identidade desta conta não pode sair deste chat."
 }

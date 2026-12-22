@@ -43,6 +43,7 @@ pub enum Tone {
     CalendarSelectedEvent,
     CalendarButtonText,
     Surface,
+    Composer,
     Card,
     Hover,
     Selected,
@@ -80,47 +81,48 @@ pub fn tone(theme: &Theme, role: Tone) -> Color {
     let dark = bg.r + bg.g + bg.b < 1.5;
     let (light, dark_color) = match role {
         Tone::Transparent => return Color::TRANSPARENT,
-        Tone::TopBar => (0xf5f5f5, 0x121212),
-        Tone::Rail => (0xf0f0f0, 0x121212),
-        Tone::Sidebar => (0xfafafa, 0x202020),
-        Tone::CalendarCanvas => (0xffffff, 0x2d2d2d),
-        Tone::CalendarTodayCanvas => (0xffffff, 0x2d2d2d),
-        Tone::CalendarSidebar => (0xfafafa, 0x121212),
-        Tone::CalendarToolbar => (0xf5f5f5, 0x2d2d2d),
-        Tone::CalendarGrid => (0xd6d6d6, 0x5c5c5c),
-        Tone::CalendarMinor => (0xeeeeee, 0x1b1b1b),
-        // Calendar shares the Teams blue with chat; only the calendar
-        // surfaces remain semantically separate for selection and events.
-        Tone::CalendarAccent => (0x5b5fc7, 0x5b5fc7),
-        Tone::CalendarSelection => (0xe8eafa, 0x3b3c66),
-        Tone::CalendarSelectedEvent => (0xdadaf5, 0x4a4d88),
-        Tone::CalendarButtonText => (0xffffff, 0xffffff),
-        Tone::CalendarEvent => (0xe8eafa, 0x2a2c49),
-        Tone::Canvas => (0xffffff, 0x242424),
-        Tone::Surface => (0xffffff, 0x2d2d2d),
-        Tone::Card => (0xffffff, 0x333333),
-        Tone::Hover => (0xf0f0f4, 0x333333),
+        Tone::TopBar => (0xf5f5f5, 0x0a0a0a),
+        Tone::Rail => (0xf0f0f0, 0x0a0a0a),
+        Tone::Sidebar => (0xfafafa, 0x161616),
+        Tone::CalendarCanvas => (0xffffff, 0x242424),
+        Tone::CalendarTodayCanvas => (0xffffff, 0x242424),
+        Tone::CalendarSidebar => (0xfafafa, 0x141414),
+        Tone::CalendarToolbar => (0xf5f5f5, 0x292929),
+        Tone::CalendarGrid => (0xd6d6d6, 0x3d3d3d),
+        Tone::CalendarMinor => (0xeeeeee, 0x2d2d2d),
+        // Calendar shares the Teams indigo with chat; dark primary buttons
+        // use Teams' bright periwinkle fill with dark ink like the web client.
+        Tone::CalendarAccent => (0x5b5fc7, 0x7f85f5),
+        Tone::CalendarSelection => (0xe8eafa, 0x363864),
+        Tone::CalendarSelectedEvent => (0xdadaf5, 0x494c89),
+        Tone::CalendarButtonText => (0xffffff, 0x141414),
+        Tone::CalendarEvent => (0xe8eafa, 0x3e4074),
+        Tone::Canvas => (0xffffff, 0x1f1f1f),
+        Tone::Surface => (0xffffff, 0x292929),
+        Tone::Composer => (0xffffff, 0x141414),
+        Tone::Card => (0xffffff, 0x2b2b2b),
+        Tone::Hover => (0xf0f0f4, 0x292929),
         Tone::MentionEveryone => (0x953e46, 0xe27c7f),
         Tone::Mention => (0x9b3a1c, 0xe8825e),
-        Tone::PickerSelected => (0xe8eafa, 0x3a3a3a),
-        Tone::Selected => (0xe8eafa, 0x292929),
-        Tone::SelectedHover => (0xdfe2f6, 0x333333),
-        Tone::Border => (0xe1e1e6, 0x3d3d3d),
-        Tone::QuoteBar => (0x686873, 0x6e6e6e),
-        Tone::MenuText => (0x24242b, 0xd5d5d5),
-        Tone::MenuBorder => (0xd1d1d6, 0x535353),
-        Tone::SettingsBorder => (0xe1e1e6, 0x4a4a4a),
+        Tone::PickerSelected => (0xe8eafa, 0x333333),
+        Tone::Selected => (0xe8eafa, 0x242424),
+        Tone::SelectedHover => (0xdfe2f6, 0x2e2e2e),
+        Tone::Border => (0xe1e1e6, 0x2e2e2e),
+        Tone::QuoteBar => (0x686873, 0x757575),
+        Tone::MenuText => (0x24242b, 0xd6d6d6),
+        Tone::MenuBorder => (0xd1d1d6, 0x3d3d3d),
+        Tone::SettingsBorder => (0xe1e1e6, 0x383838),
         Tone::Text => (0x24242b, 0xffffff),
-        Tone::Secondary => (0x585862, 0xc7c7c7),
-        Tone::Muted => (0x686873, 0xb0b0b0),
+        Tone::Secondary => (0x585862, 0xc9c9c9),
+        Tone::Muted => (0x686873, 0xb5b5b5),
         Tone::Accent => (0x5054b4, 0x7f85f5),
         Tone::Danger => (0xb42318, 0xff8a80),
         Tone::Important => (0xb42335, 0xef797e),
         Tone::ImportantDraft => (0xa63716, 0xef855d),
         Tone::Primary => (0x5b5fc7, 0x5b5fc7),
         Tone::OnPrimary => (0xffffff, 0xffffff),
-        Tone::Incoming => (0xf5f5f8, 0x2d2d2d),
-        Tone::Outgoing => (0xe8eafa, 0x2f2f42),
+        Tone::Incoming => (0xf5f5f8, 0x292929),
+        Tone::Outgoing => (0xe8eafa, 0x2b2c43),
         Tone::MediaViewer => (0x111216, 0x111216),
         Tone::MediaViewerText => (0xf4f4f6, 0xf4f4f6),
         Tone::PresenceAvailable => (0x107c10, 0x42963d),
@@ -166,6 +168,31 @@ pub fn quote_mark(radius: f32) -> impl Fn(&Theme) -> container::Style {
         background: Some(Background::Color(tone(theme, Tone::QuoteBar))),
         border: Border::default().rounded(radius),
         ..Default::default()
+    }
+}
+
+/// Official Teams reply quote card: slightly deeper fill than the message bubble,
+/// crisp 1px border, 6px radius, and subtle bottom elevation shadow.
+pub fn reply_card_style(outgoing: bool, radius: f32) -> impl Fn(&Theme) -> container::Style {
+    move |theme| {
+        let palette = theme.palette().background;
+        let dark = palette.r + palette.g + palette.b < 1.5;
+        let (bg, border, shadow_alpha) = match (dark, outgoing) {
+            (true, false) => (rgb(0x242424), rgb(0x3d3d3d), 0.28),
+            (true, true) => (rgb(0x232438), rgb(0x464869), 0.28),
+            (false, false) => (rgb(0xf5f5f5), rgb(0xd6d6dc), 0.08),
+            (false, true) => (rgb(0xdfe2f6), rgb(0xc7cbf0), 0.08),
+        };
+        container::Style {
+            background: Some(Background::Color(bg)),
+            border: Border::default().rounded(radius).width(1.0).color(border),
+            shadow: iced::Shadow {
+                color: Color::BLACK.scale_alpha(shadow_alpha),
+                offset: iced::Vector::new(0.0, 2.0),
+                blur_radius: 5.0,
+            },
+            ..Default::default()
+        }
     }
 }
 
@@ -308,7 +335,7 @@ pub fn teams_theme(mode: Appearance) -> Theme {
     Theme::custom(
         if dark { "Teams Dark" } else { "Teams Light" },
         iced::theme::Palette {
-            background: rgb(if dark { 0x242424 } else { 0xffffff }),
+            background: rgb(if dark { 0x1f1f1f } else { 0xffffff }),
             text: rgb(if dark { 0xffffff } else { 0x24242b }),
             primary: rgb(if dark { 0x7f85f5 } else { 0x5b5fc7 }),
             success: rgb(if dark { 0x6cc46f } else { 0x107c10 }),
@@ -383,6 +410,7 @@ mod tests {
                 Tone::Sidebar,
                 Tone::Canvas,
                 Tone::Surface,
+                Tone::Composer,
                 Tone::Selected,
                 Tone::Incoming,
                 Tone::Outgoing,

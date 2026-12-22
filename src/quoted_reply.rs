@@ -84,29 +84,49 @@ pub fn sent_card(
         } else {
             text(preview)
                 .size(size * 0.94)
+                .line_height(1.35)
                 .style(ui_text(Tone::Text))
                 .into()
         }
     };
+    let header = if date.is_empty() {
+        author.to_owned()
+    } else {
+        format!("{author}  {date}")
+    };
     let content = iced::widget::column![
-        text(format!("{author} {date}").trim_end().to_owned())
-            .size(size * 0.82)
+        text(header)
+            .size(size * 0.80)
             .style(ui_text(Tone::Muted)),
         preview,
-    ].spacing(3);
+    ]
+    .spacing(5);
     let card = container(stack![
         container(content).padding(iced::Padding {
-            left: 13.0,
+            left: 14.0,
             ..Default::default()
         }),
-        container(space::vertical())
-            .width(3)
-            .height(Fill)
-            .style(quote_mark(1.0)),
+        container(
+            container(space::vertical())
+                .width(3.5)
+                .height(Fill)
+                .style(quote_mark(2.0)),
+        )
+        .padding(iced::Padding {
+            top: 1.0,
+            bottom: 1.0,
+            ..Default::default()
+        })
+        .height(Fill),
     ])
-    .padding([6, 8])
-    .max_width(600)
-    .style(quiet_frame(Tone::Canvas, 4.0));
+    .padding(iced::Padding {
+        top: 8.0,
+        right: 16.0,
+        bottom: 10.0,
+        left: 6.0,
+    })
+    .max_width(580)
+    .style(appearance::reply_card_style(message.is_mine, 6.0));
     let can_navigate = origin.is_some() || (state.history_before.is_some() && state.session.is_some());
     let searching = state
         .pending_reply_origin_navigation
@@ -123,16 +143,21 @@ pub fn sent_card(
     } else {
         tr("Original message outside the available history")
     };
-    hint(
+    container(hint(
         button(card)
             .padding(0)
             .on_press_maybe(
                 (can_navigate && !searching)
                     .then(|| AppMessage::NavigateToMessage(context.message_id.clone())),
             )
-            .style(ui_button(Tone::Transparent, Tone::Hover, Tone::Text, 4.0)),
+            .style(ui_button(Tone::Transparent, Tone::Hover, Tone::Text, 6.0)),
         label,
-    )
+    ))
+    .padding(iced::Padding {
+        bottom: 4.0,
+        ..Default::default()
+    })
+    .into()
 }
 
 pub fn composer_key(
