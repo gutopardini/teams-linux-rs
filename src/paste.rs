@@ -256,7 +256,10 @@ fn shortcut_with_search(
         && modifiers.control()
         && !modifiers.alt()
         && !modifiers.shift()
-        && matches!(physical_key, Physical::Code(Code::KeyF))
+        && (matches!(physical_key, Physical::Code(Code::KeyF))
+            || key
+                .to_latin(*physical_key)
+                .is_some_and(|ch| ch.eq_ignore_ascii_case(&'f')))
     {
         return Some(AppMessage::FocusMessageSearch);
     }
