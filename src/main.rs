@@ -110,7 +110,7 @@ pub(crate) use message_search::{
     collect_chat_search_hits, global_people_result_is_current, global_search_query_ready,
     highlighted_line, highlighted_snippet, merge_global_message_results,
     message_search_match_indices, message_search_selected_index, newest_unloaded_search_match,
-    search_highlight_spans, search_result_date,
+    search_highlight_spans, search_input_focus, search_result_date,
 };
 
 use appearance::{
@@ -649,7 +649,8 @@ enum AppMessage {
         Result<(TeamsSession, Vec<ost::api::ReadReceipt>), String>,
     ),
     NavigateToMessage(String),
-    RevealHistoryOffset(String, f32),
+    RevealHistoryOffset(String, f32, bool),
+    JumpToNewestMessages,
     ContinueReplyOriginNavigation(u64, String, String),
     ToggleMessageSearch,
     FocusMessageSearch,
@@ -1481,6 +1482,16 @@ enum GlobalChannelMessageJumpProgress {
     Missing,
 }
 
+fn find_message_index_by_id(messages: &[GraphMessage], message_id: &str) -> Option<usize> {
+    if message_id.is_empty() {
+        return None;
+    }
+    messages.iter().position(|message| {
+        message.id == message_id
+            || message.client_message_id.as_deref() == Some(message_id)
+    })
+}
+
 fn advance_global_channel_message_jump(
     state: &mut TeamsApp,
 ) -> GlobalChannelMessageJumpProgress {
@@ -1498,12 +1509,10 @@ fn advance_global_channel_message_jump(
     if state.loading_channel_messages {
         return GlobalChannelMessageJumpProgress::Waiting;
     }
-    if state
-        .channel_messages
-        .iter()
-        .any(|message| message.id == jump.message_id)
-    {
-        state.selected_message = Some(jump.message_id.clone());
+    if let Some(index) = find_message_index_by_id(&state.channel_messages, &jump.message_id) {
+        let canonical_id = state.channel_messages[index].id.clone();
+        state.selected_message = Some(canonical_id.clone());
+        state.highlighted_message = Some(canonical_id.clone());
         state.pending_global_channel_message_jump = None;
         state.pending_history_anchor = None;
         state.follow_tail = false;
@@ -1511,11 +1520,10 @@ fn advance_global_channel_message_jump(
         let epoch = jump.epoch;
         let team_id = jump.team_id;
         let channel_id = jump.channel_id;
-        let message_id = jump.message_id;
         return GlobalChannelMessageJumpProgress::Found(Task::perform(
             async move { futures_timer::Delay::new(Duration::from_millis(50)).await },
             move |_| {
-                AppMessage::FinishGlobalChannelMessageJump(epoch, team_id, channel_id, message_id)
+                AppMessage::FinishGlobalChannelMessageJump(epoch, team_id, channel_id, canonical_id)
             },
         ));
     }
@@ -1537,6 +1545,7 @@ fn advance_global_channel_message_jump(
 
     state.pending_global_channel_message_jump = None;
     state.selected_message = None;
+    state.highlighted_message = None;
     state.status = if state.channel_history_before.is_some() {
         tr("The channel opened, but the message was not found in the 12 earlier pages.").into()
     } else {
@@ -1564,11 +1573,7 @@ fn advance_global_message_jump(state: &mut TeamsApp) -> GlobalMessageJumpProgres
         return GlobalMessageJumpProgress::NotPending;
     }
 
-    if let Some(index) = state
-        .messages
-        .iter()
-        .position(|message| message.id == jump.message_id)
-    {
+    if let Some(index) = find_message_index_by_id(&state.messages, &jump.message_id) {
         if !jump.query.is_empty() {
             let matches = message_search_match_indices(&state.messages, &jump.query);
             state.message_search_open = true;
@@ -1582,7 +1587,9 @@ fn advance_global_message_jump(state: &mut TeamsApp) -> GlobalMessageJumpProgres
             state.message_search_query.clear();
             state.message_search_result_index = 0;
         }
-        state.selected_message = Some(state.messages[index].id.clone());
+        let canonical_id = state.messages[index].id.clone();
+        state.selected_message = Some(canonical_id.clone());
+        state.highlighted_message = Some(canonical_id.clone());
         state.pending_global_message_jump = None;
         state.pending_history_anchor = None;
         state.follow_tail = false;
@@ -1590,10 +1597,9 @@ fn advance_global_message_jump(state: &mut TeamsApp) -> GlobalMessageJumpProgres
 
         let epoch = state.session_epoch;
         let chat_id = jump.chat_id;
-        let message_id = jump.message_id;
         return GlobalMessageJumpProgress::Found(Task::perform(
             async move { futures_timer::Delay::new(Duration::from_millis(50)).await },
-            move |_| AppMessage::FinishGlobalMessageJump(epoch, chat_id, message_id),
+            move |_| AppMessage::FinishGlobalMessageJump(epoch, chat_id, canonical_id),
         ));
     }
 
@@ -1616,6 +1622,7 @@ fn advance_global_message_jump(state: &mut TeamsApp) -> GlobalMessageJumpProgres
     }
     state.message_search_result_index = 0;
     state.selected_message = None;
+    state.highlighted_message = None;
     state.status = if state.history_before.is_some() {
         tr("The message was not found in the recent pages. Select Search older messages to continue.").into()
     } else {
@@ -1636,13 +1643,11 @@ fn advance_reply_origin_navigation(state: &mut TeamsApp) -> ReplyOriginNavigatio
         return ReplyOriginNavigationProgress::NotPending;
     }
 
-    if let Some(index) = state
-        .messages
-        .iter()
-        .position(|message| message.id == navigation.message_id)
-    {
+    if let Some(index) = find_message_index_by_id(&state.messages, &navigation.message_id) {
+        let canonical_id = state.messages[index].id.clone();
         state.pending_reply_origin_navigation = None;
-        state.selected_message = Some(navigation.message_id);
+        state.selected_message = Some(canonical_id.clone());
+        state.highlighted_message = Some(canonical_id);
         state.pending_history_anchor = None;
         state.follow_tail = false;
         state.status.clear();
@@ -2180,7 +2185,9 @@ fn reveal_history_message(state: &TeamsApp, index: usize) -> Task<AppMessage> {
         history_scroll::message_anchor(&message_id),
         fallback,
     ))
-    .map(move |offset| AppMessage::RevealHistoryOffset(message_id.clone(), offset))
+    .map(move |(offset, at_bottom)| {
+        AppMessage::RevealHistoryOffset(message_id.clone(), offset, at_bottom)
+    })
 }
 
 fn history_message_scroll_offset(state: &TeamsApp, index: usize) -> Option<f32> {
@@ -2195,42 +2202,6 @@ fn history_message_scroll_offset(state: &TeamsApp, index: usize) -> Option<f32> 
     let message_top = (if compact { 12.0 } else { 20.0 })
         + heights.get(..index)?.iter().sum::<f32>();
     Some((message_top - 28.0).max(0.0))
-}
-
-fn history_message_scroll_task(state: &TeamsApp, index: usize) -> Task<AppMessage> {
-    let Some(active_id) = state.active_history_id() else {
-        return Task::none();
-    };
-    let messages = state.active_messages();
-    let Some(viewport) = state
-        .history_viewport
-        .as_ref()
-        .filter(|viewport| viewport.chat_id == active_id)
-    else {
-        return Task::none();
-    };
-    let heights = estimated_history_heights(
-        messages,
-        viewport.viewport_width,
-        viewport.compact,
-        &state.preferences,
-    );
-    let target = history_message_scroll_target(
-        &heights,
-        index,
-        viewport,
-        if viewport.compact { 12.0 } else { 20.0 },
-        0.0,
-    );
-    target.map_or_else(Task::none, |target| {
-        iced::widget::operation::scroll_to::<AppMessage>(
-            "message-history",
-            iced::widget::operation::AbsoluteOffset {
-                x: None,
-                y: Some(target),
-            },
-        )
-    })
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -2895,6 +2866,7 @@ struct TeamsApp {
     pending_chat_mute: Option<PendingChatMute>,
     pending_chat_hide: Option<PendingChatHide>,
     selected_message: Option<String>,
+    highlighted_message: Option<String>,
     message_text_selection: Option<message_selection::MessageTextSelection>,
     message_text_click: Option<(String, f32, f32, std::time::Instant)>,
     message_text_link: Option<message_selection::Link>,
@@ -2935,6 +2907,8 @@ struct TeamsApp {
     message_search_open: bool,
     message_search_query: String,
     message_search_result_index: usize,
+    message_search_focus_nonce: u64,
+    message_search_select_all: bool,
     pending_conversation_search: Option<PendingConversationSearch>,
     conversation_search_feedback: Option<String>,
     chat_search_results: Vec<graph::MessageSearchResult>,
@@ -6462,6 +6436,7 @@ impl TeamsApp {
             }
         }
         self.follow_tail = true;
+        self.highlighted_message = None;
     }
 
     fn discard_unconfirmed_outgoing(&mut self, client_id: &str) {
@@ -6824,6 +6799,7 @@ impl TeamsApp {
             pending_chat_mute: None,
             pending_chat_hide: None,
             selected_message: None,
+            highlighted_message: None,
             message_text_selection: None,
             message_text_click: None,
             message_text_link: None,
@@ -6864,6 +6840,8 @@ impl TeamsApp {
             message_search_open: false,
             message_search_query: String::new(),
             message_search_result_index: 0,
+            message_search_focus_nonce: 0,
+            message_search_select_all: false,
             pending_conversation_search: None,
             conversation_search_feedback: None,
             chat_search_results: Vec::new(),
@@ -9405,11 +9383,30 @@ impl TeamsApp {
                     body_row
                 }
             };
-            history = history.push(
+            let is_highlighted = self.highlighted_message.as_deref() == Some(message.id.as_str());
+            let row_body: Element<'_, AppMessage> = if is_highlighted {
                 container(
                     mouse_area(message_row)
                         .on_right_press(AppMessage::OpenMessageMenu(message.id.clone())),
                 )
+                .width(Fill)
+                .padding([6, 10])
+                .style(|theme| container::Style {
+                    background: Some(Background::Color(tone(theme, Tone::CalendarSelection))),
+                    border: Border::default()
+                        .rounded(8.0)
+                        .width(1.5)
+                        .color(tone(theme, Tone::Accent)),
+                    ..Default::default()
+                })
+                .into()
+            } else {
+                mouse_area(message_row)
+                    .on_right_press(AppMessage::OpenMessageMenu(message.id.clone()))
+                    .into()
+            };
+            history = history.push(
+                container(row_body)
                 .id(history_scroll::message_anchor(&message.id))
                 .width(Fill)
                 .padding(iced::Padding {
@@ -10473,7 +10470,7 @@ impl TeamsApp {
                     compact,
                 })
             });
-        let history = container(history_scroll::view(
+        let history_base = container(history_scroll::view(
             scroller,
             history_context,
             loading,
@@ -10482,6 +10479,73 @@ impl TeamsApp {
         ))
         .width(Fill)
         .height(Fill);
+        let jump_to_newest_overlay: Element<'_, AppMessage> =
+            if !self.follow_tail && !loading && !messages.is_empty() {
+                let jump_btn = hint(
+                    button(
+                        row![
+                            icon_tone(Icon::ArrowDown, Tone::OnPrimary, 14.0),
+                            text(tr("Jump to newest"))
+                                .size(13)
+                                .font(semibold())
+                                .style(ui_text(Tone::OnPrimary)),
+                        ]
+                        .spacing(6)
+                        .align_y(Alignment::Center),
+                    )
+                    .height(28)
+                    .padding([0, 10])
+                    .on_press(AppMessage::JumpToNewestMessages)
+                    .style(|theme, status| {
+                        let bg = match status {
+                            button::Status::Hovered => rgb(0x4f52b2),
+                            button::Status::Pressed => rgb(0x444791),
+                            _ => tone(theme, Tone::Primary),
+                        };
+                        button::Style {
+                            background: Some(Background::Color(bg)),
+                            text_color: tone(theme, Tone::OnPrimary),
+                            border: Border::default()
+                                .rounded(4.0)
+                                .width(1.0)
+                                .color(Color {
+                                    r: 0.0,
+                                    g: 0.0,
+                                    b: 0.0,
+                                    a: 0.14,
+                                }),
+                            shadow: iced::Shadow {
+                                color: Color {
+                                    r: 0.0,
+                                    g: 0.0,
+                                    b: 0.0,
+                                    a: 0.22,
+                                },
+                                offset: iced::Vector::new(0.0, 2.0),
+                                blur_radius: 6.0,
+                            },
+                            snap: true,
+                        }
+                    }),
+                    tr("Jump to newest"),
+                );
+                container(jump_btn)
+                    .width(Fill)
+                    .height(Fill)
+                    .align_x(iced::alignment::Horizontal::Right)
+                    .align_y(iced::alignment::Vertical::Bottom)
+                    .padding(iced::Padding {
+                        right: if compact { 12.0 } else { 20.0 },
+                        bottom: 10.0,
+                        ..Default::default()
+                    })
+                    .into()
+            } else {
+                space::vertical().height(0).into()
+            };
+        let history = stack![history_base, jump_to_newest_overlay]
+            .width(Fill)
+            .height(Fill);
 
         let current_draft_key = self.draft_key();
         let sending_images_here = self.pending_image_send.as_ref().is_some_and(|pending| {
@@ -11227,17 +11291,18 @@ impl TeamsApp {
 
         let composer=composer_popover::view_with_close(composer,mention_composer::view(self),false,AppMessage::CloseMentions);
         let mut content = column![header, divider()].spacing(0);
+        let mut top_banners = column![].spacing(0).width(Fill);
         if self.shows_chat_conversation()
             && self.active_conversation_surface() == ConversationSurface::Chat
             && let Some(chat_id) = self.selected_chat.as_deref()
             && let Some(pinned_banner) = pinned_messages::banner_view(self, chat_id, width, compact)
         {
-            content = content.push(pinned_banner);
+            top_banners = top_banners.push(pinned_banner);
         }
         if (self.section == Section::Teams && self.loading_channel_history)
             || (self.shows_chat_conversation() && self.loading_history)
         {
-            content = content.push(
+            top_banners = top_banners.push(
                 container(
                     text(tr("Loading older messages…"))
                         .size(12)
@@ -11349,7 +11414,7 @@ impl TeamsApp {
                     .align_y(Alignment::Center)
                     .into()
                 };
-                content = content.push(
+                top_banners = top_banners.push(
                     container(controls)
                     .width(Fill)
                     .padding([10, if compact { 12 } else { 20 }])
@@ -11360,8 +11425,9 @@ impl TeamsApp {
         let find_in_chat_side =
             self.message_search_open && self.shows_chat_conversation() && !compact && size.width >= 780.0;
         if self.message_search_open && self.shows_chat_conversation() && !find_in_chat_side {
-            content = content.push(self.find_in_chat_panel(messages, false));
+            top_banners = top_banners.push(self.find_in_chat_panel(messages, false));
         }
+        content = content.push(top_banners);
         if self.shows_chat_conversation()
             && self.active_conversation_surface() == ConversationSurface::Shared
         {
@@ -11435,23 +11501,19 @@ impl TeamsApp {
             } else {
                 transcript.into()
             };
+            let mut body_row = row![container(transcript).width(Fill).height(Fill)]
+                .width(Fill)
+                .height(Fill);
             if find_in_chat_side {
                 let divider = container(space::vertical())
                     .width(1)
                     .height(Fill)
                     .style(ui_surface(Tone::Border, false, 0.0));
-                content = content.push(
-                    row![
-                        container(transcript).width(Fill).height(Fill),
-                        divider,
-                        self.find_in_chat_panel(messages, true),
-                    ]
-                    .width(Fill)
-                    .height(Fill),
-                );
-            } else {
-                content = content.push(transcript);
+                body_row = body_row
+                    .push(divider)
+                    .push(self.find_in_chat_panel(messages, true));
             }
+            content = content.push(body_row);
         }
         if !self.status.is_empty() {
             content = content.push(
@@ -11564,14 +11626,20 @@ impl TeamsApp {
                 )),
             );
         }
-        let search_input = container(search_bar_row).style(|theme| container::Style {
-            background: Some(Background::Color(tone(theme, Tone::Canvas))),
-            border: Border::default()
-                .rounded(6.0)
-                .width(1.0)
-                .color(tone(theme, Tone::MenuBorder)),
-            ..Default::default()
-        });
+        let search_input = search_input_focus(
+            container(search_bar_row).style(|theme| container::Style {
+                background: Some(Background::Color(tone(theme, Tone::Canvas))),
+                border: Border::default()
+                    .rounded(6.0)
+                    .width(1.0)
+                    .color(tone(theme, Tone::MenuBorder)),
+                ..Default::default()
+            }),
+            "message-search",
+            self.message_search_focus_nonce,
+            self.message_search_select_all,
+            self.window_focused,
+        );
 
         let filter_pill = |label: &'static str, active: bool, msg: Option<AppMessage>| {
             let bg = if active {
@@ -17092,13 +17160,13 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
             }
             Task::none()
         }
-        AppMessage::RevealHistoryOffset(message_id, offset) => {
-            if !state.shows_chat_conversation()
+        AppMessage::RevealHistoryOffset(message_id, offset, at_bottom) => {
+            if (!state.shows_chat_conversation() && state.section != Section::Teams)
                 || state.selected_message.as_deref() != Some(message_id.as_str())
             {
                 return Task::none();
             }
-            state.follow_tail = false;
+            state.follow_tail = at_bottom;
             state.pending_history_anchor = None;
             iced::widget::operation::scroll_to(
                 "message-history",
@@ -17108,17 +17176,38 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
                 },
             )
         }
+        AppMessage::JumpToNewestMessages => {
+            if !state.shows_chat_conversation() && state.section != Section::Teams {
+                return Task::none();
+            }
+            state.follow_tail = true;
+            state.pending_history_anchor = None;
+            state.pending_global_message_jump = None;
+            state.pending_reply_origin_navigation = None;
+            state.pending_global_channel_message_jump = None;
+            state.highlighted_message = None;
+            state.selected_message = None;
+            state.message_menu_for = None;
+            let mark_read = if state.shows_chat_conversation() {
+                state
+                    .selected_chat
+                    .clone()
+                    .map(|chat_id| mark_chat_read_task(state, &chat_id))
+                    .unwrap_or_else(Task::none)
+            } else {
+                Task::none()
+            };
+            Task::batch([scroll_to_latest(), mark_read])
+        }
         AppMessage::NavigateToMessage(message_id) => {
             if !state.shows_chat_conversation() || message_id.is_empty() {
                 return Task::none();
             }
-            if let Some(index) = state
-                .messages
-                .iter()
-                .position(|message| message.id == message_id)
-            {
+            if let Some(index) = find_message_index_by_id(&state.messages, &message_id) {
+                let canonical_id = state.messages[index].id.clone();
                 state.pending_reply_origin_navigation = None;
-                state.selected_message = Some(message_id);
+                state.selected_message = Some(canonical_id.clone());
+                state.highlighted_message = Some(canonical_id);
                 state.pending_history_anchor = None;
                 state.follow_tail = false;
                 state.message_menu_for = None;
@@ -17194,8 +17283,12 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
             state.conversation_search_feedback = None;
             reset_chat_search_results(state);
             state.selected_message = None;
+            state.highlighted_message = None;
             state.message_menu_for = None;
             if state.message_search_open {
+                state.conversation_surface = ConversationSurface::Chat;
+                state.message_search_focus_nonce = state.message_search_focus_nonce.wrapping_add(1).max(1);
+                state.message_search_select_all = false;
                 iced::widget::operation::focus("message-search")
             } else {
                 // Closing search returns to the live conversation, rather than
@@ -17209,6 +17302,7 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
             if !state.shows_chat_conversation() || state.selected_chat.is_none() {
                 return Task::none();
             }
+            state.conversation_surface = ConversationSurface::Chat;
             if !state.message_search_open {
                 state.message_search_open = true;
                 state.message_search_query.clear();
@@ -17219,12 +17313,24 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
                 state.conversation_search_feedback = None;
                 reset_chat_search_results(state);
                 state.selected_message = None;
+                state.highlighted_message = None;
                 state.message_menu_for = None;
             }
             state.pending_reply_origin_navigation = None;
-            iced::widget::operation::focus("message-search")
+            state.message_search_focus_nonce = state.message_search_focus_nonce.wrapping_add(1).max(1);
+            let select_all = !state.message_search_query.is_empty();
+            state.message_search_select_all = select_all;
+            let focus = iced::widget::operation::focus("message-search");
+            if select_all {
+                focus.chain(iced::widget::operation::select_all("message-search"))
+            } else {
+                focus
+            }
         }
         AppMessage::ClearChatSearch => {
+            state.message_search_focus_nonce = state.message_search_focus_nonce.wrapping_add(1).max(1);
+            state.message_search_select_all = false;
+            state.highlighted_message = None;
             let query = String::new();
             Task::batch([
                 update_inner(state, AppMessage::MessageSearchChanged(query)),
@@ -17246,6 +17352,7 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
                 return Task::none();
             }
             state.message_search_query = query;
+            state.message_search_select_all = false;
             state.pending_conversation_search = None;
             state.pending_reply_origin_navigation = None;
             state.conversation_search_feedback = None;
@@ -17280,15 +17387,19 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
             let Some(index) = matches.last().copied() else {
                 state.message_search_result_index = 0;
                 state.selected_message = None;
+                state.highlighted_message = None;
                 return server_task;
             };
             state.message_search_result_index = matches.len() - 1;
-            state.selected_message = state
+            let matched_id = state
                 .active_messages()
                 .get(index)
                 .map(|message| message.id.clone());
+            state.selected_message = matched_id.clone();
+            state.highlighted_message = matched_id;
+            state.pending_history_anchor = None;
             state.message_menu_for = None;
-            Task::batch([history_message_scroll_task(state, index), server_task])
+            Task::batch([reveal_history_message(state, index), server_task])
         }
         AppMessage::ChatMessageSearchLoaded(epoch, sequence, chat_id, query, from, result) => {
             let current = epoch == state.session_epoch
@@ -17367,21 +17478,21 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
                 return Task::none();
             };
             state.pending_reply_origin_navigation = None;
+            state.pending_history_anchor = None;
             state.message_menu_for = None;
-            if let Some(index) = state
-                .messages
-                .iter()
-                .position(|message| message.id == message_id)
-            {
+            if let Some(index) = find_message_index_by_id(&state.messages, &message_id) {
+                let canonical_id = state.messages[index].id.clone();
                 let matches =
                     message_search_match_indices(&state.messages, &state.message_search_query);
                 state.message_search_result_index = matches
                     .iter()
                     .position(|candidate| *candidate == index)
                     .unwrap_or_default();
-                state.selected_message = Some(message_id);
+                state.selected_message = Some(canonical_id.clone());
+                state.highlighted_message = Some(canonical_id);
                 state.follow_tail = false;
-                return history_message_scroll_task(state, index);
+                state.status.clear();
+                return reveal_history_message(state, index);
             }
             state.pending_global_message_jump = Some(PendingGlobalMessageJump {
                 epoch: state.session_epoch,
@@ -17410,6 +17521,7 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
             if matches.is_empty() {
                 state.message_search_result_index = 0;
                 state.selected_message = None;
+                state.highlighted_message = None;
                 return Task::none();
             }
             let current = message_search_selected_index(
@@ -17426,12 +17538,16 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
             };
             let index = matches[next];
             state.message_search_result_index = next;
-            state.selected_message = state
+            let matched_id = state
                 .active_messages()
                 .get(index)
                 .map(|message| message.id.clone());
+            state.selected_message = matched_id.clone();
+            state.highlighted_message = matched_id;
+            state.pending_history_anchor = None;
+            state.follow_tail = false;
             state.message_menu_for = None;
-            history_message_scroll_task(state, index)
+            reveal_history_message(state, index)
         }
         AppMessage::NavigateMessageSelection(direction) => {
             state.message_text_selection = None;
@@ -19980,7 +20096,8 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
                             {
                                 state.pending_conversation_search = None;
                                 state.conversation_search_feedback = None;
-                                state.selected_message = Some(message_id);
+                                state.selected_message = Some(message_id.clone());
+                                state.highlighted_message = Some(message_id);
                                 state.message_menu_for = None;
                                 state.pending_history_anchor = None;
                                 state.follow_tail = false;
@@ -19996,7 +20113,7 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
                                         0,
                                     )
                                     .unwrap_or_default();
-                                return history_message_scroll_task(state, index);
+                                return reveal_history_message(state, index);
                             }
                         }
 
@@ -20048,15 +20165,16 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
                             });
                             if !selection_is_current && old_matches.is_empty() {
                                 let message_index = matches[index];
-                                state.selected_message = Some(
-                                    state.messages[message_index].id.clone(),
-                                );
+                                let found_id = state.messages[message_index].id.clone();
+                                state.selected_message = Some(found_id.clone());
+                                state.highlighted_message = Some(found_id);
                                 state.pending_history_anchor = None;
-                                return history_message_scroll_task(state, message_index);
+                                return reveal_history_message(state, message_index);
                             }
                         } else {
                             state.message_search_result_index = 0;
                             state.selected_message = None;
+                            state.highlighted_message = None;
                         }
                     }
                 }
@@ -22939,6 +23057,7 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
             state.people_search_error = None;
             state.image_viewer = None;
             state.selected_message = None;
+            state.highlighted_message = None;
             state.message_text_selection = None;
             state.message_text_click = None;
             state.message_text_link = None;
@@ -23112,6 +23231,7 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
             }
             state.image_viewer = None;
             state.selected_message = None;
+            state.highlighted_message = None;
             state.message_text_selection = None;
             state.message_text_click = None;
             state.message_text_link = None;
@@ -23556,11 +23676,8 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
             {
                 return Task::none();
             }
-            state
-                .messages
-                .iter()
-                .position(|message| message.id == message_id)
-                .map_or_else(Task::none, |index| history_message_scroll_task(state, index))
+            find_message_index_by_id(&state.messages, &message_id)
+                .map_or_else(Task::none, |index| reveal_history_message(state, index))
         }
         AppMessage::FinishGlobalChannelMessageJump(epoch, team_id, channel_id, message_id) => {
             if epoch != state.session_epoch
@@ -23571,11 +23688,8 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
             {
                 return Task::none();
             }
-            state
-                .channel_messages
-                .iter()
-                .position(|message| message.id == message_id)
-                .map_or_else(Task::none, |index| history_message_scroll_task(state, index))
+            find_message_index_by_id(&state.channel_messages, &message_id)
+                .map_or_else(Task::none, |index| reveal_history_message(state, index))
         }
         AppMessage::OpenRosterPersonCard(member) => {
             if !state.group_details_open
@@ -25051,6 +25165,7 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
             }
             state.image_viewer = None;
             state.selected_message = None;
+            state.highlighted_message = None;
             state.message_text_selection = None;
             state.message_text_click = None;
             state.message_text_link = None;
@@ -25178,6 +25293,7 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
             }
             state.image_viewer = None;
             state.selected_message = None;
+            state.highlighted_message = None;
             state.message_text_selection = None;
             state.message_text_click = None;
             state.message_text_link = None;
@@ -26760,6 +26876,7 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
             state.channel_reply_target = None;
             state.collapsed_channel_threads.clear();
             state.selected_message = None;
+            state.highlighted_message = None;
             state.message_menu_for = None;
             state.editing_message_id = None;
             state.editing_message_text.clear();

@@ -1473,3 +1473,215 @@ fn emoji_ink_offset(rgba: &[u8], width: u32, height: u32, zoom: f32) -> (f32, f3
         (center_y - height as f32 / 2.0) / zoom,
     )
 }
+
+#[test]
+fn ctrl_f_in_chat_focuses_search_input_and_accepts_typing() {
+    use iced::keyboard::{
+        self, Key, Location, Modifiers,
+        key::{Code, Physical},
+    };
+    let renderer = headless_renderer();
+    let mut state = TeamsApp::from_client_id(String::new());
+    state.demo_mode = true;
+    state.drafts_loaded = true;
+    state.main_window = Some(iced::window::Id::unique());
+    state.section = Section::Chats;
+    assert!(state.selected_chat.is_some());
+    assert!(!state.message_search_open);
+
+    let size = Size::new(1280.0, 720.0);
+    let viewport = Rectangle::with_size(size);
+    let limits = layout::Limits::new(Size::ZERO, size);
+    let mut tree = Tree::empty();
+
+    // Frame 1: render chat and focus composer
+    {
+        let mut element = view_impl(&state);
+        tree.diff(element.as_widget());
+        let node = element.as_widget_mut().layout(&mut tree, &renderer, &limits);
+        let mut focus_composer =
+            widget::operation::focusable::focus::<()>(widget::Id::new(composer_frame::RICH_EDITOR));
+        element
+            .as_widget_mut()
+            .operate(&mut tree, Layout::new(&node), &renderer, &mut focus_composer);
+    }
+
+    // Frame 2: press Ctrl+F
+    let mut messages = Vec::new();
+    {
+        let mut element = view_impl(&state);
+        tree.diff(element.as_widget());
+        let node = element.as_widget_mut().layout(&mut tree, &renderer, &limits);
+        let mut shell = iced::advanced::Shell::new(&mut messages);
+        let ctrl_f = iced::Event::Keyboard(keyboard::Event::KeyPressed {
+            key: Key::Character("f".into()),
+            modified_key: Key::Character("f".into()),
+            physical_key: Physical::Code(Code::KeyF),
+            location: Location::Standard,
+            modifiers: Modifiers::CTRL,
+            text: None,
+            repeat: false,
+        });
+        element.as_widget_mut().update(
+            &mut tree,
+            &ctrl_f,
+            Layout::new(&node),
+            mouse::Cursor::Unavailable,
+            &renderer,
+            &mut iced::advanced::clipboard::Null,
+            &mut shell,
+            &viewport,
+        );
+    }
+    assert!(
+        messages.iter().any(|m| matches!(m, AppMessage::FocusMessageSearch)),
+        "Ctrl+F should emit FocusMessageSearch, count={}",
+        messages.len()
+    );
+
+    for msg in messages.drain(..) {
+        let _ = update(&mut state, msg);
+    }
+    assert!(state.message_search_open, "Ctrl+F should open chat search");
+
+    // Frame 3: rebuild view with search open — SearchInputFocus must focus
+    // "message-search" automatically during layout without manually running an
+    // external focus operation, AND keep focus when loading_history toggles.
+    {
+        let mut element = view_impl(&state);
+        tree.diff(element.as_widget());
+        let node = element.as_widget_mut().layout(&mut tree, &renderer, &limits);
+
+        let mut check = widget::operation::focusable::is_focused(widget::Id::new("message-search"));
+        element.as_widget_mut().operate(
+            &mut tree,
+            Layout::new(&node),
+            &renderer,
+            &mut widget::operation::black_box(&mut check),
+        );
+        assert!(
+            matches!(check.finish(), widget::operation::Outcome::Some(true)),
+            "message-search input must be focused automatically after Ctrl+F"
+        );
+    }
+
+    // Toggling loading_history banner must not rebuild find_in_chat_panel or drop focus.
+    state.loading_history = true;
+    {
+        let mut element = view_impl(&state);
+        tree.diff(element.as_widget());
+        let node = element.as_widget_mut().layout(&mut tree, &renderer, &limits);
+        let mut check = widget::operation::focusable::is_focused(widget::Id::new("message-search"));
+        element.as_widget_mut().operate(
+            &mut tree,
+            Layout::new(&node),
+            &renderer,
+            &mut widget::operation::black_box(&mut check),
+        );
+        assert!(
+            matches!(check.finish(), widget::operation::Outcome::Some(true)),
+            "loading_history banner must not drop focus from message-search"
+        );
+    }
+    state.loading_history = false;
+
+    // Frame 4: type 'a' and check MessageSearchChanged("a")
+    let mut typed_messages = Vec::new();
+    {
+        let mut element = view_impl(&state);
+        tree.diff(element.as_widget());
+        let node = element.as_widget_mut().layout(&mut tree, &renderer, &limits);
+        let mut shell = iced::advanced::Shell::new(&mut typed_messages);
+        let key_a = iced::Event::Keyboard(keyboard::Event::KeyPressed {
+            key: Key::Character("a".into()),
+            modified_key: Key::Character("a".into()),
+            physical_key: Physical::Code(Code::KeyA),
+            location: Location::Standard,
+            modifiers: Modifiers::empty(),
+            text: Some("a".into()),
+            repeat: false,
+        });
+        element.as_widget_mut().update(
+            &mut tree,
+            &key_a,
+            Layout::new(&node),
+            mouse::Cursor::Unavailable,
+            &renderer,
+            &mut iced::advanced::clipboard::Null,
+            &mut shell,
+            &viewport,
+        );
+    }
+    assert!(
+        typed_messages
+            .iter()
+            .any(|m| matches!(m, AppMessage::MessageSearchChanged(q) if q == "a")),
+        "typing after Ctrl+F should update message search query, count={}",
+        typed_messages.len()
+    );
+}
+
+#[test]
+fn chat_search_hit_locates_exact_row_highlights_it_and_jump_to_newest_returns_to_tail() {
+    let renderer = headless_renderer();
+    let mut state = TeamsApp::from_client_id(String::new());
+    state.demo_mode = true;
+    state.drafts_loaded = true;
+    state.section = Section::Chats;
+    state.selected_chat = Some("chat-ana".into());
+    state.messages = (0..36)
+        .map(|i| GraphMessage {
+            id: format!("msg-{i:02}"),
+            author: if i % 2 == 0 { "Ana".into() } else { "Bruno".into() },
+            date: "22/12/2026".into(),
+            time: format!("10:{:02}", i % 60),
+            timestamp: format!("2026-12-22T10:{:02}:00Z", i % 60),
+            body: if i == 5 {
+                "Relatório trimestral único aprovado com sucesso.".into()
+            } else {
+                format!("Mensagem comum #{i} com conteúdo de teste para preencher altura no histórico.")
+            },
+            is_mine: i % 2 == 1,
+            ..Default::default()
+        })
+        .collect();
+    state.commit_visible_history();
+    state.message_search_open = true;
+    state.message_search_query = "trimestral".into();
+
+    let _ = update(&mut state, AppMessage::OpenChatSearchHit("msg-05".into()));
+    assert_eq!(state.selected_message.as_deref(), Some("msg-05"));
+    assert_eq!(state.highlighted_message.as_deref(), Some("msg-05"));
+    assert!(!state.follow_tail);
+
+    let size = Size::new(1280.0, 720.0);
+    let limits = layout::Limits::new(Size::ZERO, size);
+    let mut tree = Tree::empty();
+    let mut element = view_impl(&state);
+    tree.diff(element.as_widget());
+    let node = element.as_widget_mut().layout(&mut tree, &renderer, &limits);
+
+    let mut locate = history_scroll::locate_message(history_scroll::message_anchor("msg-05"), None);
+    element.as_widget_mut().operate(
+        &mut tree,
+        Layout::new(&node),
+        &renderer,
+        &mut widget::operation::black_box(&mut locate),
+    );
+    let (offset, at_bottom) = locate
+        .located()
+        .expect("target message row must be located in real layout");
+    drop(element);
+    assert!(offset > 0.0, "msg-05 should scroll to a positive offset, got {offset}");
+    assert!(!at_bottom, "msg-05 is well above the tail so Jump to newest should stay active");
+
+    let _ = update(&mut state, AppMessage::RevealHistoryOffset("msg-05".into(), offset, at_bottom));
+    assert!(!state.follow_tail);
+
+    // Clicking "Jump to newest" returns to live tail and clears the search highlight.
+    let _ = update(&mut state, AppMessage::JumpToNewestMessages);
+    assert!(state.follow_tail);
+    assert!(state.highlighted_message.is_none());
+    assert!(state.selected_message.is_none());
+    assert!(state.pending_history_anchor.is_none());
+}
