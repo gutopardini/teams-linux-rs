@@ -1,13 +1,243 @@
 //! Conversation and global-search matching. Each field is normalized on its
 //! own so a term cannot match across the boundary of two fields.
 use super::{AppMessage, semibold};
-use crate::appearance::{ui_text, Tone};
+use crate::appearance::{tone, ui_text, Tone};
 use crate::graph::{ChatSearchFilters, GraphMessage, MessageSearchResult};
 use crate::i18n::{Language, language, tr};
+use iced::advanced::{
+    self, Clipboard, Layout, Shell, Widget, layout, mouse, overlay, renderer,
+    widget::{self, Id, Operation, Tree, operation::{Focusable, focusable}, tree},
+};
 use iced::widget::{rich_text, row, text, text::Span, text::Wrapping};
-use iced::{Color, Element};
+use iced::{Border, Color, Element, Event, Length, Rectangle, Size, Theme, Vector};
 use std::collections::HashSet;
 use std::ops::Range;
+
+/// Ensures the chat search input receives focus whenever `focus_nonce` advances
+/// (e.g., Ctrl+F, clicking the header search icon, or Clear) even across
+/// `Responsive` layouts or async task batches, and paints a crisp focus ring
+/// matching the active theme.
+pub(crate) fn search_input_focus<'a>(
+    inner: impl Into<Element<'a, AppMessage>>,
+    input_id: &'static str,
+    focus_nonce: u64,
+    select_all: bool,
+    window_focused: bool,
+) -> Element<'a, AppMessage> {
+    Element::new(SearchInputFocus {
+        inner: inner.into(),
+        input_id,
+        focus_nonce,
+        select_all,
+        window_focused,
+    })
+}
+
+struct SearchInputFocus<'a, R: renderer::Renderer = iced::Renderer> {
+    inner: Element<'a, AppMessage, Theme, R>,
+    input_id: &'static str,
+    focus_nonce: u64,
+    select_all: bool,
+    window_focused: bool,
+}
+
+#[derive(Default)]
+struct SearchInputFocusState {
+    applied_nonce: u64,
+    focused: bool,
+}
+
+struct ProbeInputFocus {
+    id: Id,
+    focused: bool,
+}
+
+impl Operation for ProbeInputFocus {
+    fn focusable(&mut self, id: Option<&Id>, _: Rectangle, state: &mut dyn Focusable) {
+        if id == Some(&self.id) {
+            self.focused |= state.is_focused();
+        }
+    }
+
+    fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation)) {
+        visit(self);
+    }
+}
+
+impl<R: renderer::Renderer> Widget<AppMessage, Theme, R> for SearchInputFocus<'_, R> {
+    fn tag(&self) -> tree::Tag {
+        tree::Tag::of::<SearchInputFocusState>()
+    }
+
+    fn state(&self) -> tree::State {
+        tree::State::new(SearchInputFocusState::default())
+    }
+
+    fn size(&self) -> Size<Length> {
+        self.inner.as_widget().size()
+    }
+
+    fn children(&self) -> Vec<Tree> {
+        vec![Tree::new(&self.inner)]
+    }
+
+    fn diff(&self, tree: &mut Tree) {
+        tree.diff_children(std::slice::from_ref(&self.inner));
+    }
+
+    fn layout(&mut self, tree: &mut Tree, renderer: &R, limits: &layout::Limits) -> layout::Node {
+        let node = self
+            .inner
+            .as_widget_mut()
+            .layout(&mut tree.children[0], renderer, limits);
+        let state = tree.state.downcast_mut::<SearchInputFocusState>();
+        if self.focus_nonce > 0 && state.applied_nonce != self.focus_nonce {
+            let id = Id::new(self.input_id);
+            let mut op = focusable::focus::<()>(id.clone());
+            self.inner.as_widget_mut().operate(
+                &mut tree.children[0],
+                Layout::new(&node),
+                renderer,
+                &mut op,
+            );
+            if self.select_all {
+                let mut sel = widget::operation::text_input::select_all::<()>(id);
+                self.inner.as_widget_mut().operate(
+                    &mut tree.children[0],
+                    Layout::new(&node),
+                    renderer,
+                    &mut sel,
+                );
+            }
+            state.applied_nonce = self.focus_nonce;
+            state.focused = true;
+        }
+        node
+    }
+
+    fn operate(
+        &mut self,
+        tree: &mut Tree,
+        layout: Layout<'_>,
+        renderer: &R,
+        operation: &mut dyn Operation,
+    ) {
+        self.inner
+            .as_widget_mut()
+            .operate(&mut tree.children[0], layout, renderer, operation);
+    }
+
+    fn update(
+        &mut self,
+        tree: &mut Tree,
+        event: &Event,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        renderer: &R,
+        clipboard: &mut dyn Clipboard,
+        shell: &mut Shell<'_, AppMessage>,
+        viewport: &Rectangle,
+    ) {
+        self.inner.as_widget_mut().update(
+            &mut tree.children[0],
+            event,
+            layout,
+            cursor,
+            renderer,
+            clipboard,
+            shell,
+            viewport,
+        );
+        if matches!(
+            event,
+            Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left))
+                | Event::Touch(iced::touch::Event::FingerPressed { .. })
+                | Event::Keyboard(iced::keyboard::Event::KeyPressed { .. })
+                | Event::Window(iced::window::Event::RedrawRequested(_))
+        ) {
+            let mut probe = ProbeInputFocus {
+                id: Id::new(self.input_id),
+                focused: false,
+            };
+            self.inner
+                .as_widget_mut()
+                .operate(&mut tree.children[0], layout, renderer, &mut probe);
+            let state = tree.state.downcast_mut::<SearchInputFocusState>();
+            if state.focused != probe.focused {
+                state.focused = probe.focused;
+                shell.request_redraw();
+            }
+        }
+    }
+
+    fn draw(
+        &self,
+        tree: &Tree,
+        renderer: &mut R,
+        theme: &Theme,
+        style: &renderer::Style,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        viewport: &Rectangle,
+    ) {
+        self.inner.as_widget().draw(
+            &tree.children[0],
+            renderer,
+            theme,
+            style,
+            layout,
+            cursor,
+            viewport,
+        );
+        if self.window_focused && tree.state.downcast_ref::<SearchInputFocusState>().focused {
+            renderer.fill_quad(
+                renderer::Quad {
+                    bounds: layout.bounds(),
+                    border: Border::default()
+                        .rounded(6.0)
+                        .width(1.5)
+                        .color(tone(theme, Tone::Accent)),
+                    ..Default::default()
+                },
+                Color::TRANSPARENT,
+            );
+        }
+    }
+
+    fn mouse_interaction(
+        &self,
+        tree: &Tree,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        viewport: &Rectangle,
+        renderer: &R,
+    ) -> mouse::Interaction {
+        self.inner.as_widget().mouse_interaction(
+            &tree.children[0],
+            layout,
+            cursor,
+            viewport,
+            renderer,
+        )
+    }
+
+    fn overlay<'a>(
+        &'a mut self,
+        tree: &'a mut Tree,
+        layout: Layout<'a>,
+        renderer: &R,
+        viewport: &Rectangle,
+        translation: Vector,
+    ) -> Option<overlay::Element<'a, AppMessage, Theme, R>> {
+        self.inner.as_widget_mut().overlay(
+            &mut tree.children[0],
+            layout,
+            renderer,
+            viewport,
+            translation,
+        )
+    }
+}
 
 pub(crate) fn global_search_query_ready(query: &str, demo_mode: bool) -> bool {
     let len = query.trim().chars().count();

@@ -185,14 +185,19 @@ pub fn message_anchor(id: &str) -> widget::Id {
     widget::Id::from(format!("history-message:{id}"))
 }
 
-/// Row top inside the history scrollable. Layout bounds ignore the current
-/// scroll translation, so this is the absolute offset that puts that row at
-/// the top. `fallback` is used only when the row is not in the tree yet.
+/// Target scroll offset inside the history scrollable for a message row.
+/// Layout bounds ignore the current scroll translation, so comparing the row
+/// bounds with the scrollable content and viewport bounds frames the message
+/// comfortably inside the viewport (centered around the upper-middle third)
+/// and clamps to the valid scroll range. `fallback` is used only when the row
+/// is not in the tree yet.
 pub struct LocateMessage {
     target: widget::Id,
     fallback: Option<f32>,
     content_top: Option<f32>,
-    message_top: Option<f32>,
+    content_height: Option<f32>,
+    viewport_height: Option<f32>,
+    message_bounds: Option<Rectangle>,
 }
 
 impl LocateMessage {
@@ -201,13 +206,15 @@ impl LocateMessage {
             target,
             fallback,
             content_top: None,
-            message_top: None,
+            content_height: None,
+            viewport_height: None,
+            message_bounds: None,
         }
     }
 
     pub fn observe_container(&mut self, id: Option<&widget::Id>, bounds: Rectangle) {
-        if id == Some(&self.target) && self.message_top.is_none() {
-            self.message_top = Some(bounds.y);
+        if id == Some(&self.target) && self.message_bounds.is_none() {
+            self.message_bounds = Some(bounds);
         }
     }
 
@@ -215,12 +222,48 @@ impl LocateMessage {
         self.content_top = Some(content_top);
     }
 
+    pub fn observe_history_bounds(&mut self, bounds: Rectangle, content_bounds: Rectangle) {
+        self.content_top = Some(content_bounds.y);
+        self.content_height = Some(content_bounds.height);
+        self.viewport_height = Some(bounds.height);
+    }
+
     pub fn offset(&self) -> Option<f32> {
-        if let (Some(message), Some(content)) = (self.message_top, self.content_top) {
-            Some((message - content).max(0.0))
+        if let (Some(message), Some(content)) = (self.message_bounds, self.content_top) {
+            let relative_top = (message.y - content).max(0.0);
+            let raw_offset = match self.viewport_height {
+                Some(viewport_height) if viewport_height > 0.0 => {
+                    if message.height < viewport_height {
+                        let lead = ((viewport_height - message.height) * 0.35).max(36.0);
+                        (relative_top - lead).max(0.0)
+                    } else {
+                        (relative_top - 24.0).max(0.0)
+                    }
+                }
+                _ => relative_top,
+            };
+            let clamped = match (self.content_height, self.viewport_height) {
+                (Some(content_height), Some(viewport_height)) => {
+                    let max_scroll = (content_height - viewport_height).max(0.0);
+                    raw_offset.clamp(0.0, max_scroll)
+                }
+                _ => raw_offset,
+            };
+            Some(clamped)
         } else {
             self.fallback.map(|fallback| fallback.max(0.0))
         }
+    }
+    pub fn located(&self) -> Option<(f32, bool)> {
+        let offset = self.offset()?;
+        let at_bottom = match (self.content_height, self.viewport_height) {
+            (Some(content_height), Some(viewport_height)) => {
+                let max_scroll = (content_height - viewport_height).max(0.0);
+                (max_scroll - offset) <= 32.0
+            }
+            _ => false,
+        };
+        Some((offset, at_bottom))
     }
 }
 
@@ -228,8 +271,8 @@ pub fn locate_message(target: widget::Id, fallback: Option<f32>) -> LocateMessag
     LocateMessage::new(target, fallback)
 }
 
-impl widget::Operation<f32> for LocateMessage {
-    fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn widget::Operation<f32>)) {
+impl widget::Operation<(f32, bool)> for LocateMessage {
+    fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn widget::Operation<(f32, bool)>)) {
         operate(self);
     }
 
@@ -240,19 +283,19 @@ impl widget::Operation<f32> for LocateMessage {
     fn scrollable(
         &mut self,
         id: Option<&widget::Id>,
-        _bounds: Rectangle,
+        bounds: Rectangle,
         content_bounds: Rectangle,
         _translation: Vector,
         _state: &mut dyn widget::operation::Scrollable,
     ) {
         if id == Some(&widget::Id::new("message-history")) {
-            self.observe_history(content_bounds.y);
+            self.observe_history_bounds(bounds, content_bounds);
         }
     }
 
-    fn finish(&self) -> widget::operation::Outcome<f32> {
-        match self.offset() {
-            Some(offset) => widget::operation::Outcome::Some(offset),
+    fn finish(&self) -> widget::operation::Outcome<(f32, bool)> {
+        match self.located() {
+            Some(result) => widget::operation::Outcome::Some(result),
             None => widget::operation::Outcome::None,
         }
     }
@@ -457,5 +500,33 @@ mod tests {
         assert_eq!(locate.offset(), Some(180.0));
         locate.observe_container(Some(&widget::Id::new("other")), Rectangle::default());
         assert_eq!(locate.offset(), Some(180.0));
+    }
+
+    #[test]
+    fn locate_message_frames_target_in_viewport_clamps_and_reports_bottom_state() {
+        let mut locate = locate_message(message_anchor("mid"), None);
+        // Viewport height = 400, content height = 2400 (max_scroll = 2000)
+        locate.observe_history_bounds(
+            Rectangle { x: 0.0, y: 100.0, width: 600.0, height: 400.0 },
+            Rectangle { x: 0.0, y: 100.0, width: 600.0, height: 2400.0 },
+        );
+        // Message at relative_top = 1200, height = 80 -> lead = (400 - 80) * 0.35 = 112
+        locate.observe_container(
+            Some(&message_anchor("mid")),
+            Rectangle { x: 0.0, y: 1300.0, width: 600.0, height: 80.0 },
+        );
+        assert_eq!(locate.located(), Some((1088.0, false)));
+
+        // Message near the very bottom clamps to max_scroll and reports at_bottom = true
+        let mut tail = locate_message(message_anchor("last"), None);
+        tail.observe_history_bounds(
+            Rectangle { x: 0.0, y: 100.0, width: 600.0, height: 400.0 },
+            Rectangle { x: 0.0, y: 100.0, width: 600.0, height: 2400.0 },
+        );
+        tail.observe_container(
+            Some(&message_anchor("last")),
+            Rectangle { x: 0.0, y: 2420.0, width: 600.0, height: 60.0 },
+        );
+        assert_eq!(tail.located(), Some((2000.0, true)));
     }
 }
