@@ -26,7 +26,6 @@ pub fn spawn(
 }
 
 /// Clipboard worker thread command.
-#[derive(Eq, PartialEq)]
 pub enum Command {
     /// Store data to a clipboard.
     Store(String),
@@ -36,6 +35,14 @@ pub enum Command {
     Load,
     /// Load primary selection.
     LoadPrimary,
+    /// List offered MIME types on the active clipboard selection.
+    ListMimes(Sender<Result<Vec<String>>>),
+    /// Load raw bytes for a specific MIME type from the active clipboard selection.
+    LoadMime {
+        mime: String,
+        max_bytes: usize,
+        reply_tx: Sender<Result<Vec<u8>>>,
+    },
     /// Shutdown the worker.
     Exit,
 }
@@ -84,6 +91,15 @@ fn worker_impl(
                         let _ = state
                             .reply_tx
                             .send(Err(Error::other("requested selection is not supported")));
+                    },
+                    Command::ListMimes(reply_tx) => {
+                        let _ = reply_tx.send(state.list_selection_mimes());
+                    },
+                    Command::LoadMime { mime, max_bytes, reply_tx } => {
+                        if let Err(err) = state.load_selection_mime(mime, max_bytes, reply_tx.clone())
+                        {
+                            let _ = reply_tx.send(Err(err));
+                        }
                     },
                     Command::Exit => state.exit = true,
                 }

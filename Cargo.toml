@@ -18,7 +18,7 @@ futures-timer = "3"
 png = "0.17"
 dotenvy = "0.15.7"
 encoding_rs = "0.8.42"
-iced = { version = "0.14.0", default-features = false, features = ["wgpu", "x11", "wayland", "thread-pool", "svg", "image-without-codecs", "advanced", "lazy"] }
+iced = { version = "0.14.0", default-features = false, features = ["wgpu", "tiny-skia", "x11", "wayland", "thread-pool", "svg", "image-without-codecs", "advanced", "lazy"] }
 image-codec = { package = "image", version = "0.25", default-features = false, features = ["bmp", "gif", "jpeg", "png", "tiff", "webp"] }
 libc = "0.2"
 libloading = "0.8.9"

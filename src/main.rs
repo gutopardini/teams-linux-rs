@@ -58,6 +58,7 @@ mod drafts;
 mod desktop_presence;
 mod file_upload;
 mod graph;
+mod graphics_backend;
 mod hidden_chats;
 mod images;
 mod live_trace;
@@ -238,6 +239,7 @@ fn main() -> iced::Result {
     let initial_preferences = reading_preferences(std::env::args().any(|arg| arg == "--demo"));
     i18n::set_language(initial_preferences.language);
     typography::initialize(initial_preferences.font_family);
+    graphics_backend::configure_startup_renderer();
     iced::daemon(TeamsApp::boot, update, view)
         .title(window_title)
         .settings(iced::Settings {
@@ -676,6 +678,7 @@ enum AppMessage {
     CopyMessage(String),
     CopyPlainText(String),
     CopyComposerSelection,
+    CutComposerSelection,
     MessageTextPressed(String, usize, usize, f32, f32, Option<message_selection::Link>),
     MessageTextDragged(String, usize, usize),
     MessageTextReleased,
@@ -1108,6 +1111,7 @@ enum AppMessage {
     ChatListScrolled(f32, f32),
     PasteClipboard(Option<(usize, usize)>),
     ClipboardRead(u64, String, Result<images::Paste, String>),
+    ClipboardFallbackRead(u64, String, String, Option<String>),
     TextPasteFinished(u64, bool),
     RemoveImage(String),
     ChooseAttachmentFile,
@@ -6269,6 +6273,26 @@ impl TeamsApp {
         (selected_key == &key && start < end).then_some((*start, *end))
     }
 
+    fn selected_composer_text_and_range(&self) -> Option<(String, (usize, usize))> {
+        if self.composer_uses_editor() {
+            let selected = self.composer_content.selection().filter(|text| !text.is_empty())?;
+            let range = message_body::editor_cursor_range(&self.draft, self.composer_content.cursor());
+            if range.0 < range.1 {
+                return Some((selected, range));
+            }
+            return None;
+        }
+        let (start, end) = self.selected_draft_range()?;
+        use unicode_segmentation::UnicodeSegmentation;
+        let selected: String = self
+            .draft
+            .graphemes(true)
+            .skip(start)
+            .take(end - start)
+            .collect();
+        (!selected.is_empty()).then_some((selected, (start, end)))
+    }
+
     fn restore_composer_selection(&self, selection: (usize, usize)) -> Task<AppMessage> {
         if self.composer_uses_editor() {
             iced::widget::operation::focus("message-composer-rich")
@@ -10619,8 +10643,10 @@ impl TeamsApp {
             tr("Sending…")
         } else if queued_send_on_paste {
             tr("Preparing image to send…")
-        } else if preparing_image {
+        } else if importing_image {
             tr("Preparing image…")
+        } else if preparing_clipboard {
+            tr("Reading clipboard…")
         } else if !self.status.is_empty()
             && self.draft_key().is_some_and(|key| {
                 self.image_attempts.contains_key(&key)
@@ -10646,7 +10672,7 @@ impl TeamsApp {
             0.0
         };
         let editor_limit = composer_frame::editor_height_limit(size.height, extra_height);
-        let mut composer_input: Option<Element<'_, AppMessage>> = Some(if !drafts_ready {
+        let composer_input: Option<Element<'_, AppMessage>> = Some(if !drafts_ready {
             container(
                 text(tr("Restoring drafts…"))
                     .size(14)
@@ -10727,6 +10753,18 @@ impl TeamsApp {
                 self.draft_key().unwrap_or_default(),
                 text_paste,
                 &self.draft,
+            )
+        });
+        let composer_context_menu = (self.composer_menu == Some(composer_ui::Menu::Context))
+            .then(|| composer_ui::context_menu(self));
+        let mut composer_input: Option<Element<'_, AppMessage>> = composer_input.map(|input| {
+            composer_popover::view_with_close(
+                mouse_area(input).on_right_press(AppMessage::ToggleComposerMenu(
+                    composer_ui::Menu::Context,
+                )),
+                composer_context_menu,
+                false,
+                AppMessage::CloseComposerMenu,
             )
         });
         let send = hint(
@@ -11045,8 +11083,10 @@ impl TeamsApp {
         if preparing_image {
             let label = if queued_send_on_paste {
                 tr("Preparing image to send…")
-            } else {
+            } else if importing_image {
                 tr("Preparing image…")
+            } else {
+                tr("Reading clipboard…")
             };
             compose = compose.push(
                 container(
@@ -15519,7 +15559,7 @@ fn update_impl(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
         | AppMessage::ApplyDraftLink | AppMessage::CloseDraftLink
         | AppMessage::TypingIndicatorSent | AppMessage::DraftSaveReady(_, _)
         | AppMessage::DraftsSaved(_, _, _)
-        | AppMessage::PasteClipboard(_) | AppMessage::ClipboardRead(_, _, _) | AppMessage::ImageFileStaged(_, _, _)
+        | AppMessage::PasteClipboard(_) | AppMessage::ClipboardRead(_, _, _) | AppMessage::ClipboardFallbackRead(_, _, _, _) | AppMessage::CutComposerSelection | AppMessage::ImageFileStaged(_, _, _)
         | AppMessage::ComposerSettled | AppMessage::ComposerLineBreak(_)
         | AppMessage::WindowResized(_) | AppMessage::MainWindowMaximized(_, _)
         | AppMessage::MainWindowAction(_, _)
@@ -15565,6 +15605,8 @@ fn update_impl(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
             | AppMessage::ClearDraftHighlight
             | AppMessage::PasteClipboard(_)
             | AppMessage::ClipboardRead(_, _, _)
+            | AppMessage::ClipboardFallbackRead(_, _, _, _)
+            | AppMessage::CutComposerSelection
             | AppMessage::TextPasteFinished(_, _)
             | AppMessage::MessageTextPressed(..)
             | AppMessage::MessageTextDragged(..)
@@ -17742,10 +17784,30 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
             copy_plain_text_task(value)
         }
         AppMessage::CopyComposerSelection => {
-            let Some(selected) = state.composer_content.selection().filter(|text| !text.is_empty()) else {
+            if state.composer_menu == Some(composer_ui::Menu::Context) {
+                state.composer_menu = None;
+            }
+            let Some((selected, _)) = state.selected_composer_text_and_range() else {
                 return Task::none();
             };
             update_inner(state, AppMessage::CopyPlainText(selected))
+        }
+        AppMessage::CutComposerSelection => {
+            if state.composer_menu == Some(composer_ui::Menu::Context) {
+                state.composer_menu = None;
+            }
+            let Some((selected, (start, end))) = state.selected_composer_text_and_range() else {
+                return Task::none();
+            };
+            let copy = copy_plain_text_task(selected);
+            let (next, cursor) = insert_composer_text(&state.draft, Some((start, end)), "");
+            if state.composer_uses_editor() {
+                state.composer_content = composer_decorations::Content::with_text(&next);
+                state.composer_content
+                    .move_to(message_body::editor_cursor_at(&next, cursor));
+            }
+            let edit = update_inner(state, AppMessage::DraftChanged(next));
+            Task::batch([copy, edit, state.restore_composer_selection((cursor, cursor))])
         }
         AppMessage::PlainTextCopied(result) => {
             if let Err(error) = result {
@@ -17784,6 +17846,9 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
             Task::none()
         }
         AppMessage::PasteClipboard(selection) => {
+            if state.composer_menu == Some(composer_ui::Menu::Context) {
+                state.composer_menu = None;
+            }
             if state.clipboard_reading {
                 return Task::none();
             }
@@ -18088,27 +18153,7 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
                 }
                 Ok(images::Paste::Text(text)) => {
                     state.send_after_clipboard_ready = None;
-                    let Some(target) = target.filter(|target| target.draft_key == key) else {
-                        state.status = tr("Paste lost focus on the draft. Try again.").into();
-                        return Task::none();
-                    };
-                    if !state.clipboard_target_is_current(&target) {
-                        state.status = tr("The draft changed during paste. Copy again in the current chat.").into();
-                        return Task::none();
-                    }
-                    if state.composer_uses_editor() || text.contains('\n') {
-                        return state.insert_clipboard_document(
-                            target,
-                            message_body::ComposerPaste {
-                                text,
-                                formatting: message_body::ComposerFormatting::default(),
-                            },
-                            false,
-                        );
-                    }
-                    state.clipboard_sequence = state.clipboard_sequence.wrapping_add(1);
-                    state.clipboard_paste_selection = Some(target.selection);
-                    state.clipboard_text = Some((key, state.clipboard_sequence, text));
+                    return apply_clipboard_plain_text(state, key, target, text);
                 }
                 Ok(images::Paste::Html { html, plain }) => {
                     state.send_after_clipboard_ready = None;
@@ -18140,9 +18185,40 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
                 }
                 Err(error) => {
                     state.send_after_clipboard_ready = None;
+                    if let Some(target) = target.filter(|target| {
+                        target.epoch == epoch
+                            && target.draft_key == key
+                            && state.clipboard_target_is_current(target)
+                    }) {
+                        // Fall back to Iced's focused window clipboard (standard Wayland
+                        // wl_data_device / X11 selection) before surfacing an error.
+                        state.clipboard_reading = true;
+                        state.clipboard_paste_target = Some(target);
+                        return iced::clipboard::read().map(move |text| {
+                            AppMessage::ClipboardFallbackRead(
+                                epoch,
+                                key.clone(),
+                                error.clone(),
+                                text,
+                            )
+                        });
+                    }
                     state.status = error;
                 }
             }
+            Task::none()
+        }
+        AppMessage::ClipboardFallbackRead(epoch, key, original_error, maybe_text) => {
+            if epoch != state.session_epoch {
+                return Task::none();
+            }
+            state.clipboard_reading = false;
+            state.send_after_clipboard_ready = None;
+            let target = state.clipboard_paste_target.take();
+            if let Some(text) = maybe_text.filter(|text| !text.is_empty()) {
+                return apply_clipboard_plain_text(state, key, target, text);
+            }
+            state.status = original_error;
             Task::none()
         }
         AppMessage::RemoveImage(image_key) => {
@@ -26169,18 +26245,32 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
         AppMessage::ApplyDraftLink => composer_ui::apply_link(state),
         AppMessage::CloseDraftLink => composer_ui::close_link(state),
         AppMessage::ToggleComposerMenu(menu) => {
-            let delivery = matches!(menu, composer_ui::Menu::Actions | composer_ui::Menu::Delivery);
-            if !(state.formatting_open || delivery) || !(state.drafts_loaded || state.demo_mode) {
+            let always_allowed = matches!(
+                menu,
+                composer_ui::Menu::Actions
+                    | composer_ui::Menu::Delivery
+                    | composer_ui::Menu::Context
+            );
+            if !(state.formatting_open || always_allowed) || !(state.drafts_loaded || state.demo_mode) {
                 return Task::none();
             }
-            if delivery { state.new_message.suggestions = false; }
+            if matches!(menu, composer_ui::Menu::Actions | composer_ui::Menu::Delivery) {
+                state.new_message.suggestions = false;
+            }
             state.link_editor_open = false;
             state.composer_emoji_open = false;
             state.composer_menu = if state.composer_menu == Some(menu) { None } else { Some(menu) };
             Task::none()
         }
         AppMessage::CloseComposerMenu => {
-            if matches!(state.composer_menu, Some(composer_ui::Menu::Actions | composer_ui::Menu::Delivery)) {
+            if matches!(
+                state.composer_menu,
+                Some(
+                    composer_ui::Menu::Actions
+                        | composer_ui::Menu::Delivery
+                        | composer_ui::Menu::Context
+                )
+            ) {
                 state.composer_menu = None;
                 return state.focus_after_delivery();
             }
@@ -29571,6 +29661,36 @@ fn composer_send_separator() -> Element<'static, AppMessage> {
         .height(28)
         .style(ui_surface(Tone::Border, false, 0.0))
         .into()
+}
+
+fn apply_clipboard_plain_text(
+    state: &mut TeamsApp,
+    key: String,
+    target: Option<ClipboardPasteTarget>,
+    text: String,
+) -> Task<AppMessage> {
+    let Some(target) = target.filter(|target| target.draft_key == key) else {
+        state.status = tr("Paste lost focus on the draft. Try again.").into();
+        return Task::none();
+    };
+    if !state.clipboard_target_is_current(&target) {
+        state.status = tr("The draft changed during paste. Copy again in the current chat.").into();
+        return Task::none();
+    }
+    if state.composer_uses_editor() || text.contains('\n') {
+        return state.insert_clipboard_document(
+            target,
+            message_body::ComposerPaste {
+                text,
+                formatting: message_body::ComposerFormatting::default(),
+            },
+            false,
+        );
+    }
+    state.clipboard_sequence = state.clipboard_sequence.wrapping_add(1);
+    state.clipboard_paste_selection = Some(target.selection);
+    state.clipboard_text = Some((key, state.clipboard_sequence, text));
+    Task::none()
 }
 
 fn insert_composer_text(draft: &str, selection: Option<(usize, usize)>, insertion: &str) -> (String, usize) {
@@ -34262,6 +34382,90 @@ mod tests {
             AppMessage::ClipboardRead(epoch, key, Ok(images::Paste::Image(images::demo_image()))),
         );
         assert!(!state.sending_message);
+    }
+
+    #[test]
+    fn clipboard_read_error_falls_back_to_iced_clipboard_before_reporting_failure() {
+        let mut state = TeamsApp::from_client_id(String::new());
+        state.demo_mode = true;
+        let key = state.draft_key().unwrap();
+        let epoch = state.session_epoch;
+        state.clipboard_reading = true;
+        state.clipboard_paste_target = Some(ClipboardPasteTarget {
+            epoch,
+            draft_key: key.clone(),
+            revision: 0,
+            selection: (0, 0),
+        });
+
+        let _ = update_inner(
+            &mut state,
+            AppMessage::ClipboardRead(
+                epoch,
+                key.clone(),
+                Err("Não foi possível acessar a área de transferência.".into()),
+            ),
+        );
+        // Must keep paste target pending while Iced's focused window clipboard read runs.
+        assert!(state.clipboard_reading);
+        assert!(state.clipboard_paste_target.is_some());
+        assert!(state.status.is_empty());
+
+        let _ = update_inner(
+            &mut state,
+            AppMessage::ClipboardFallbackRead(
+                epoch,
+                key.clone(),
+                "Não foi possível acessar a área de transferência.".into(),
+                Some("texto colado via Wayland".into()),
+            ),
+        );
+        assert!(!state.clipboard_reading);
+        assert!(state.status.is_empty());
+        assert_eq!(
+            state.clipboard_text.as_ref().map(|(k, _, text)| (k.as_str(), text.as_str())),
+            Some((key.as_str(), "texto colado via Wayland"))
+        );
+
+        // When fallback also has no text, surface the original error cleanly.
+        state.clipboard_reading = true;
+        state.clipboard_paste_target = Some(ClipboardPasteTarget {
+            epoch,
+            draft_key: key.clone(),
+            revision: 0,
+            selection: (0, 0),
+        });
+        let _ = update_inner(
+            &mut state,
+            AppMessage::ClipboardFallbackRead(
+                epoch,
+                key,
+                "Não foi possível acessar a área de transferência.".into(),
+                None,
+            ),
+        );
+        assert!(!state.clipboard_reading);
+        assert_eq!(state.status, "Não foi possível acessar a área de transferência.");
+    }
+
+    #[test]
+    fn composer_right_click_context_menu_opens_and_cuts_selected_text() {
+        let mut state = TeamsApp::from_client_id(String::new());
+        state.demo_mode = true;
+        state.formatting_open = false;
+        let _ = update_inner(&mut state, AppMessage::DraftChanged("hello world".into()));
+        let key = state.draft_key().unwrap();
+        state.draft_selection = Some((key, 6, 11));
+
+        let _ = update_inner(
+            &mut state,
+            AppMessage::ToggleComposerMenu(composer_ui::Menu::Context),
+        );
+        assert_eq!(state.composer_menu, Some(composer_ui::Menu::Context));
+
+        let _ = update_inner(&mut state, AppMessage::CutComposerSelection);
+        assert_eq!(state.composer_menu, None);
+        assert_eq!(state.draft, "hello ");
     }
 
     #[test]

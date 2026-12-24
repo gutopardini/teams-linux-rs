@@ -4,7 +4,41 @@ use crate::*;
 use iced::widget::column;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Menu { FontSize, TextColor, Highlight, Table, More, Actions, Delivery }
+pub enum Menu { FontSize, TextColor, Highlight, Table, More, Actions, Delivery, Context }
+
+pub fn context_menu(state: &TeamsApp) -> Element<'static, AppMessage> {
+    let has_selection = if state.composer_uses_editor() {
+        state
+            .composer_content
+            .selection()
+            .is_some_and(|text| !text.is_empty())
+    } else {
+        state.selected_draft_range().is_some_and(|(start, end)| end > start)
+    };
+    let item = |label: &'static str, shortcut: &'static str, message: Option<AppMessage>| {
+        let tone = if message.is_some() { Tone::Text } else { Tone::Muted };
+        button(
+            row![
+                text(label).size(13).style(ui_text(tone)),
+                space::horizontal(),
+                text(shortcut).size(11).style(ui_text(Tone::Muted)),
+            ]
+            .spacing(12)
+            .align_y(Alignment::Center),
+        )
+        .width(Fill)
+        .padding([6, 10])
+        .on_press_maybe(message)
+        .style(ui_button(Tone::Transparent, Tone::Hover, tone, 4.0))
+    };
+    let content = column![
+        item(tr("Cut"), "Ctrl+X", has_selection.then_some(AppMessage::CutComposerSelection)),
+        item(tr("Copy"), "Ctrl+C", has_selection.then_some(AppMessage::CopyComposerSelection)),
+        item(tr("Paste"), "Ctrl+V", Some(AppMessage::PasteClipboard(None))),
+    ]
+    .spacing(2);
+    popup(content, 176.0)
+}
 
 pub fn open_link(state: &mut TeamsApp) -> Task<AppMessage> {
     if !state.formatting_open || !(state.drafts_loaded || state.demo_mode) { return Task::none(); }
