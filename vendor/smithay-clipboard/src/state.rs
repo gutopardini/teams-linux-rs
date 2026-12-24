@@ -144,17 +144,96 @@ impl State {
         Some(())
     }
 
+    fn active_clipboard_seat(&self) -> Result<&ClipboardSeatState> {
+        if let Some(latest) = self.latest_seat.as_ref() {
+            if let Some(seat) = self.seats.get(latest) {
+                if seat.has_focus {
+                    return Ok(seat);
+                }
+            }
+        }
+        if let Some(seat) = self.seats.values().find(|seat| seat.has_focus) {
+            return Ok(seat);
+        }
+        if self.latest_seat.is_none() && self.seats.is_empty() {
+            Err(Error::other("no events received on any seat"))
+        } else {
+            Err(Error::other("client doesn't have focus"))
+        }
+    }
+
+    /// List MIME types currently offered by the clipboard selection on the focused seat.
+    pub fn list_selection_mimes(&self) -> Result<Vec<String>> {
+        if self.data_device_manager_state.is_none() {
+            return Err(Error::other("requested selection is not supported"));
+        }
+        let seat = self.active_clipboard_seat()?;
+        let Some(selection) = seat.data_device.as_ref().and_then(|data| data.data().selection_offer())
+        else {
+            return Ok(Vec::new());
+        };
+        Ok(selection.with_mime_types(<[String]>::to_vec))
+    }
+
+    /// Load raw bytes for `mime` from the clipboard selection on the focused seat.
+    pub fn load_selection_mime(
+        &mut self,
+        mime: String,
+        max_bytes: usize,
+        reply_tx: Sender<Result<Vec<u8>>>,
+    ) -> Result<()> {
+        if self.data_device_manager_state.is_none() {
+            return Err(Error::other("requested selection is not supported"));
+        }
+        let seat = self.active_clipboard_seat()?;
+        let selection = seat
+            .data_device
+            .as_ref()
+            .and_then(|data| data.data().selection_offer())
+            .ok_or_else(|| Error::other("selection is empty"))?;
+
+        let read_pipe = selection.receive(mime).map_err(|err| match err {
+            DataOfferError::InvalidReceive => Error::other("offer is not ready yet"),
+            DataOfferError::Io(err) => err,
+        })?;
+
+        set_non_blocking(read_pipe.as_raw_fd())?;
+
+        let limit = max_bytes.saturating_add(1);
+        let mut reader_buffer = [0; 8192];
+        let mut content = Vec::new();
+        let _ = self.loop_handle.insert_source(read_pipe, move |_, file, _| {
+            let file = unsafe { file.get_mut() };
+            loop {
+                match file.read(&mut reader_buffer) {
+                    Ok(0) => {
+                        let _ = reply_tx.send(Ok(mem::take(&mut content)));
+                        break PostAction::Remove;
+                    },
+                    Ok(n) => {
+                        let remaining = limit.saturating_sub(content.len());
+                        let take = n.min(remaining);
+                        content.extend_from_slice(&reader_buffer[..take]);
+                        if content.len() >= limit {
+                            let _ = reply_tx.send(Ok(mem::take(&mut content)));
+                            break PostAction::Remove;
+                        }
+                    },
+                    Err(err) if err.kind() == ErrorKind::WouldBlock => break PostAction::Continue,
+                    Err(err) => {
+                        let _ = reply_tx.send(Err(err));
+                        break PostAction::Remove;
+                    },
+                }
+            }
+        });
+
+        Ok(())
+    }
+
     /// Load selection for the given target.
     pub fn load_selection(&mut self, ty: SelectionTarget) -> Result<()> {
-        let latest = self
-            .latest_seat
-            .as_ref()
-            .ok_or_else(|| Error::other("no events received on any seat"))?;
-        let seat = self.seats.get_mut(latest).ok_or_else(|| Error::other("active seat lost"))?;
-
-        if !seat.has_focus {
-            return Err(Error::other("client doesn't have focus"));
-        }
+        let seat = self.active_clipboard_seat()?;
 
         let (read_pipe, mime_type) = match ty {
             SelectionTarget::Clipboard => {
@@ -548,6 +627,7 @@ impl Dispatch<WlKeyboard, ObjectId, State> for State {
             WlKeyboardEvent::Enter { serial, .. } => {
                 seat_state.latest_serial = serial;
                 seat_state.has_focus = true;
+                state.latest_seat = Some(data.clone());
             },
             WlKeyboardEvent::Leave { .. } => {
                 seat_state.latest_serial = 0;

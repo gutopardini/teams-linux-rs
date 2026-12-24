@@ -5,8 +5,11 @@
 
 #![deny(clippy::all, clippy::if_not_else, clippy::enum_glob_use)]
 use std::ffi::c_void;
-use std::io::Result;
-use std::sync::mpsc::{self, Receiver};
+use std::io::{Error, ErrorKind, Result};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
+use std::sync::{Mutex, OnceLock};
+use std::time::Duration;
 
 use sctk::reexports::calloop::channel::{self, Sender};
 use sctk::reexports::client::Connection;
@@ -19,8 +22,72 @@ mod worker;
 
 pub use dnd::{DndEvent, set_dnd_handler};
 
+const CLIPBOARD_REQUEST_TIMEOUT: Duration = Duration::from_secs(3);
+
+struct ActiveClipboard {
+    id: u64,
+    sender: Sender<worker::Command>,
+}
+
+fn active_slot() -> &'static Mutex<Option<ActiveClipboard>> {
+    static ACTIVE: OnceLock<Mutex<Option<ActiveClipboard>>> = OnceLock::new();
+    ACTIVE.get_or_init(|| Mutex::new(None))
+}
+
+fn next_clipboard_id() -> u64 {
+    static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+    NEXT_ID.fetch_add(1, Ordering::Relaxed)
+}
+
+fn active_sender() -> Option<Sender<worker::Command>> {
+    active_slot().lock().ok().and_then(|slot| slot.as_ref().map(|entry| entry.sender.clone()))
+}
+
+/// Lists the MIME types offered by the active Wayland window's clipboard selection.
+///
+/// Returns `None` if no `smithay-clipboard` instance is currently running.
+pub fn active_clipboard_mimes() -> Option<Result<Vec<String>>> {
+    let sender = active_sender()?;
+    let (reply_tx, reply_rx) = mpsc::channel();
+    if sender.send(worker::Command::ListMimes(reply_tx)).is_err() {
+        return Some(Err(Error::other("clipboard is dead.")));
+    }
+    Some(match reply_rx.recv_timeout(CLIPBOARD_REQUEST_TIMEOUT) {
+        Ok(result) => result,
+        Err(RecvTimeoutError::Timeout) => {
+            Err(Error::new(ErrorKind::TimedOut, "clipboard mime query timed out"))
+        },
+        Err(RecvTimeoutError::Disconnected) => Err(Error::other("clipboard is dead.")),
+    })
+}
+
+/// Reads raw bytes for `mime` from the active Wayland window's clipboard selection.
+///
+/// Reads at most `max_bytes + 1` bytes so callers can detect oversized payloads without
+/// buffering unbounded data. Returns `None` if no `smithay-clipboard` instance is running.
+pub fn read_active_clipboard_mime(mime: &str, max_bytes: usize) -> Option<Result<Vec<u8>>> {
+    let sender = active_sender()?;
+    let (reply_tx, reply_rx) = mpsc::channel();
+    let command = worker::Command::LoadMime {
+        mime: mime.to_owned(),
+        max_bytes,
+        reply_tx,
+    };
+    if sender.send(command).is_err() {
+        return Some(Err(Error::other("clipboard is dead.")));
+    }
+    Some(match reply_rx.recv_timeout(CLIPBOARD_REQUEST_TIMEOUT) {
+        Ok(result) => result,
+        Err(RecvTimeoutError::Timeout) => {
+            Err(Error::new(ErrorKind::TimedOut, "clipboard read timed out"))
+        },
+        Err(RecvTimeoutError::Disconnected) => Err(Error::other("clipboard is dead.")),
+    })
+}
+
 /// Access to a Wayland clipboard.
 pub struct Clipboard {
+    id: u64,
     request_sender: Sender<worker::Command>,
     request_receiver: Receiver<Result<String>>,
     clipboard_thread: Option<std::thread::JoinHandle<()>>,
@@ -45,8 +112,12 @@ impl Clipboard {
 
         let name = String::from("smithay-clipboard");
         let clipboard_thread = worker::spawn(name, connection, rx_chan, clipboard_reply_sender);
+        let id = next_clipboard_id();
+        if let Ok(mut slot) = active_slot().lock() {
+            *slot = Some(ActiveClipboard { id, sender: request_sender.clone() });
+        }
 
-        Self { request_receiver, request_sender, clipboard_thread }
+        Self { id, request_receiver, request_sender, clipboard_thread }
     }
 
     /// Load clipboard data.
@@ -98,6 +169,11 @@ impl Clipboard {
 
 impl Drop for Clipboard {
     fn drop(&mut self) {
+        if let Ok(mut slot) = active_slot().lock() {
+            if slot.as_ref().is_some_and(|entry| entry.id == self.id) {
+                *slot = None;
+            }
+        }
         // Shutdown smithay-clipboard.
         let _ = self.request_sender.send(worker::Command::Exit);
         if let Some(clipboard_thread) = self.clipboard_thread.take() {

@@ -124,25 +124,67 @@ trait ClipboardSource {
     fn text(&mut self) -> Option<String>;
 }
 
+enum WaylandClipboardBackend {
+    #[cfg(target_os = "linux")]
+    Smithay(HashSet<String>),
+    DataControl(HashSet<String>),
+}
+
+impl WaylandClipboardBackend {
+    fn offered(&self) -> &HashSet<String> {
+        match self {
+            #[cfg(target_os = "linux")]
+            Self::Smithay(offered) => offered,
+            Self::DataControl(offered) => offered,
+        }
+    }
+
+    fn read_mime(&self, mime: &str, max_bytes: usize, read_error: &str) -> Result<Option<Vec<u8>>, String> {
+        match self {
+            #[cfg(target_os = "linux")]
+            Self::Smithay(_) => read_smithay_clipboard_mime(mime, max_bytes, read_error),
+            Self::DataControl(_) => read_wayland_clipboard_mime(mime, max_bytes, read_error),
+        }
+    }
+
+    fn read_text(&self) -> Option<String> {
+        match self {
+            #[cfg(target_os = "linux")]
+            Self::Smithay(offered) => read_smithay_clipboard_text(offered),
+            Self::DataControl(_) => read_wayland_clipboard_text(),
+        }
+    }
+}
+
 struct SystemClipboard {
-    wayland_mimes: Option<HashSet<String>>,
+    wayland: Option<WaylandClipboardBackend>,
     native: Option<arboard::Clipboard>,
     native_checked: bool,
 }
 
 impl SystemClipboard {
     fn new() -> Self {
-        let wayland_mimes = if std::env::var_os("WAYLAND_DISPLAY").is_some() {
-            wl_clipboard_rs::paste::get_mime_types(
-                wl_clipboard_rs::paste::ClipboardType::Regular,
-                wl_clipboard_rs::paste::Seat::Unspecified,
-            )
-            .ok()
+        let wayland = if std::env::var_os("WAYLAND_DISPLAY").is_some() {
+            #[cfg(target_os = "linux")]
+            let smithay = smithay_clipboard::active_clipboard_mimes()
+                .and_then(Result::ok)
+                .map(|mimes| WaylandClipboardBackend::Smithay(mimes.into_iter().collect()));
+            #[cfg(not(target_os = "linux"))]
+            let smithay: Option<WaylandClipboardBackend> = None;
+
+            smithay.or_else(|| {
+                wl_clipboard_rs::paste::get_mime_types(
+                    wl_clipboard_rs::paste::ClipboardType::Regular,
+                    wl_clipboard_rs::paste::Seat::Unspecified,
+                )
+                .ok()
+                .map(WaylandClipboardBackend::DataControl)
+            })
         } else {
             None
         };
         Self {
-            wayland_mimes,
+            wayland,
             native: None,
             native_checked: false,
         }
@@ -159,9 +201,9 @@ impl SystemClipboard {
 
 impl ClipboardSource for SystemClipboard {
     fn image(&mut self) -> Result<Option<StagedImage>, String> {
-        if let Some(offered) = &self.wayland_mimes {
-            if let Some(mime) = clipboard_image_mime(offered) {
-                if let Some(bytes) = read_wayland_clipboard_mime(mime, MAX_BYTES, "Não foi possível ler a imagem copiada.")? {
+        if let Some(wayland) = &self.wayland {
+            if let Some(mime) = clipboard_image_mime(wayland.offered()) {
+                if let Some(bytes) = wayland.read_mime(mime, MAX_BYTES, "Não foi possível ler a imagem copiada.")? {
                     return stage_image_bytes(bytes).map(Some);
                 }
             }
@@ -174,10 +216,11 @@ impl ClipboardSource for SystemClipboard {
     }
 
     fn html(&mut self) -> Option<String> {
-        if let Some(offered) = &self.wayland_mimes {
+        if let Some(wayland) = &self.wayland {
+            let offered = wayland.offered();
             for mime in ["text/html", "text/html;charset=utf-8"] {
                 if offered.contains(mime)
-                    && let Ok(Some(bytes)) = read_wayland_clipboard_mime(mime, MAX_CLIPBOARD_BYTES, "")
+                    && let Ok(Some(bytes)) = wayland.read_mime(mime, MAX_CLIPBOARD_BYTES, "")
                     && let Ok(html) = String::from_utf8(bytes)
                 {
                     return Some(html);
@@ -189,7 +232,8 @@ impl ClipboardSource for SystemClipboard {
     }
 
     fn rtf(&mut self) -> Option<Vec<u8>> {
-        if let Some(offered) = &self.wayland_mimes {
+        if let Some(wayland) = &self.wayland {
+            let offered = wayland.offered();
             for mime in [
                 "text/rtf",
                 "text/rtf;charset=utf-8",
@@ -198,7 +242,7 @@ impl ClipboardSource for SystemClipboard {
                 "text/richtext",
             ] {
                 if offered.contains(mime)
-                    && let Ok(Some(bytes)) = read_wayland_clipboard_mime(mime, MAX_CLIPBOARD_BYTES, "")
+                    && let Ok(Some(bytes)) = wayland.read_mime(mime, MAX_CLIPBOARD_BYTES, "")
                 {
                     return Some(bytes);
                 }
@@ -208,14 +252,15 @@ impl ClipboardSource for SystemClipboard {
     }
 
     fn text(&mut self) -> Option<String> {
-        if let Some(offered) = &self.wayland_mimes {
-            let has_text = offered
+        if let Some(wayland) = &self.wayland {
+            let has_text = wayland
+                .offered()
                 .iter()
                 .any(|mime| mime.starts_with("text/") || mime == "UTF8_STRING" || mime == "STRING");
             if !has_text {
                 return None;
             }
-            if let Some(text) = read_wayland_clipboard_text().filter(|text| !text.is_empty()) {
+            if let Some(text) = wayland.read_text().filter(|text| !text.is_empty()) {
                 return Some(text);
             }
             return None;
@@ -227,7 +272,7 @@ impl ClipboardSource for SystemClipboard {
 
 fn read_clipboard_blocking() -> Result<Paste, String> {
     let mut source = SystemClipboard::new();
-    if source.wayland_mimes.is_none() && source.native().is_none() {
+    if source.wayland.is_none() && source.native().is_none() {
         return Err("Não foi possível acessar a área de transferência.".into());
     }
     read_clipboard_from(&mut source)
@@ -256,6 +301,45 @@ fn clipboard_image_mime(offered: &HashSet<String>) -> Option<&'static str> {
     ["image/png", "image/jpeg", "image/jpg", "image/webp", "image/bmp", "image/x-bmp", "image/gif", "image/tiff", "image/x-tiff"]
         .into_iter()
         .find(|mime| offered.contains(*mime))
+}
+
+#[cfg(target_os = "linux")]
+fn clipboard_text_mime(offered: &HashSet<String>) -> Option<&'static str> {
+    ["text/plain;charset=utf-8", "UTF8_STRING", "text/plain", "STRING"]
+        .into_iter()
+        .find(|mime| offered.contains(*mime))
+}
+
+#[cfg(target_os = "linux")]
+fn read_smithay_clipboard_mime(
+    mime: &str,
+    max_bytes: usize,
+    read_error: &str,
+) -> Result<Option<Vec<u8>>, String> {
+    let Some(result) = smithay_clipboard::read_active_clipboard_mime(mime, max_bytes) else {
+        return Ok(None);
+    };
+    let bytes = match result {
+        Ok(bytes) => bytes,
+        Err(_) if read_error.is_empty() => return Ok(None),
+        Err(_) => return Err(read_error.to_owned()),
+    };
+    if bytes.len() > max_bytes {
+        return Err("A imagem ultrapassa o limite de 32 MB.".into());
+    }
+    Ok(Some(bytes))
+}
+
+#[cfg(target_os = "linux")]
+fn read_smithay_clipboard_text(offered: &HashSet<String>) -> Option<String> {
+    let mime = clipboard_text_mime(offered)?;
+    let bytes = smithay_clipboard::read_active_clipboard_mime(mime, MAX_CLIPBOARD_BYTES)?.ok()?;
+    if bytes.len() > MAX_CLIPBOARD_BYTES {
+        return None;
+    }
+    let text = String::from_utf8(bytes)
+        .unwrap_or_else(|error| String::from_utf8_lossy(error.as_bytes()).into_owned());
+    Some(text.replace("\r\n", "\n").replace('\r', "\n"))
 }
 
 fn read_wayland_clipboard_mime(
@@ -3221,5 +3305,22 @@ mod tests {
                 std::path::PathBuf::from("/tmp/second image.png"),
             ]
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn clipboard_text_mime_prefers_utf8_over_plain_fallbacks() {
+        let mimes = HashSet::from([
+            "text/plain".to_owned(),
+            "text/plain;charset=utf-8".to_owned(),
+            "UTF8_STRING".to_owned(),
+        ]);
+        assert_eq!(clipboard_text_mime(&mimes), Some("text/plain;charset=utf-8"));
+
+        let x11_only = HashSet::from(["UTF8_STRING".to_owned(), "STRING".to_owned()]);
+        assert_eq!(clipboard_text_mime(&x11_only), Some("UTF8_STRING"));
+
+        let image_only = HashSet::from(["image/png".to_owned()]);
+        assert_eq!(clipboard_text_mime(&image_only), None);
     }
 }

@@ -2,13 +2,74 @@
 //! unchanged frames, resize and local mirroring never decode/resize on CPU.
 use crate::AppMessage;
 use iced::widget::{image, shader};
-use iced::{Element, Rectangle, mouse, wgpu};
+use iced::{ContentFit, Element, Rectangle, mouse, wgpu};
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 // Iced can create its device with wgpu's downlevel limits.
 pub(crate) const MAX_FRAME_TEXTURE_DIMENSION: u32 = 2048;
 
+static SOFTWARE_RENDERER: AtomicBool = AtomicBool::new(false);
+
+pub fn set_software_renderer(enabled: bool) {
+    SOFTWARE_RENDERER.store(enabled, Ordering::Relaxed);
+}
+
+pub fn is_software_renderer() -> bool {
+    SOFTWARE_RENDERER.load(Ordering::Relaxed)
+}
+
+fn mirror_rgba_handle(frame: image::Handle) -> image::Handle {
+    let image::Handle::Rgba {
+        width,
+        height,
+        pixels,
+        ..
+    } = &frame
+    else {
+        return frame;
+    };
+    if !valid_frame(*width, *height, pixels.len()) {
+        return frame;
+    }
+    let width_usize = *width as usize;
+    let row_bytes = width_usize * 4;
+    let mut mirrored = vec![0u8; pixels.len()];
+    for (src_row, dst_row) in pixels
+        .chunks_exact(row_bytes)
+        .zip(mirrored.chunks_exact_mut(row_bytes))
+    {
+        for x in 0..width_usize {
+            let src_offset = (width_usize - 1 - x) * 4;
+            let dst_offset = x * 4;
+            dst_row[dst_offset..dst_offset + 4]
+                .copy_from_slice(&src_row[src_offset..src_offset + 4]);
+        }
+    }
+    image::Handle::from_rgba(*width, *height, mirrored)
+}
+
+fn software_view(frame: image::Handle, mirror: bool, cover: bool) -> Element<'static, AppMessage> {
+    let frame = if mirror {
+        mirror_rgba_handle(frame)
+    } else {
+        frame
+    };
+    image::Image::new(frame)
+        .content_fit(if cover {
+            ContentFit::Cover
+        } else {
+            ContentFit::Contain
+        })
+        .width(iced::Fill)
+        .height(iced::Fill)
+        .into()
+}
+
 pub fn view(stream: u64, frame: image::Handle, mirror: bool) -> Element<'static, AppMessage> {
+    if is_software_renderer() {
+        return software_view(frame, mirror, false);
+    }
     shader::Shader::new(Surface {
         stream,
         frame,
@@ -20,6 +81,9 @@ pub fn view(stream: u64, frame: image::Handle, mirror: bool) -> Element<'static,
     .into()
 }
 pub fn view_cover(stream: u64, frame: image::Handle, mirror: bool) -> Element<'static, AppMessage> {
+    if is_software_renderer() {
+        return software_view(frame, mirror, true);
+    }
     shader::Shader::new(Surface {
         stream,
         frame,
@@ -545,5 +609,35 @@ mod tests {
         assert!(valid_frame(1152, 2048, 1152 * 2048 * 4));
         assert!(!valid_frame(640, 480, 640 * 480 * 4 - 1));
         assert!(!valid_frame(4000, 4000, 4000 * 4000 * 4));
+    }
+
+    #[test]
+    fn software_mirror_flips_rgba_rows_horizontally() {
+        let frame = image::Handle::from_rgba(
+            2,
+            2,
+            vec![
+                1, 2, 3, 255, 4, 5, 6, 255, // row 0
+                7, 8, 9, 255, 10, 11, 12, 255, // row 1
+            ],
+        );
+        let mirrored = mirror_rgba_handle(frame);
+        let image::Handle::Rgba {
+            width,
+            height,
+            pixels,
+            ..
+        } = mirrored
+        else {
+            panic!("expected RGBA handle");
+        };
+        assert_eq!((width, height), (2, 2));
+        assert_eq!(
+            pixels.as_ref(),
+            &[
+                4, 5, 6, 255, 1, 2, 3, 255, // row 0 mirrored
+                10, 11, 12, 255, 7, 8, 9, 255, // row 1 mirrored
+            ]
+        );
     }
 }
