@@ -356,6 +356,7 @@ impl Client {
         name: &str,
         input: String,
         output: String,
+        prior_observer: Option<watch::Receiver<bool>>,
     ) -> Result<Self, Fault> {
         let person = crate::avatars::person_id(user_id).ok_or(Fault::Identity)?;
         let identity = LocalParticipant {
@@ -369,40 +370,56 @@ impl Client {
         let stun_service = session.native_stun_service();
         let resolving_link = link.clone();
         let prep: Prep = Box::pin(async move {
-            let resolved = resolving_link.resolve_thread().await.map_err(|_| Fault::Invitation)?;
-            tokio::task::spawn_blocking(move || {
-                let (route, transport) = if let Some(url) = resolved.active_call_url() {
-                    let route = CallRoute::from_controller_url(url).map_err(|_| Fault::Route)?;
-                    let transport = session
-                        .calling_transport_for_url(url)
-                        .map_err(|_| Fault::Session)?;
-                    (route, transport)
-                } else {
-                    session
-                        .native_meeting_transport()
-                        .map_err(|_| Fault::Session)?
-                };
-                let relay_request = session.native_relay_request().ok();
-                let refresh_session = session.clone();
-                let relay_refresh: Option<
-                    std::sync::Arc<dyn Fn() -> Option<crate::call_relay::RelayRequest> + Send + Sync>,
-                > = Some(std::sync::Arc::new(move || {
-                    refresh_session.native_relay_request_fresh().ok()
-                }));
-                Ok(PreparedCall {
-                    resolved_invitation: Some(resolved),
-                    offer_profile: OfferProfile::MacSdes,
-                    route,
-                    transport,
-                    identity,
-                    addresses: host_addresses()?,
-                    stun_service,
-                    relay_request,
-                    relay_refresh,
+            let wait_observer = async move {
+                if let Some(mut done) = prior_observer {
+                    let _ = tokio::time::timeout(Duration::from_secs(2), async move {
+                        while !*done.borrow() {
+                            if done.changed().await.is_err() {
+                                break;
+                            }
+                        }
+                    })
+                    .await;
+                }
+            };
+            let resolve_and_prepare = async move {
+                let resolved = resolving_link.resolve_thread().await.map_err(|_| Fault::Invitation)?;
+                tokio::task::spawn_blocking(move || {
+                    let (route, transport) = if let Some(url) = resolved.active_call_url() {
+                        let route = CallRoute::from_controller_url(url).map_err(|_| Fault::Route)?;
+                        let transport = session
+                            .calling_transport_for_url(url)
+                            .map_err(|_| Fault::Session)?;
+                        (route, transport)
+                    } else {
+                        session
+                            .native_meeting_transport()
+                            .map_err(|_| Fault::Session)?
+                    };
+                    let relay_request = session.native_relay_request().ok();
+                    let refresh_session = session.clone();
+                    let relay_refresh: Option<
+                        std::sync::Arc<dyn Fn() -> Option<crate::call_relay::RelayRequest> + Send + Sync>,
+                    > = Some(std::sync::Arc::new(move || {
+                        refresh_session.native_relay_request_fresh().ok()
+                    }));
+                    Ok(PreparedCall {
+                        resolved_invitation: Some(resolved),
+                        offer_profile: OfferProfile::MacSdes,
+                        route,
+                        transport,
+                        identity,
+                        addresses: host_addresses()?,
+                        stun_service,
+                        relay_request,
+                        relay_refresh,
+                    })
                 })
-            })
-            .await
-            .map_err(|_| Fault::Worker)?
+                .await
+                .map_err(|_| Fault::Worker)?
+            };
+            let ((), prepared) = tokio::join!(wait_observer, resolve_and_prepare);
+            prepared
         });
         let wide_capture = webrtc_requested(&link);
         let wide_playback = wide_capture || offers_wide_receive(

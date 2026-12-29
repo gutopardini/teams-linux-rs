@@ -13083,10 +13083,12 @@ fn call_observer_watch(state: &TeamsApp) -> Task<AppMessage> {
     )
 }
 
-fn stop_call_observer(state: &mut TeamsApp) {
-    if let Some(observer) = state.call_observer.take() {
+fn stop_call_observer(state: &mut TeamsApp) -> Option<tokio::sync::watch::Receiver<bool>> {
+    state.call_observer.take().map(|observer| {
+        let done = observer.done();
         observer.stop();
-    }
+        done
+    })
 }
 
 fn sync_prejoin_large_meeting_mute(state: &mut TeamsApp) {
@@ -13171,10 +13173,10 @@ fn sync_chat_call_observer(state: &mut TeamsApp) -> Task<AppMessage> {
         }
         stop_call_observer(state);
     }
-    if let Some((failed_thread, failed_call, at)) = state.call_observer_failed.as_ref()
+    if let Some((failed_thread, failed_call, retry_after)) = state.call_observer_failed.as_ref()
         && failed_thread == &chat_id
         && failed_call == &target_call_id
-        && at.elapsed() < Duration::from_secs(30)
+        && Instant::now() < *retry_after
     {
         return Task::none();
     }
@@ -13220,7 +13222,7 @@ fn sync_chat_call_observer(state: &mut TeamsApp) -> Task<AppMessage> {
             call_observer_watch(state)
         }
         Err(_) => {
-            state.call_observer_failed = Some((chat_id, target_call_id, Instant::now()));
+            state.call_observer_failed = Some((chat_id, target_call_id, Instant::now() + Duration::from_secs(30)));
             Task::none()
         }
     }
@@ -18740,6 +18742,7 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
                 })
             {
                 let open_task = open_meeting_entry(state, link.browser_url().to_owned(), subject);
+                let prior_observer = stop_call_observer(state);
                 let Some(join) = state.prejoin.as_mut() else {
                     return open_task;
                 };
@@ -18765,6 +18768,7 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
                     &state.user_name,
                     state.preferences.audio_input.clone(),
                     state.preferences.audio_output.clone(),
+                    prior_observer,
                 ) {
                     Ok(mut client) => {
                         client.set_muted(false);
@@ -22843,7 +22847,6 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
             };
             let subject = chat.title.clone();
             state.call_participants_open = false;
-            stop_call_observer(state);
             let task = open_meeting_entry(state, target.browser_url().to_owned(), subject);
             let join = state.prejoin.as_mut().unwrap();
             join.chat_target = Some(target);
@@ -22853,7 +22856,7 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
         AppMessage::JoinNativeMeeting => {
             live_trace::record("call_join_click",0,0,0);
             state.call_participants_open = false;
-            stop_call_observer(state);
+            let prior_observer = stop_call_observer(state);
             let Some(join)=state.prejoin.as_mut()else{return Task::none();};
             if state.native_call.is_some(){join.error=Some(native_call::Fault::Busy.message().into());return Task::none();}
             if state.demo_mode {join.error=Some(tr("The preview uses simulated calls and audio.").into());return Task::none();}
@@ -22867,7 +22870,7 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
             join.stop_camera();join.frame=None;join.remote_frames.clear();join.error=None;
             let key=call_lifecycle::CallKey{generation:join.id,id:format!("native-meeting:{}",call_context::native_id())};
             match native_call::Client::start(session,state.call_hub.clone(),key,link,&state.user_id,&state.user_name,
-                state.preferences.audio_input.clone(),state.preferences.audio_output.clone()) {
+                state.preferences.audio_input.clone(),state.preferences.audio_output.clone(),prior_observer) {
                 Ok(mut client)=>{
                     // Keep PCM gated until the coordinator confirms an unmute.
                     // The watch command survives setup and applies on connection.
@@ -22903,6 +22906,21 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
                     join.error=snapshot.fault.map(|fault|fault.user_message());
                     join.frame=None; join.remote_frames.clear(); join.screen_frame=None; join.local_frame=None;
                     join.chat.end_session(); join.call_panel=None; join.participant_hover=None; join.connected_at=None; join.clear_gallery_order();
+                }
+                if snapshot.fault == Some(native_call::Fault::Http(429))
+                    && let Some(thread_id) = state
+                        .prejoin
+                        .as_ref()
+                        .filter(|join| join.id == key.generation)
+                        .and_then(|join| join.invitation().ok())
+                        .and_then(|link| link.thread_id())
+                {
+                    let call_id = state
+                        .active_chat_meetings
+                        .get(&thread_id)
+                        .and_then(|meeting| meeting.call_id.clone());
+                    state.call_observer_failed =
+                        Some((thread_id, call_id, Instant::now() + Duration::from_secs(120)));
                 }
                 state.native_call=None;
             }
@@ -23278,7 +23296,9 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
             state.group_details_open = false;
             state.group_people_open = false;
             state.call_participants_open = false;
-            stop_call_observer(state);
+            if state.selected_chat.as_deref() != Some(chat_id.as_str()) {
+                stop_call_observer(state);
+            }
             state.group_details_chat_id = None;
             state.group_members_dirty = false;
             state.group_leave_confirmation = false;
@@ -24372,8 +24392,12 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
                     Task::none()
                 }
                 call_observer::ObserverPhase::Failed => {
-                    state.call_observer_failed =
-                        Some((snapshot.thread_id, snapshot.call_id, Instant::now()));
+                    let backoff = if snapshot.rate_limited { 120 } else { 30 };
+                    state.call_observer_failed = Some((
+                        snapshot.thread_id,
+                        snapshot.call_id,
+                        Instant::now() + Duration::from_secs(backoff),
+                    ));
                     stop_call_observer(state);
                     Task::none()
                 }
