@@ -304,6 +304,11 @@ pub struct Prejoin {
     speaker_recency: std::collections::HashMap<String, u64>,
     speaker_seq: u64,
     pub connected_at: Option<std::time::Instant>,
+    pub reconnecting: bool,
+    pub reconnect_attempts: u8,
+    pub reconnect_generation: u64,
+    pub reconnect_speaker_volume: Option<u8>,
+    pub reconnect_camera_enabled: bool,
     pub chat: MeetingChat,
 }
 
@@ -382,6 +387,11 @@ impl Prejoin {
             speaker_recency: std::collections::HashMap::new(),
             speaker_seq: 0,
             connected_at: None,
+            reconnecting: false,
+            reconnect_attempts: 0,
+            reconnect_generation: 0,
+            reconnect_speaker_volume: None,
+            reconnect_camera_enabled: false,
             chat: MeetingChat::default(),
         }
     }
@@ -543,6 +553,37 @@ impl Drop for Prejoin {
     }
 }
 
+pub fn reconnect_backoff(attempt: u8) -> Option<std::time::Duration> {
+    match attempt {
+        0 => Some(std::time::Duration::from_millis(1500)),
+        1 => Some(std::time::Duration::from_secs(4)),
+        2 => Some(std::time::Duration::from_secs(8)),
+        _ => None,
+    }
+}
+
+pub fn should_auto_reconnect(
+    was_connected: bool,
+    prior_attempts: u8,
+    is_direct_call: bool,
+    fault: Option<crate::native_call::Fault>,
+) -> bool {
+    if is_direct_call || !(was_connected || prior_attempts > 0) {
+        return false;
+    }
+    if reconnect_backoff(prior_attempts).is_none() {
+        return false;
+    }
+    matches!(
+        fault,
+        Some(
+            crate::native_call::Fault::Media
+                | crate::native_call::Fault::Transport
+                | crate::native_call::Fault::Timeout
+        )
+    )
+}
+
 pub fn view(state: &TeamsApp) -> Element<'_, AppMessage> {
     let Some(join) = &state.prejoin else {
         return space::vertical().into();
@@ -559,6 +600,36 @@ pub fn view(state: &TeamsApp) -> Element<'_, AppMessage> {
         if matches || state.demo_mode {
             return native_view(state, join, snapshot);
         }
+    }
+    if join.reconnecting {
+        let title = if join.subject.trim().is_empty() {
+            tr("Meeting")
+        } else {
+            join.subject.as_str()
+        };
+        let content = column![
+            crate::icon_tone(crate::Icon::Calendar, Tone::Accent, 28.0),
+            text(title)
+                .size(20)
+                .font(semibold())
+                .style(ui_text(Tone::Text)),
+            text(tr("Reconnecting…"))
+                .size(14)
+                .style(ui_text(Tone::Secondary)),
+            button(text(tr("Cancel")).size(13.5))
+                .padding([7, 18])
+                .on_press(AppMessage::CloseMeeting)
+                .style(ui_button(Tone::Surface, Tone::Hover, Tone::Text, 8.0)),
+        ]
+        .spacing(14)
+        .align_x(Alignment::Center);
+        return container(content)
+            .center_x(Fill)
+            .center_y(Fill)
+            .width(Fill)
+            .height(Fill)
+            .style(ui_surface(Tone::Canvas, false, 0.0))
+            .into();
     }
 
     iced::widget::responsive(move |size| {
@@ -4171,5 +4242,37 @@ mod signaling_feedback_tests {
         assert_eq!(snapshot.roster[after[promoted_slot]].participant_id, "8:orgid:Person 17");
 
         drop(native_view_at(&state, &join, &snapshot, iced::Size::new(1440.0, 860.0)));
+    }
+
+    #[test]
+    fn reconnect_backoff_follows_bounded_schedule() {
+        assert_eq!(reconnect_backoff(0), Some(std::time::Duration::from_millis(1500)));
+        assert_eq!(reconnect_backoff(1), Some(std::time::Duration::from_secs(4)));
+        assert_eq!(reconnect_backoff(2), Some(std::time::Duration::from_secs(8)));
+        assert_eq!(reconnect_backoff(3), None);
+        assert_eq!(reconnect_backoff(u8::MAX), None);
+    }
+
+    #[test]
+    fn should_auto_reconnect_only_retries_transient_meeting_drops() {
+        use crate::native_call::Fault;
+        for recoverable in [Fault::Media, Fault::Transport, Fault::Timeout] {
+            assert!(should_auto_reconnect(true, 0, false, Some(recoverable)));
+            assert!(should_auto_reconnect(false, 1, false, Some(recoverable)));
+            assert!(should_auto_reconnect(false, 2, false, Some(recoverable)));
+            assert!(!should_auto_reconnect(true, 3, false, Some(recoverable)));
+            assert!(!should_auto_reconnect(false, 0, false, Some(recoverable)));
+            assert!(!should_auto_reconnect(true, 0, true, Some(recoverable)));
+        }
+        for fatal in [
+            Fault::Http(403),
+            Fault::Http(429),
+            Fault::Consent,
+            Fault::StreamingOnly,
+            Fault::Session,
+        ] {
+            assert!(!should_auto_reconnect(true, 0, false, Some(fatal)));
+        }
+        assert!(!should_auto_reconnect(true, 0, false, None));
     }
 }

@@ -67,6 +67,11 @@ fn invalidate_grant(key: &[u8; 32]) {
         *guard = None;
     }
 }
+
+pub(crate) fn clear_cached_grants() {
+    let mut guard = grant_cache().lock().unwrap_or_else(|e| e.into_inner());
+    *guard = None;
+}
 impl std::fmt::Debug for Grant {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("RelayGrant([REDACTED])")
