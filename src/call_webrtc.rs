@@ -35,6 +35,7 @@ pub(crate) struct Session {
     volume: watch::Sender<u8>,
     manager: JoinHandle<()>,
     healthy: Arc<AtomicBool>,
+    manager_exit: Arc<AtomicU8>,
     microphone_level: Arc<AtomicU8>,
     remote_audio_level: Arc<AtomicU8>,
 }
@@ -160,14 +161,17 @@ impl Session {
         let (stop, mut stopped) = watch::channel(false);
         let healthy = Arc::new(AtomicBool::new(true));
         let running = healthy.clone();
+        let manager_exit = Arc::new(AtomicU8::new(0));
+        let exit_code = manager_exit.clone();
         let output = control.clone();
         let manager = tokio::spawn(async move {
             let mut videos: Vec<JoinHandle<()>> = Vec::new();
+            let mut reason: u8 = 0;
             loop {
                 tokio::select! {
-                    _ = stopped.changed() => break,
+                    _ = stopped.changed() => { reason = 1; break; },
                     _ = volume_rx.changed() => bridge.set_volume(*volume_rx.borrow_and_update()),
-                    candidate = async { match &mut candidates { Some(source) => source.recv().await, None => std::future::pending().await } } => if candidate.is_none() { break; },
+                    candidate = async { match &mut candidates { Some(source) => source.recv().await, None => std::future::pending().await } } => if candidate.is_none() { reason = 2; break; },
                     next = incoming.recv() => match next {
                         Some(incoming) => {
                             let initial_presentation = incoming.mid.as_deref().is_some_and(|m| {
@@ -176,11 +180,11 @@ impl Session {
                             });
                             match incoming.track {
                             MediaStreamTrack::Audio(track) => {
-                                if bridge.add_remote_track(track).is_err() { break; }
+                                if bridge.add_remote_track(track).is_err() { reason = 4; break; }
                             }
                             MediaStreamTrack::Video(track) => {
                                 videos.retain(|job| !job.is_finished());
-                                if videos.len() >= 16 { break; }
+                                if videos.len() >= 16 { reason = 5; break; }
                                 let output = output.clone();
                                 let mid = incoming.mid.clone();
                                 let screen_mid = screen_mid.clone();
@@ -210,13 +214,14 @@ impl Session {
                             }
                             }
                         }
-                        None => break,
+                        None => { reason = 3; break; },
                     },
                     _ = tokio::time::sleep(Duration::from_millis(100)) => {
-                        if bridge.failed() { break; }
+                        if bridge.failed() { reason = 6; break; }
                     }
                 }
             }
+            exit_code.store(reason, Ordering::Release);
             for video in &videos {
                 video.abort();
             }
@@ -238,6 +243,7 @@ impl Session {
             volume,
             manager,
             healthy,
+            manager_exit,
             microphone_level,
             remote_audio_level,
         })
@@ -287,6 +293,30 @@ impl Session {
                 self.engine.connection_state(),
                 PeerConnectionState::Failed | PeerConnectionState::Closed
             )
+    }
+    pub fn trace_media_drop(&self) {
+        let peer_code = match self.engine.connection_state() {
+            PeerConnectionState::New => 0,
+            PeerConnectionState::Connecting => 1,
+            PeerConnectionState::Connected => 2,
+            PeerConnectionState::Disconnected => 3,
+            PeerConnectionState::Failed => 4,
+            PeerConnectionState::Closed => 5,
+        };
+        let ice_code = match self.engine.ice_connection_state() {
+            IceConnectionState::New => 0,
+            IceConnectionState::Checking => 1,
+            IceConnectionState::Connected => 2,
+            IceConnectionState::Completed => 3,
+            IceConnectionState::Failed => 4,
+            IceConnectionState::Disconnected => 5,
+            IceConnectionState::Closed => 6,
+            IceConnectionState::Max => 7,
+        };
+        let exit_code = usize::from(self.manager_exit.load(Ordering::Acquire));
+        let bits = (peer_code << 8) | (ice_code << 4) | exit_code;
+        let healthy = usize::from(self.healthy.load(Ordering::Acquire));
+        crate::live_trace::record("call_webrtc_media_drop_v1", 0, bits, healthy);
     }
     pub async fn trace_health(&self) {
         let live_slot = self.screen_slot();

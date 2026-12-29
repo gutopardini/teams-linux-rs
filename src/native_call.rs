@@ -3191,7 +3191,13 @@ async fn active(
                         }
                     }
                 }
-                if !waiting.session.media_running(){return Err(Fault::Media);}
+                if !waiting.session.media_running() {
+                    #[cfg(feature = "libwebrtc-av")]
+                    if let Some(rtc) = waiting.session.webrtc(key) {
+                        rtc.trace_media_drop();
+                    }
+                    return Err(Fault::Media);
+                }
                 let level = if microphone.is_muted() {
                     0
                 } else {
@@ -3875,7 +3881,13 @@ async fn active(
                 }
             },
             result=request(&mut mute_job)=>{
-                if !waiting.session.media_running(){return Err(Fault::Media);}
+                if !waiting.session.media_running() {
+                    #[cfg(feature = "libwebrtc-av")]
+                    if let Some(rtc) = waiting.session.webrtc(key) {
+                        rtc.trace_media_drop();
+                    }
+                    return Err(Fault::Media);
+                }
                 mute_job=None;
                 confirmed=result.is_ok().then_some(in_flight);
                 let muted=microphone.confirm(in_flight,result.is_ok());

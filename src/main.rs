@@ -984,6 +984,7 @@ enum AppMessage {
     MeetingChatSend,
     MeetingChatSent(u64, u64, u64, u64, meeting::ChatTarget, chat_state::SendAttempt, Result<(TeamsSession, GraphMessage), String>),
     ReconnectMeetingSignaling,
+    ReconnectNativeMeeting(u64, u64, u64),
     MeetingMicrophoneMuted(bool),
     MeetingAudioMode(bool),
     NativeCallPulse(u64, call_lifecycle::CallKey),
@@ -13091,6 +13092,106 @@ fn stop_call_observer(state: &mut TeamsApp) -> Option<tokio::sync::watch::Receiv
     })
 }
 
+fn start_native_meeting_join(state: &mut TeamsApp, is_reconnect: bool) -> Task<AppMessage> {
+    state.call_participants_open = false;
+    let prior_observer = stop_call_observer(state);
+    let Some(join) = state.prejoin.as_mut() else {
+        return Task::none();
+    };
+    if !is_reconnect {
+        join.reconnecting = false;
+        join.reconnect_attempts = 0;
+        join.reconnect_generation = join.reconnect_generation.wrapping_add(1);
+        join.reconnect_speaker_volume = None;
+        join.reconnect_camera_enabled = false;
+    } else {
+        call_relay::clear_cached_grants();
+    }
+    if state.native_call.is_some() {
+        join.error = Some(native_call::Fault::Busy.message().into());
+        return Task::none();
+    }
+    if state.demo_mode {
+        join.error = Some(tr("The preview uses simulated calls and audio.").into());
+        return Task::none();
+    }
+    if join.details.as_ref().is_some_and(|event| event.cancelled) {
+        return Task::none();
+    }
+    if join.devices_loading || join.camera_starting {
+        join.error = Some(tr("Wait for the devices to finish preparing.").into());
+        return Task::none();
+    }
+    let mut link = match join.invitation() {
+        Ok(link) => link,
+        Err(error) => {
+            join.error = Some(error);
+            return Task::none();
+        }
+    };
+    let Some(session) = state.session.clone() else {
+        join.error = Some(native_call::Fault::Session.message().into());
+        return Task::none();
+    };
+    let camera_enabled = if is_reconnect {
+        join.reconnect_camera_enabled
+    } else {
+        join.preview.is_some()
+    };
+    if let Some(device) = join.selected_camera.clone() {
+        link.camera = Some((device, camera_enabled));
+    }
+    link.background_blur = state.preferences.background_blur;
+    let restore_volume = if is_reconnect {
+        join.reconnect_speaker_volume
+    } else {
+        None
+    };
+    join.chat.end_session();
+    join.call_panel = None;
+    join.participant_hover = None;
+    join.connected_at = None;
+    join.clear_gallery_order();
+    join.stop_camera();
+    join.frame = None;
+    join.remote_frames.clear();
+    join.error = None;
+    let key = call_lifecycle::CallKey {
+        generation: join.id,
+        id: format!("native-meeting:{}", call_context::native_id()),
+    };
+    match native_call::Client::start(
+        session,
+        state.call_hub.clone(),
+        key,
+        link,
+        &state.user_id,
+        &state.user_name,
+        state.preferences.audio_input.clone(),
+        state.preferences.audio_output.clone(),
+        prior_observer,
+    ) {
+        Ok(mut client) => {
+            // Keep PCM gated until the coordinator confirms an unmute.
+            // The watch command survives setup and applies on connection.
+            client.set_muted(join.microphone_muted || join.no_audio);
+            if join.no_audio {
+                client.set_speaker_volume(0);
+            } else if let Some(volume) = restore_volume {
+                client.set_speaker_volume(volume);
+            }
+            state.native_call_snapshot = Some(client.snapshot());
+            state.native_call = Some(client);
+            Task::batch([native_call_watch(state), focus_call_window(state)])
+        }
+        Err(fault) => {
+            call_diagnostics::fault(fault);
+            join.error = Some(fault.message().into());
+            Task::none()
+        }
+    }
+}
+
 fn sync_prejoin_large_meeting_mute(state: &mut TeamsApp) {
     let Some(join) = state.prejoin.as_ref() else {
         return;
@@ -13108,6 +13209,10 @@ fn sync_prejoin_large_meeting_mute(state: &mut TeamsApp) {
 
 fn sync_chat_call_observer(state: &mut TeamsApp) -> Task<AppMessage> {
     if state.demo_mode {
+        return Task::none();
+    }
+    if state.prejoin.as_ref().is_some_and(|join| join.reconnecting) {
+        stop_call_observer(state);
         return Task::none();
     }
     let now = chrono::Utc::now();
@@ -13140,11 +13245,18 @@ fn sync_chat_call_observer(state: &mut TeamsApp) -> Task<AppMessage> {
     }
     let chat_id = active_chat_id.unwrap();
     let in_this_call = state.native_call.is_some()
-        && state
+        && (state
             .native_call_snapshot
             .as_ref()
             .and_then(|snap| snap.chat_target.as_ref())
-            .is_some_and(|target| target.as_str() == chat_id);
+            .is_some_and(|target| target.as_str() == chat_id)
+            || state
+                .prejoin
+                .as_ref()
+                .and_then(|join| join.invitation().ok())
+                .and_then(|link| link.thread_id())
+                .as_deref()
+                == Some(chat_id.as_str()));
     if in_this_call {
         stop_call_observer(state);
         return Task::none();
@@ -22855,34 +22967,48 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
         }
         AppMessage::JoinNativeMeeting => {
             live_trace::record("call_join_click",0,0,0);
-            state.call_participants_open = false;
-            let prior_observer = stop_call_observer(state);
-            let Some(join)=state.prejoin.as_mut()else{return Task::none();};
-            if state.native_call.is_some(){join.error=Some(native_call::Fault::Busy.message().into());return Task::none();}
-            if state.demo_mode {join.error=Some(tr("The preview uses simulated calls and audio.").into());return Task::none();}
-            if join.details.as_ref().is_some_and(|event|event.cancelled){return Task::none();}
-            if join.devices_loading || join.camera_starting {join.error=Some(tr("Wait for the devices to finish preparing.").into());return Task::none();}
-            let mut link=match join.invitation(){Ok(link)=>link,Err(error)=>{join.error=Some(error);return Task::none();}};
-            let Some(session)=state.session.clone()else{join.error=Some(native_call::Fault::Session.message().into());return Task::none();};
-            if let Some(device)=join.selected_camera.clone(){link.camera=Some((device,join.preview.is_some()));}
-            link.background_blur = state.preferences.background_blur;
-            join.chat.end_session(); join.call_panel=None; join.participant_hover=None; join.connected_at=None; join.clear_gallery_order();
-            join.stop_camera();join.frame=None;join.remote_frames.clear();join.error=None;
-            let key=call_lifecycle::CallKey{generation:join.id,id:format!("native-meeting:{}",call_context::native_id())};
-            match native_call::Client::start(session,state.call_hub.clone(),key,link,&state.user_id,&state.user_name,
-                state.preferences.audio_input.clone(),state.preferences.audio_output.clone(),prior_observer) {
-                Ok(mut client)=>{
-                    // Keep PCM gated until the coordinator confirms an unmute.
-                    // The watch command survives setup and applies on connection.
-                    client.set_muted(join.microphone_muted || join.no_audio);
-                    if join.no_audio {
-                        client.set_speaker_volume(0);
-                    }
-                    state.native_call_snapshot=Some(client.snapshot());state.native_call=Some(client);
-                    Task::batch([native_call_watch(state), focus_call_window(state)])
-                },
-                Err(fault)=>{call_diagnostics::fault(fault);join.error=Some(fault.message().into());Task::none()}
+            start_native_meeting_join(state, false)
+        }
+        AppMessage::ReconnectNativeMeeting(epoch, join_id, reconnect_gen) => {
+            if epoch != state.session_epoch || state.native_call.is_some() {
+                return Task::none();
             }
+            let Some(join) = state.prejoin.as_mut() else {
+                return Task::none();
+            };
+            if join.id != join_id || !join.reconnecting || join.reconnect_generation != reconnect_gen {
+                return Task::none();
+            }
+            if state.call_hub.context().is_none() {
+                if let Some(delay) = meeting::reconnect_backoff(join.reconnect_attempts) {
+                    join.reconnect_attempts = join.reconnect_attempts.saturating_add(1);
+                    join.reconnect_generation = join.reconnect_generation.wrapping_add(1);
+                    let next_gen = join.reconnect_generation;
+                    live_trace::record(
+                        "call_auto_reconnect_scheduled_v1",
+                        delay.as_millis() as u64,
+                        join.reconnect_attempts as usize,
+                        1,
+                    );
+                    return Task::perform(
+                        async move {
+                            futures_timer::Delay::new(delay).await;
+                        },
+                        move |_| AppMessage::ReconnectNativeMeeting(epoch, join_id, next_gen),
+                    );
+                }
+                join.reconnecting = false;
+                join.error = Some(native_call::Fault::Transport.user_message());
+                return Task::none();
+            }
+            join.reconnecting = false;
+            live_trace::record(
+                "call_auto_reconnect_start_v1",
+                0,
+                join.reconnect_attempts as usize,
+                0,
+            );
+            start_native_meeting_join(state, true)
         }
         AppMessage::NativeCallPulse(epoch,key) => {
             if epoch!=state.session_epoch || !state.native_call.as_ref().is_some_and(|call|call.key==key){return Task::none();}
@@ -22895,39 +23021,112 @@ fn update_inner(state: &mut TeamsApp, message: AppMessage) -> Task<AppMessage> {
             if let Some(target) = &snapshot.chat_target { sync_meeting_chat_target(state, key.generation, target.clone()); }
             if snapshot.phase == native_call::Phase::Connected {
                 if let Some(join) = &mut state.prejoin {
-                    join.connected_at.get_or_insert_with(Instant::now);
+                    let connected_at = join.connected_at.get_or_insert_with(Instant::now);
+                    join.reconnecting = false;
+                    join.reconnect_speaker_volume = None;
+                    join.reconnect_camera_enabled = false;
+                    if join.reconnect_attempts > 0 && connected_at.elapsed() >= Duration::from_secs(20) {
+                        join.reconnect_attempts = 0;
+                    }
                     join.sync_gallery_order(&snapshot);
                 }
             }
             live_trace::record("call_ui_phase",0,snapshot.phase as usize,0);
             let terminal=snapshot.phase.terminal();
+            let mut scheduled_reconnect = None;
             if terminal {
-                if let Some(join)=state.prejoin.as_mut().filter(|join|join.id==key.generation){
-                    join.error=snapshot.fault.map(|fault|fault.user_message());
-                    join.frame=None; join.remote_frames.clear(); join.screen_frame=None; join.local_frame=None;
-                    join.chat.end_session(); join.call_panel=None; join.participant_hover=None; join.connected_at=None; join.clear_gallery_order();
-                }
-                if snapshot.fault == Some(native_call::Fault::Http(429))
-                    && let Some(thread_id) = state
-                        .prejoin
-                        .as_ref()
-                        .filter(|join| join.id == key.generation)
-                        .and_then(|join| join.invitation().ok())
-                        .and_then(|link| link.thread_id())
-                {
-                    let call_id = state
-                        .active_chat_meetings
-                        .get(&thread_id)
-                        .and_then(|meeting| meeting.call_id.clone());
-                    state.call_observer_failed =
-                        Some((thread_id, call_id, Instant::now() + Duration::from_secs(120)));
+                let (was_connected, prior_attempts, is_direct_call) = state
+                    .prejoin
+                    .as_ref()
+                    .filter(|join| join.id == key.generation)
+                    .map(|join| {
+                        let direct = join
+                            .invitation()
+                            .ok()
+                            .is_some_and(|link| link.callee().is_some());
+                        (join.connected_at.is_some(), join.reconnect_attempts, direct)
+                    })
+                    .unwrap_or((false, 0, true));
+                let will_reconnect = snapshot.phase == native_call::Phase::Failed
+                    && !state.demo_mode
+                    && state.session.is_some()
+                    && meeting::should_auto_reconnect(
+                        was_connected,
+                        prior_attempts,
+                        is_direct_call,
+                        snapshot.fault,
+                    );
+                if will_reconnect {
+                    let delay = meeting::reconnect_backoff(prior_attempts).unwrap();
+                    if let Some(join) = state.prejoin.as_mut().filter(|join| join.id == key.generation) {
+                        join.microphone_muted = snapshot.muted;
+                        if was_connected {
+                            join.reconnect_speaker_volume = Some(snapshot.speaker_volume);
+                            join.reconnect_camera_enabled = snapshot.camera_enabled;
+                        }
+                        join.reconnecting = true;
+                        join.reconnect_attempts = prior_attempts.saturating_add(1);
+                        join.reconnect_generation = join.reconnect_generation.wrapping_add(1);
+                        let reconnect_gen = join.reconnect_generation;
+                        let join_id = join.id;
+                        let attempt = join.reconnect_attempts as usize;
+                        join.error = None;
+                        join.frame = None;
+                        join.remote_frames.clear();
+                        join.screen_frame = None;
+                        join.local_frame = None;
+                        join.chat.end_session();
+                        join.call_panel = None;
+                        join.participant_hover = None;
+                        join.connected_at = None;
+                        join.clear_gallery_order();
+                        live_trace::record(
+                            "call_auto_reconnect_scheduled_v1",
+                            delay.as_millis() as u64,
+                            attempt,
+                            0,
+                        );
+                        scheduled_reconnect = Some((join_id, reconnect_gen, delay));
+                    }
+                } else {
+                    if let Some(join)=state.prejoin.as_mut().filter(|join|join.id==key.generation){
+                        join.reconnecting = false;
+                        join.reconnect_attempts = 0;
+                        join.reconnect_generation = join.reconnect_generation.wrapping_add(1);
+                        join.error=snapshot.fault.map(|fault|fault.user_message());
+                        join.frame=None; join.remote_frames.clear(); join.screen_frame=None; join.local_frame=None;
+                        join.chat.end_session(); join.call_panel=None; join.participant_hover=None; join.connected_at=None; join.clear_gallery_order();
+                    }
+                    if snapshot.fault == Some(native_call::Fault::Http(429))
+                        && let Some(thread_id) = state
+                            .prejoin
+                            .as_ref()
+                            .filter(|join| join.id == key.generation)
+                            .and_then(|join| join.invitation().ok())
+                            .and_then(|link| link.thread_id())
+                    {
+                        let call_id = state
+                            .active_chat_meetings
+                            .get(&thread_id)
+                            .and_then(|meeting| meeting.call_id.clone());
+                        state.call_observer_failed =
+                            Some((thread_id, call_id, Instant::now() + Duration::from_secs(120)));
+                    }
                 }
                 state.native_call=None;
             }
             state.native_call_snapshot=Some(snapshot);
             let presence_task = state.sync_call_presence();
             let avatar_task = state.avatar_tasks();
-            if state.native_call_snapshot.as_ref().is_some_and(|s| s.phase == native_call::Phase::Ended) {
+            if let Some((join_id, reconnect_gen, delay)) = scheduled_reconnect {
+                let timer = Task::perform(
+                    async move {
+                        futures_timer::Delay::new(delay).await;
+                    },
+                    move |_| AppMessage::ReconnectNativeMeeting(epoch, join_id, reconnect_gen),
+                );
+                Task::batch([presence_task, timer])
+            } else if state.native_call_snapshot.as_ref().is_some_and(|s| s.phase == native_call::Phase::Ended) {
                 Task::batch([presence_task, update_inner(state, AppMessage::CloseMeeting)])
             } else if terminal {
                 presence_task
